@@ -1,0 +1,6 @@
+pygame
+numpy
+networkx
+matplotlib
+tqdm
+pytest

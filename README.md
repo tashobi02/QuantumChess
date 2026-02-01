@@ -103,15 +103,97 @@ Example:
 * `matplotlib` – probability visualization
 * `dataclasses` – clean state modeling
 
+
+## Setup Instructions
+
+Follow the steps below to set up **Quantum Chess** locally.
+
+### Prerequisites
+
+* Python **3.10 or newer**
+* Git
+* Internet connection (for installing dependencies)
+
+
+### 1. Clone the Repository
+
+```bash
+git clone https://github.com/tashobi02/QuantumChess.git
+cd QuantumChess
+```
 ---
 
-## 📊 Expected Outcomes
+### 2. Create and Activate a Virtual Environment
 
-* Interactive chess-like GUI
-* Visual representation of probabilistic states
-* Random yet statistically consistent outcomes
-* Clear demonstration of simulation principles taught in class
+#### On **Linux / macOS**
+
+```bash
+python3 -m venv venv
+source venv/bin/activate
+```
+
+#### On **Windows (PowerShell)**
+
+```powershell
+python -m venv venv
+venv\Scripts\Activate.ps1
+```
+
+### On **Windows (Command Prompt)**
+
+```cmd
+python -m venv venv
+venv\Scripts\activate
+```
+
+After activation, your terminal prompt should show `(venv)`.
+
 ---
+
+### 3. Upgrade pip
+
+Keeping `pip` updated avoids many installation issues.
+
+#### Linux / macOS
+
+```bash
+pip install --upgrade pip
+```
+
+#### Windows
+
+```powershell
+python -m pip install --upgrade pip
+```
+
+---
+
+### 4. Install Project Dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+---
+
+### 5. Run the Project
+
+```bash
+python main.py
+```
+
+A Pygame window should open, launching the **Quantum Chess** simulation.
+
+---
+
+This setup section is intentionally explicit because:
+
+* virtual environments avoid version conflicts,
+* Python behaves slightly differently across OSes,
+* and instructors often copy steps verbatim.
+
+
+
 
 ## 📜 License
 
