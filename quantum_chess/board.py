@@ -23,14 +23,6 @@ def coords_to_square(x: int, y: int) -> str:
 
 
 class Board:
-	"""Square-centric classical chess Board.
-
-	Representation:
-	  - `board`: Dict[square:str] -> Optional[Piece]
-	  - `turn`: 'white'|'black'
-	  - `en_passant`: optional square where en-passant capture is possible
-	"""
-
 	def __init__(self):
 		self.board: Dict[str, Optional[Piece]] = {f + r: None for f in FILES for r in RANKS}
 		self.turn = 'white'
