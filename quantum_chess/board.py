@@ -335,3 +335,25 @@ class Board:
 					self.undo_move(undo)
 		return moves
 
+	def is_in_check(self, color: str) -> bool:
+		"""Return True if `color`'s king is currently in check."""
+		king_sq = self.find_king(color)
+		if king_sq is None:
+			return False
+		opponent = 'white' if color == 'black' else 'black'
+		return self.is_square_attacked(king_sq, opponent)
+
+	def is_checkmate(self, color: str) -> bool:
+		"""Return True if `color` is checkmated (in check and has no legal moves)."""
+		if not self.is_in_check(color):
+			return False
+		moves = self.generate_all_legal_moves(color)
+		return len(moves) == 0
+
+	def is_stalemate(self, color: str) -> bool:
+		"""Return True if `color` has no legal moves and is not in check."""
+		if self.is_in_check(color):
+			return False
+		moves = self.generate_all_legal_moves(color)
+		return len(moves) == 0
+
