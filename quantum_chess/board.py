@@ -55,47 +55,76 @@ class Board:
 		self.board[square] = piece
 
 	def move(self, from_sq: str, to_sq: str, promotion: Optional[str] = None) -> Dict:
-		"""Make a move; returns a record describing the move.
+		"""Make a move (convenience): delegates to `make_move` and returns a record.
 
-		This method enforces classical rules: en-passant, castling, promotion.
-		It does not validate legality (call `generate_all_legal_moves` first).
+		This keeps backward-compatibility with previous `move` behavior.
+		"""
+		undo_rec = self.make_move(from_sq, to_sq, promotion=promotion)
+		# return a simplified record similar to previous `move`
+		return {
+			'from': from_sq,
+			'to': to_sq,
+			'piece': undo_rec['moved_piece'],
+			'captured': undo_rec.get('captured_piece'),
+			'special': undo_rec.get('special')
+		}
+
+	def make_move(self, from_sq: str, to_sq: str, promotion: Optional[str] = None) -> Dict:
+		"""Apply a move in-place and return an undo record capturing minimal state to restore it.
+
+		The undo record should be passed to `undo_move` to revert the move.
 		"""
 		moving = self.get_piece(from_sq)
 		assert moving is not None, "No piece on from_sq"
 		target = self.get_piece(to_sq)
 
-		record = {'from': from_sq, 'to': to_sq, 'piece': moving, 'captured': target, 'special': None}
+		undo = {
+			'from': from_sq,
+			'to': to_sq,
+			'moved_piece': moving,
+			'moved_piece_prev_has_moved': moving.has_moved,
+			'captured_piece': target,
+			'captured_sq': to_sq if target is not None else None,
+			'prev_en_passant': self.en_passant,
+			'prev_turn': self.turn,
+			'prev_halfmove': self.halfmove_clock,
+			'prev_fullmove': self.fullmove_number,
+			'special': None,
+			'promotion_prev_type': None,
+		}
 
 		# en-passant capture
 		if moving.piece_type == 'pawn' and to_sq == self.en_passant:
-			# capture the pawn behind the en_passant square
 			fx, fy = square_to_coords(to_sq)
 			dir = -1 if moving.color == 'white' else 1
 			cap_sq = coords_to_square(fx, fy + dir)
-			record['captured'] = self.get_piece(cap_sq)
+			undo['captured_piece'] = self.get_piece(cap_sq)
+			undo['captured_sq'] = cap_sq
 			self.set_piece(cap_sq, None)
-			record['special'] = 'en_passant'
+			undo['special'] = 'en_passant'
 
 		# castling
 		if moving.piece_type == 'king' and abs(square_to_coords(from_sq)[0] - square_to_coords(to_sq)[0]) == 2:
-			# kingside or queenside
 			fx, fy = square_to_coords(from_sq)
 			tx, ty = square_to_coords(to_sq)
 			if tx > fx:
-				# kingside
 				rook_from = coords_to_square(7, fy)
 				rook_to = coords_to_square(5, fy)
 			else:
 				rook_from = coords_to_square(0, fy)
 				rook_to = coords_to_square(3, fy)
 			rook = self.get_piece(rook_from)
+			undo['rook_from'] = rook_from
+			undo['rook_to'] = rook_to
+			undo['rook_moved_piece'] = rook
+			undo['rook_moved_prev_has_moved'] = rook.has_moved if rook else None
 			self.set_piece(rook_from, None)
 			self.set_piece(rook_to, rook)
 			if rook:
 				rook.has_moved = True
-			record['special'] = 'castling'
+			undo['special'] = 'castling'
 
-		# normal capture
+		# perform move
 		self.set_piece(to_sq, moving)
 		self.set_piece(from_sq, None)
 		moving.has_moved = True
@@ -104,10 +133,10 @@ class Board:
 		if moving.piece_type == 'pawn':
 			_, rank = square_to_coords(to_sq)
 			if (moving.color == 'white' and rank == 7) or (moving.color == 'black' and rank == 0):
-				# auto-queen if not provided
+				undo['promotion_prev_type'] = moving.piece_type
 				new_type = promotion if promotion else 'queen'
 				moving.piece_type = new_type
-				record['special'] = 'promotion'
+				undo['special'] = 'promotion'
 
 		# update en_passant target
 		self.en_passant = None
@@ -115,13 +144,56 @@ class Board:
 			fx, fy = square_to_coords(from_sq)
 			tx, ty = square_to_coords(to_sq)
 			if abs(ty - fy) == 2:
-				# mark square behind pawn as en_passant target
 				mid_rank = (fy + ty) // 2
 				self.en_passant = coords_to_square(fx, mid_rank)
 
 		# switch turn
 		self.turn = 'black' if self.turn == 'white' else 'white'
-		return record
+		return undo
+
+	def undo_move(self, undo: Dict) -> None:
+		"""Undo a move previously applied with `make_move`.
+
+		Restores board state to what it was before the move.
+		"""
+		from_sq = undo['from']
+		to_sq = undo['to']
+		moving = undo['moved_piece']
+
+		# move piece back
+		self.set_piece(from_sq, moving)
+
+		# restore captured piece
+		cap = undo.get('captured_piece')
+		cap_sq = undo.get('captured_sq')
+		if cap is not None and cap_sq is not None:
+			self.set_piece(cap_sq, cap)
+		else:
+			# clear destination if no capture
+			self.set_piece(to_sq, None)
+
+		# undo castling rook move
+		if undo.get('special') == 'castling' and undo.get('rook_from'):
+			rook_from = undo['rook_from']
+			rook_to = undo['rook_to']
+			rook = undo.get('rook_moved_piece')
+			self.set_piece(rook_from, rook)
+			self.set_piece(rook_to, None)
+			if rook and undo.get('rook_moved_prev_has_moved') is not None:
+				rook.has_moved = undo['rook_moved_prev_has_moved']
+
+		# undo promotion
+		if undo.get('special') == 'promotion' and undo.get('promotion_prev_type') is not None:
+			moving.piece_type = undo['promotion_prev_type']
+
+		# restore moved piece has_moved
+		moving.has_moved = undo['moved_piece_prev_has_moved']
+
+		# restore en_passant and turn and clocks
+		self.en_passant = undo.get('prev_en_passant')
+		self.halfmove_clock = undo.get('prev_halfmove')
+		self.fullmove_number = undo.get('prev_fullmove')
+		self.turn = undo.get('prev_turn')
 
 	def _attacks_from(self, square: str) -> List[str]:
 		"""Return squares attacked by piece on `square` (ignores pins/legality)."""
@@ -228,12 +300,20 @@ class Board:
 			if self.get_piece(coords_to_square(5, fy)) is None and self.get_piece(coords_to_square(6, fy)) is None:
 				rook = self.get_piece(coords_to_square(7, fy))
 				if rook and rook.piece_type == 'rook' and not rook.has_moved:
-					moves.append((square, coords_to_square(6, fy)))
+					# ensure king not in check, does not pass through attacked squares, and does not land in check
+					opponent = 'black' if p.color == 'white' else 'white'
+					pass_squares = [coords_to_square(fx, fy), coords_to_square(fx+1, fy), coords_to_square(fx+2, fy)]
+					if not any(self.is_square_attacked(sq, opponent) for sq in pass_squares):
+						moves.append((square, coords_to_square(6, fy)))
 			# queenside
 			if self.get_piece(coords_to_square(1, fy)) is None and self.get_piece(coords_to_square(2, fy)) is None and self.get_piece(coords_to_square(3, fy)) is None:
 				rook = self.get_piece(coords_to_square(0, fy))
 				if rook and rook.piece_type == 'rook' and not rook.has_moved:
-					moves.append((square, coords_to_square(2, fy)))
+					# ensure king not in check, does not pass through attacked squares, and does not land in check
+					opponent = 'black' if p.color == 'white' else 'white'
+					pass_squares = [coords_to_square(fx, fy), coords_to_square(fx-1, fy), coords_to_square(fx-2, fy)]
+					if not any(self.is_square_attacked(sq, opponent) for sq in pass_squares):
+						moves.append((square, coords_to_square(2, fy)))
 
 		return moves
 
@@ -242,14 +322,16 @@ class Board:
 		for sq, piece in self.board.items():
 			if piece and piece.color == color:
 				for mv in self.generate_pseudo_legal_moves(sq):
-					# make move on copy and test for king safety
-					copyb = deepcopy(self)
+					# make move and undo on same board to test for king safety (faster than deepcopy)
 					try:
-						copyb.move(mv[0], mv[1])
+						undo = self.make_move(mv[0], mv[1])
 					except AssertionError:
 						continue
-					king_sq = copyb.find_king(color)
-					if king_sq and not copyb.is_square_attacked(king_sq, 'white' if color == 'black' else 'black'):
+					king_sq = self.find_king(color)
+					opponent = 'white' if color == 'black' else 'black'
+					if king_sq and not self.is_square_attacked(king_sq, opponent):
 						moves.append(mv)
+					# revert the move
+					self.undo_move(undo)
 		return moves
 
