@@ -20,18 +20,26 @@ def render_snapshot(out_path="gui_snapshot.png", size=640):
 
     board = Board()
 
-    # load sprites if any
+    # load sprites if any (accept multiple filename patterns)
     sprites = {}
+    letters = {"king": "K", "queen": "Q", "rook": "R", "bishop": "B", "knight": "N", "pawn": "P"}
     for color in ("white", "black"):
-        for p in ("king", "queen", "rook", "bishop", "knight", "pawn"):
-            name = f"{color}_{p}.png"
-            path = _find_asset(name)
-            if path:
-                try:
-                    img = pygame.image.load(path).convert_alpha()
-                    sprites[f"{color}_{p}"] = img
-                except Exception:
-                    pass
+        for p, letter in letters.items():
+            candidates = [f"{color}_{p}.png"]
+            if color == 'white':
+                candidates += [f"{letter}.png", f"{letter.lower()}.png"]
+            else:
+                candidates += [f"b{letter}.png", f"b{letter.lower()}.png"]
+
+            for name in candidates:
+                path = _find_asset(name)
+                if path:
+                    try:
+                        img = pygame.image.load(path).convert_alpha()
+                        sprites[f"{color}_{p}"] = img
+                        break
+                    except Exception:
+                        continue
 
     font = pygame.font.SysFont(None, 28)
 

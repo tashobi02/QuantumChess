@@ -12,9 +12,15 @@ ASSETS_DIRS = [
 
 def _find_asset(path: str) -> Optional[str]:
     for d in ASSETS_DIRS:
+        # direct candidate
         candidate = os.path.join(d, path)
         if os.path.isfile(candidate):
             return candidate
+        # walk recursively to find in subfolders (e.g., assets/Pieces/)
+        if os.path.isdir(d):
+            for root, _, files in os.walk(d):
+                if path in files:
+                    return os.path.join(root, path)
     return None
 
 
@@ -30,17 +36,51 @@ def run_pygame_gui():
     board = Board()
 
     # try load sprites
-    sprites: Dict[str, pygame.Surface] = {}
-    for color in ("white", "black"):
-        for p in ("king", "queen", "rook", "bishop", "knight", "pawn"):
-            name = f"{color}_{p}.png"
-            path = _find_asset(name)
-            if path:
-                try:
-                    img = pygame.image.load(path).convert_alpha()
-                    sprites[f"{color}_{p}"] = img
-                except Exception:
-                    pass
+    # sprite cache: original surfaces and scaled-by-size cache
+    sprites_raw: Dict[str, pygame.Surface] = {}
+    sprites_cache: Dict[int, Dict[str, pygame.Surface]] = {}
+
+    def _load_raw_sprites():
+        letters = {"king": "K", "queen": "Q", "rook": "R", "bishop": "B", "knight": "N", "pawn": "P"}
+        for color in ("white", "black"):
+            for p in ("king", "queen", "rook", "bishop", "knight", "pawn"):
+                candidates = []
+                # prefer explicit color_name
+                candidates.append(f"{color}_{p}.png")
+                # accept single-letter files like K.png and black variants like bK.png
+                letter = letters[p]
+                if color == 'white':
+                    candidates.append(f"{letter}.png")
+                    candidates.append(f"{letter.lower()}.png")
+                else:
+                    candidates.append(f"b{letter}.png")
+                    candidates.append(f"b{letter.lower()}.png")
+
+                for name in candidates:
+                    path = _find_asset(name)
+                    if path:
+                        try:
+                            img = pygame.image.load(path).convert_alpha()
+                            sprites_raw[f"{color}_{p}"] = img
+                            break
+                        except Exception:
+                            continue
+
+    def _get_scaled_sprites(sq_size: int) -> Dict[str, pygame.Surface]:
+        # return cached scaled sprites for the given square size
+        if sq_size in sprites_cache:
+            return sprites_cache[sq_size]
+        scaled: Dict[str, pygame.Surface] = {}
+        for key, img in sprites_raw.items():
+            try:
+                img_s = pygame.transform.smoothscale(img, (sq_size, sq_size))
+                scaled[key] = img_s
+            except Exception:
+                continue
+        sprites_cache[sq_size] = scaled
+        return scaled
+
+    _load_raw_sprites()
 
     font = pygame.font.SysFont(None, 28)
 
@@ -66,6 +106,7 @@ def run_pygame_gui():
             pygame.draw.rect(screen, (0, 255, 0, 80), (x, y, size // 8, size // 8), 4)
 
         # draw pieces
+        scaled_sprites = _get_scaled_sprites(sq_size)
         for sq, piece in board.board.items():
             if piece is None:
                 continue
@@ -73,9 +114,8 @@ def run_pygame_gui():
             x = fx * sq_size
             y = (7 - fy) * sq_size
             key = f"{piece.color}_{piece.piece_type}"
-            if key in sprites:
-                img = sprites[key]
-                img_s = pygame.transform.smoothscale(img, (sq_size, sq_size))
+            if key in scaled_sprites:
+                img_s = scaled_sprites[key]
                 screen.blit(img_s, (x, y))
             else:
                 txt = piece.symbol()
