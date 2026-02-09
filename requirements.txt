@@ -4,3 +4,5 @@ networkx
 matplotlib
 tqdm
 pytest
+flask
+flask-cors
