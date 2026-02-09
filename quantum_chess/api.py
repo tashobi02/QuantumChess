@@ -70,4 +70,12 @@ def apply_move(from_square: str, to_square: str) -> Dict[str, Any]:
     return res
 
 
+def reset_board() -> Dict[str, Any]:
+    """Reset the shared board to the starting position and return the new state."""
+    # Replace the shared Board instance with a fresh one to ensure a true reset
+    global _BOARD
+    _BOARD = Board()
+    return get_board_state()
+
+
 __all__ = ['get_board_state', 'apply_move']

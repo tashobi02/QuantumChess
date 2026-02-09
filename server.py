@@ -1,10 +1,11 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, send_from_directory, redirect
 try:
     from flask_cors import CORS
     _HAS_CORS = True
 except Exception:
     _HAS_CORS = False
 from quantum_chess import api
+import os
 
 app = Flask(__name__)
 if _HAS_CORS:
@@ -36,6 +37,12 @@ def move():
 
 
 @app.route('/', methods=['GET'])
+def root():
+    # Redirect to UI for convenience
+    return redirect('/ui')
+
+
+@app.route('/health', methods=['GET'])
 def health():
     return jsonify({'status': 'ok'})
 
@@ -43,6 +50,20 @@ def health():
 @app.route('/state', methods=['GET'])
 def state():
     state = api.get_board_state()
+    return jsonify({'state': state})
+
+
+@app.route('/ui', methods=['GET'])
+def ui():
+    # serve the minimal chessground frontend from absolute static folder
+    static_dir = os.path.join(os.path.dirname(__file__), 'static')
+    return send_from_directory(static_dir, 'index.html')
+
+
+@app.route('/reset', methods=['POST', 'GET'])
+def reset():
+    # reset the shared board to initial position
+    state = api.reset_board()
     return jsonify({'state': state})
 
 
