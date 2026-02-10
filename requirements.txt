@@ -4,3 +4,6 @@ networkx
 matplotlib
 tqdm
 pytest
+panda
+seaborn 
+plotly
