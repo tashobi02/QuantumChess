@@ -103,7 +103,6 @@ Example:
 * `matplotlib` – probability visualization
 * `dataclasses` – clean state modeling
 
-
 ## Setup Instructions
 
 Follow the steps below to set up **Quantum Chess** locally.
@@ -114,13 +113,13 @@ Follow the steps below to set up **Quantum Chess** locally.
 * Git
 * Internet connection (for installing dependencies)
 
-
 ### 1. Clone the Repository
 
 ```bash
 git clone https://github.com/tashobi02/QuantumChess.git
 cd QuantumChess
 ```
+
 ---
 
 ### 2. Create and Activate a Virtual Environment
@@ -192,9 +191,6 @@ This setup section is intentionally explicit because:
 * virtual environments avoid version conflicts,
 * Python behaves slightly differently across OSes,
 * and instructors often copy steps verbatim.
-
-
-
 
 ## 📜 License
 

@@ -1,5 +1,23 @@
-echo "venv/" > .gitignore
-echo "__pycache__/" >> .gitignore
-echo ".pytest_cache/" >> .gitignore
-echo "*.pyc" >> .gitignore
-echo ".vscode/" >> .gitignore
+venv/
+env/
+.venv/
+
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+.pytest_cache/
+.coverage
+coverage.xml
+
+build/
+dist/
+*.egg-info/
+
+.mypy_cache/
+.ruff_cache/
+
+.vscode/
+
+.DS_Store
