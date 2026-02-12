@@ -1,6 +1,9 @@
 import pygame
 from typing import Optional, List
-from backend.state import PieceType, Color
+from backend.state import PieceType, Color, Position
+from backend.engine import ChessEngine
+from backend.database import get_database
+from frontend.assets import get_asset_loader
 import time
 
 
@@ -91,7 +94,7 @@ class PromotionDialog:
 		self.screen = screen
 		self.color = color
 		self.assets = assets
-		self.font = load_font(20)
+		self.font = load_font(22)
 		
 		# Dialog dimensions
 		self.width = 400
@@ -171,10 +174,10 @@ class VictoryScreen:
 		self.screen = screen
 		self.winner_color = winner_color
 		self.game_duration = game_duration
-		self.title_font = load_font(64)
-		self.subtitle_font = load_font(36)
-		self.button_font = load_font(28)
-		self.info_font = load_font(22)
+		self.title_font = load_font(54)
+		self.subtitle_font = load_font(30)
+		self.button_font = load_font(22)
+		self.info_font = load_font(18)
 		
 		# Dialog dimensions
 		self.width = 600
@@ -268,9 +271,9 @@ class MainMenu:
 		self.screen_height = screen.get_height()
 		
 		# Fonts
-		self.title_font = load_font(52)
-		self.button_font = load_font(34)
-		self.subtitle_font = load_font(22)
+		self.title_font = load_font(56)
+		self.button_font = load_font(36)
+		self.subtitle_font = load_font(24)
 		
 		# Colors
 		self.bg_color = (24, 26, 32)
@@ -281,13 +284,14 @@ class MainMenu:
 		button_width = 300
 		button_height = 60
 		button_x = (self.screen_width - button_width) // 2
-		start_y = 300
-		spacing = 80
+		start_y = 280
+		spacing = 75
 		
 		self.buttons = {
 			'new_game': Button(button_x, start_y, button_width, button_height, "New Game", self.button_font),
-			'settings': Button(button_x, start_y + spacing, button_width, button_height, "Settings", self.button_font),
-			'quit': Button(button_x, start_y + spacing * 2, button_width, button_height, "Quit", self.button_font)
+			'past_records': Button(button_x, start_y + spacing, button_width, button_height, "Past Records", self.button_font),
+			'settings': Button(button_x, start_y + spacing * 2, button_width, button_height, "Settings", self.button_font),
+			'quit': Button(button_x, start_y + spacing * 3, button_width, button_height, "Quit", self.button_font)
 		}
 	
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
@@ -321,6 +325,631 @@ class MainMenu:
 			button.draw(self.screen)
 
 
+class PastRecordsScreen:
+	"""Screen to view list of past games from database."""
+	
+	def __init__(self, screen: pygame.Surface):
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+		self.font = load_font(18)
+		self.title_font = load_font(30)
+		self.small_font = load_font(15)
+		
+		# Colors
+		self.bg_color = (24, 26, 32)
+		self.panel_color = (35, 38, 45)
+		self.hover_color = (50, 55, 65)
+		self.selected_color = (60, 70, 90)
+		
+		# Load games from database
+		self.db = get_database()
+		self.games = self.db.get_recent_games(limit=50)
+		
+		# UI state
+		self.scroll_offset = 0
+		self.selected_game_index = None
+		self.hovered_index = None
+		
+		# Game list panel
+		self.list_panel_width = 700
+		self.list_panel_height = 700
+		self.list_panel_x = (self.screen_width - self.list_panel_width) // 2
+		self.list_panel_y = 140
+		
+		# Game row height
+		self.row_height = 80
+		self.visible_rows = (self.list_panel_height - 60) // self.row_height
+		
+		# Buttons
+		self.back_button = Button(50, 50, 150, 50, "← Back", self.font)
+		self.view_button = Button(self.screen_width - 200, 50, 150, 50, "View Replay", self.font)
+		self.view_button.disabled = True
+	
+	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
+		"""Handle past records screen events."""
+		mouse_pos = pygame.mouse.get_pos()
+		mouse_pressed = pygame.mouse.get_pressed()
+		
+		# Update buttons
+		self.back_button.update(mouse_pos)
+		self.view_button.update(mouse_pos)
+		
+		for event in events:
+			if event.type == pygame.KEYDOWN:
+				if event.key == pygame.K_ESCAPE:
+					return 'menu'
+				elif event.key == pygame.K_UP and self.selected_game_index is not None:
+					self.selected_game_index = max(0, self.selected_game_index - 1)
+					self._ensure_visible(self.selected_game_index)
+				elif event.key == pygame.K_DOWN and self.selected_game_index is not None:
+					self.selected_game_index = min(len(self.games) - 1, self.selected_game_index + 1)
+					self._ensure_visible(self.selected_game_index)
+				elif event.key == pygame.K_RETURN and self.selected_game_index is not None:
+					return f'replay:{self.games[self.selected_game_index]["id"]}'
+			
+			elif event.type == pygame.MOUSEBUTTONDOWN:
+				if event.button == 1:  # Left click
+					if self.back_button.is_clicked(mouse_pos, mouse_pressed):
+						return 'menu'
+					
+					if self.view_button.is_clicked(mouse_pos, mouse_pressed) and self.selected_game_index is not None:
+						return f'replay:{self.games[self.selected_game_index]["id"]}'
+					
+					# Check if clicked on a game row
+					clicked_index = self._get_clicked_game_index(mouse_pos)
+					if clicked_index is not None:
+						self.selected_game_index = clicked_index
+						self.view_button.disabled = False
+				
+				elif event.button == 4:  # Scroll up
+					self.scroll_offset = max(0, self.scroll_offset - 1)
+				elif event.button == 5:  # Scroll down
+					max_scroll = max(0, len(self.games) - self.visible_rows)
+					self.scroll_offset = min(max_scroll, self.scroll_offset + 1)
+			
+			elif event.type == pygame.MOUSEMOTION:
+				self.hovered_index = self._get_clicked_game_index(mouse_pos)
+		
+		return None
+	
+	def _get_clicked_game_index(self, mouse_pos: tuple[int, int]) -> Optional[int]:
+		"""Get the index of the game clicked/hovered."""
+		x, y = mouse_pos
+		
+		# Check if within list panel
+		if not (self.list_panel_x <= x <= self.list_panel_x + self.list_panel_width):
+			return None
+		if not (self.list_panel_y + 60 <= y <= self.list_panel_y + self.list_panel_height):
+			return None
+		
+		# Calculate row index
+		relative_y = y - (self.list_panel_y + 60)
+		row_index = relative_y // self.row_height + self.scroll_offset
+		
+		if 0 <= row_index < len(self.games):
+			return row_index
+		return None
+	
+	def _ensure_visible(self, index: int):
+		"""Ensure the given index is visible in the scrollable list."""
+		if index < self.scroll_offset:
+			self.scroll_offset = index
+		elif index >= self.scroll_offset + self.visible_rows:
+			self.scroll_offset = index - self.visible_rows + 1
+	
+	def draw(self) -> None:
+		"""Draw the past records screen."""
+		self.screen.fill(self.bg_color)
+		
+		# Draw title
+		title = "Past Game Records"
+		title_surface = self.title_font.render(title, True, (200, 210, 255))
+		title_rect = title_surface.get_rect(center=(self.screen_width // 2, 80))
+		self.screen.blit(title_surface, title_rect)
+		
+		# Draw buttons
+		self.back_button.draw(self.screen)
+		self.view_button.draw(self.screen)
+		
+		# Draw list panel
+		list_rect = pygame.Rect(self.list_panel_x, self.list_panel_y, self.list_panel_width, self.list_panel_height)
+		pygame.draw.rect(self.screen, self.panel_color, list_rect, border_radius=10)
+		pygame.draw.rect(self.screen, (80, 90, 105), list_rect, width=2, border_radius=10)
+		
+		# Draw column headers
+		header_y = self.list_panel_y + 10
+		header_font = load_font(18)
+		headers = [
+			("Game #", 50),
+			("Players", 150),
+			("Winner", 450),
+			("Moves", 570),
+			("Duration", 620)
+		]
+		
+		for header_text, x_offset in headers:
+			header_surface = header_font.render(header_text, True, (150, 160, 180))
+			self.screen.blit(header_surface, (self.list_panel_x + x_offset, header_y))
+		
+		# Draw separator line
+		pygame.draw.line(self.screen, (80, 90, 105),
+		                (self.list_panel_x + 10, self.list_panel_y + 50),
+		                (self.list_panel_x + self.list_panel_width - 10, self.list_panel_y + 50), 2)
+		
+		# Draw games
+		if not self.games:
+			no_games_text = "No games found. Play some games to see them here!"
+			text_surface = self.font.render(no_games_text, True, (150, 150, 150))
+			text_rect = text_surface.get_rect(center=(self.screen_width // 2, self.screen_height // 2))
+			self.screen.blit(text_surface, text_rect)
+			return
+		
+		# Create clipping region for scrollable list
+		clip_rect = pygame.Rect(self.list_panel_x, self.list_panel_y + 60,
+		                        self.list_panel_width, self.list_panel_height - 60)
+		self.screen.set_clip(clip_rect)
+		
+		# Draw visible games
+		for i, game in enumerate(self.games[self.scroll_offset:self.scroll_offset + self.visible_rows + 1]):
+			actual_index = i + self.scroll_offset
+			y = self.list_panel_y + 60 + i * self.row_height
+			
+			# Draw row background
+			row_rect = pygame.Rect(self.list_panel_x + 10, y, self.list_panel_width - 20, self.row_height - 5)
+			
+			if actual_index == self.selected_game_index:
+				pygame.draw.rect(self.screen, self.selected_color, row_rect, border_radius=5)
+			elif actual_index == self.hovered_index:
+				pygame.draw.rect(self.screen, self.hover_color, row_rect, border_radius=5)
+			
+			# Format game data
+			game_id = f"#{game['id']}"
+			players = f"{game['white_player']} vs {game['black_player']}"
+			winner = game['winner'].capitalize() if game['winner'] else 'Draw'
+			moves = str(game['total_moves'])
+			duration_sec = game['duration_seconds']
+			duration = f"{duration_sec // 60}:{duration_sec % 60:02d}"
+			
+			# Truncate long player names
+			if len(players) > 35:
+				players = players[:32] + "..."
+			
+			# Draw game data
+			data_y = y + 30
+			data = [
+				(game_id, 50, (220, 220, 230)),
+				(players, 150, (200, 200, 210)),
+				(winner, 450, (255, 215, 0) if game['result_type'] == 'checkmate' else (180, 180, 190)),
+				(moves, 570, (180, 180, 190)),
+				(duration, 620, (180, 180, 190))
+			]
+			
+			for text, x_offset, color in data:
+				text_surface = self.small_font.render(text, True, color)
+				self.screen.blit(text_surface, (self.list_panel_x + x_offset, data_y))
+			
+			# Draw result type (checkmate, stalemate, etc.)
+			if game['result_type']:
+				result_surface = load_font(12).render(game['result_type'], True, (120, 120, 130))
+				self.screen.blit(result_surface, (self.list_panel_x + 450, data_y + 20))
+		
+		# Clear clipping
+		self.screen.set_clip(None)
+		
+		# Draw scroll indicator if needed
+		if len(self.games) > self.visible_rows:
+			scroll_pct = self.scroll_offset / max(1, len(self.games) - self.visible_rows)
+			indicator_height = max(30, (self.visible_rows / len(self.games)) * (self.list_panel_height - 60))
+			indicator_y = self.list_panel_y + 60 + scroll_pct * (self.list_panel_height - 60 - indicator_height)
+			
+			scroll_rect = pygame.Rect(self.list_panel_x + self.list_panel_width - 15, indicator_y, 10, indicator_height)
+			pygame.draw.rect(self.screen, (100, 110, 130), scroll_rect, border_radius=5)
+		
+		# Draw game count
+		count_text = f"Showing {min(len(self.games), self.visible_rows)} of {len(self.games)} games"
+		count_surface = self.small_font.render(count_text, True, (130, 130, 140))
+		self.screen.blit(count_surface, (self.list_panel_x + 10, self.screen_height - 60))
+
+
+class GameReplayScreen:
+	"""Screen to replay a past game move by move."""
+	
+	def __init__(self, screen: pygame.Surface, game_id: int):
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+		self.game_id = game_id
+		
+		# Fonts
+		self.font = load_font(18)
+		self.title_font = load_font(24)
+		self.small_font = load_font(15)
+		
+		# Colors
+		self.bg_color = (28, 30, 36)
+		self.panel_color = (35, 38, 45)
+		self.highlight_color = (60, 70, 90)
+		
+		# Load game data from database
+		self.db = get_database()
+		self.game_data = self.db.get_game_by_id(game_id)
+		all_moves = self.db.get_game_moves(game_id)
+		
+		# Validate data
+		if not self.game_data:
+			raise ValueError(f"Game {game_id} not found in database")
+		
+		# Load assets
+		self.assets = get_asset_loader()
+		self.assets.load_board("blue.png")
+		self.assets.load_pieces("cburnett")
+		self.assets.load_sounds()
+		
+		# Pre-validate moves and filter out invalid ones
+		self.moves = self._validate_and_filter_moves(all_moves)
+		
+		# Initialize chess engine in replay mode
+		self.engine = ChessEngine()
+		
+		# Replay state
+		self.current_move_index = 0
+		self.max_moves = len(self.moves)
+		self.last_move_from = None
+		self.last_move_to = None
+		
+		# Board configuration - centered with room for move panel
+		self.board_size = 640
+		self.square_size = self.board_size // 8
+		self.board_offset_x = 100
+		self.board_offset_y = 180
+		
+		# Move list panel
+		self.move_panel_width = 300
+		self.move_panel_height = self.board_size
+		self.move_panel_x = self.board_offset_x + self.board_size + 20
+		self.move_panel_y = self.board_offset_y
+		
+		# Control buttons
+		button_y = self.board_offset_y + self.board_size + 20
+		button_width = 130
+		button_spacing = 10
+		total_width = button_width * 4 + button_spacing * 3
+		start_x = (self.screen_width - total_width) // 2
+		
+		self.back_button = Button(50, 50, 150, 50, "← Back", self.font)
+		self.first_button = Button(start_x, button_y, button_width, 50, "⏮ First", self.font)
+		self.prev_button = Button(start_x + button_width + button_spacing, button_y, button_width, 50, "◀ Previous", self.font)
+		self.next_button = Button(start_x + (button_width + button_spacing) * 2, button_y, button_width, 50, "Next ▶", self.font)
+		self.last_button = Button(start_x + (button_width + button_spacing) * 3, button_y, button_width, 50, "Last ⏭", self.font)
+		
+		self._update_button_states()
+	
+	def _validate_and_filter_moves(self, all_moves: list) -> list:
+		"""Validate moves and return only those that can be successfully applied."""
+		if not all_moves:
+			return []
+		
+		# Test apply all moves and keep only successful ones
+		test_engine = ChessEngine()
+		valid_moves = []
+		
+		for i, move in enumerate(all_moves):
+			try:
+				from_pos = Position.from_algebraic(move['from_pos'])
+				to_pos = Position.from_algebraic(move['to_pos'])
+				
+				# Try to make the move
+				success = test_engine.make_move(from_pos, to_pos)
+				
+				if success:
+					# Handle promotion if needed
+					if test_engine.promotion_pending:
+						test_engine.promote_pawn(PieceType.QUEEN)
+						test_engine.board.turn = Color.BLACK if test_engine.board.turn == Color.WHITE else Color.WHITE
+						test_engine.board.is_check = test_engine.is_in_check(test_engine.board.turn)
+						test_engine.board.is_checkmate = test_engine.is_checkmate(test_engine.board.turn)
+					
+					valid_moves.append(move)
+			except Exception:
+				# Skip invalid moves silently
+				pass
+		
+		if len(valid_moves) < len(all_moves):
+			skipped = len(all_moves) - len(valid_moves)
+			print(f"Info: Loaded {len(valid_moves)} valid moves (skipped {skipped} invalid)")
+		
+		return valid_moves
+	
+	def _update_button_states(self):
+		"""Update enabled/disabled state of navigation buttons."""
+		self.first_button.disabled = self.current_move_index == 0
+		self.prev_button.disabled = self.current_move_index == 0
+		self.next_button.disabled = self.current_move_index >= self.max_moves
+		self.last_button.disabled = self.current_move_index >= self.max_moves
+	
+	def _apply_moves_up_to_index(self):
+		"""Reset board and apply all moves up to current index."""
+		# Reset engine to initial state
+		self.engine = ChessEngine()
+		self.last_move_from = None
+		self.last_move_to = None
+		
+		# Apply each move up to current index
+		# Since moves are pre-validated, they should all succeed
+		for i in range(min(self.current_move_index, len(self.moves))):
+			move = self.moves[i]
+			
+			from_pos = Position.from_algebraic(move['from_pos'])
+			to_pos = Position.from_algebraic(move['to_pos'])
+			
+			# Make the move (pre-validated, so should succeed)
+			self.engine.make_move(from_pos, to_pos)
+			
+			# Handle promotion if needed
+			if self.engine.promotion_pending:
+				self.engine.promote_pawn(PieceType.QUEEN)
+				self.engine.board.turn = Color.BLACK if self.engine.board.turn == Color.WHITE else Color.WHITE
+				self.engine.board.is_check = self.engine.is_in_check(self.engine.board.turn)
+				self.engine.board.is_checkmate = self.engine.is_checkmate(self.engine.board.turn)
+			
+			# Save last move for highlighting
+			if i == self.current_move_index - 1:
+				self.last_move_from = from_pos
+				self.last_move_to = to_pos
+	
+	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
+		"""Handle replay screen events."""
+		mouse_pos = pygame.mouse.get_pos()
+		mouse_pressed = pygame.mouse.get_pressed()
+		
+		# Update buttons
+		self.back_button.update(mouse_pos)
+		self.first_button.update(mouse_pos)
+		self.prev_button.update(mouse_pos)
+		self.next_button.update(mouse_pos)
+		self.last_button.update(mouse_pos)
+		
+		for event in events:
+			if event.type == pygame.KEYDOWN:
+				if event.key == pygame.K_ESCAPE:
+					return 'past_records'
+				elif event.key == pygame.K_LEFT and not self.prev_button.disabled:
+					self.current_move_index -= 1
+					self._apply_moves_up_to_index()
+					self._update_button_states()
+				elif event.key == pygame.K_RIGHT and not self.next_button.disabled:
+					self.current_move_index += 1
+					self._apply_moves_up_to_index()
+					self._update_button_states()
+				elif event.key == pygame.K_HOME and not self.first_button.disabled:
+					self.current_move_index = 0
+					self._apply_moves_up_to_index()
+					self._update_button_states()
+				elif event.key == pygame.K_END and not self.last_button.disabled:
+					self.current_move_index = self.max_moves
+					self._apply_moves_up_to_index()
+					self._update_button_states()
+			
+			elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+				if self.back_button.is_clicked(mouse_pos, mouse_pressed):
+					return 'past_records'
+				elif self.first_button.is_clicked(mouse_pos, mouse_pressed) and not self.first_button.disabled:
+					self.current_move_index = 0
+					self._apply_moves_up_to_index()
+					self._update_button_states()
+				elif self.prev_button.is_clicked(mouse_pos, mouse_pressed) and not self.prev_button.disabled:
+					self.current_move_index -= 1
+					self._apply_moves_up_to_index()
+					self._update_button_states()
+				elif self.next_button.is_clicked(mouse_pos, mouse_pressed) and not self.next_button.disabled:
+					self.current_move_index += 1
+					self._apply_moves_up_to_index()
+					self._update_button_states()
+				elif self.last_button.is_clicked(mouse_pos, mouse_pressed) and not self.last_button.disabled:
+					self.current_move_index = self.max_moves
+					self._apply_moves_up_to_index()
+					self._update_button_states()
+		
+		return None
+	
+	def draw(self) -> None:
+		"""Draw the replay screen."""
+		self.screen.fill(self.bg_color)
+		
+		# Draw title
+		title = f"Game #{self.game_id} Replay"
+		title_surface = self.title_font.render(title, True, (200, 210, 255))
+		title_rect = title_surface.get_rect(center=(self.screen_width // 2, 40))
+		self.screen.blit(title_surface, title_rect)
+		
+		# Draw game info
+		info_y = 75
+		white_player = self.game_data['white_player']
+		black_player = self.game_data['black_player']
+		winner = self.game_data['winner'].capitalize() if self.game_data['winner'] else 'Draw'
+		
+		info_text = f"{white_player} (White) vs {black_player} (Black) • Winner: {winner}"
+		info_surface = self.small_font.render(info_text, True, (180, 190, 210))
+		info_rect = info_surface.get_rect(center=(self.screen_width // 2, info_y))
+		self.screen.blit(info_surface, info_rect)
+		
+		# Draw current position info
+		position_y = 110
+		current_turn = "White" if self.engine.board.turn == Color.WHITE else "Black"
+		if self.current_move_index == 0:
+			position_text = "Starting Position"
+		elif self.current_move_index >= self.max_moves:
+			position_text = "Final Position"
+		else:
+			last_move = self.moves[self.current_move_index - 1] if self.current_move_index > 0 else None
+			if last_move:
+				position_text = f"After Move {self.current_move_index}: {last_move['notation']} • Turn: {current_turn}"
+			else:
+				position_text = f"Position {self.current_move_index} • Turn: {current_turn}"
+		
+		position_surface = self.font.render(position_text, True, (220, 220, 230))
+		position_rect = position_surface.get_rect(center=(self.screen_width // 2, position_y))
+		self.screen.blit(position_surface, position_rect)
+		
+		# Draw buttons
+		self.back_button.draw(self.screen)
+		self.first_button.draw(self.screen)
+		self.prev_button.draw(self.screen)
+		self.next_button.draw(self.screen)
+		self.last_button.draw(self.screen)
+		
+		# Draw board background
+		board_surface = self.assets.get_board((self.board_size, self.board_size))
+		if board_surface:
+			self.screen.blit(board_surface, (self.board_offset_x, self.board_offset_y))
+		else:
+			self._draw_simple_board()
+		
+		# Highlight last move
+		if self.last_move_from and self.last_move_to:
+			self._highlight_square(self.last_move_from, (255, 255, 100, 100))
+			self._highlight_square(self.last_move_to, (255, 255, 100, 120))
+		
+		# Highlight king if in check
+		if self.engine.board.is_check:
+			king_pos = self.engine._find_king(self.engine.board.turn)
+			if king_pos:
+				self._highlight_square(king_pos, (255, 80, 80, 150))
+		
+		# Draw pieces
+		for piece in self.engine.board.pieces:
+			pos = piece.primary_position
+			if pos:
+				sprite = self.assets.get_piece_sprite(
+					piece.piece_type,
+					piece.color,
+					(self.square_size, self.square_size)
+				)
+				
+				if sprite:
+					x = self.board_offset_x + pos.col * self.square_size
+					y = self.board_offset_y + pos.row * self.square_size
+					self.screen.blit(sprite, (x, y))
+		
+		# Draw board coordinates
+		self._draw_board_coordinates()
+		
+		# Draw move list panel
+		self._draw_move_panel()
+		
+		# Draw move counter
+		move_counter = f"Move {self.current_move_index} / {self.max_moves}"
+		counter_surface = self.font.render(move_counter, True, (200, 200, 210))
+		counter_rect = counter_surface.get_rect(center=(self.screen_width // 2, self.board_offset_y + self.board_size + 90))
+		self.screen.blit(counter_surface, counter_rect)
+	
+	def _draw_move_panel(self):
+		"""Draw the move list panel."""
+		# Draw panel background
+		panel_rect = pygame.Rect(self.move_panel_x, self.move_panel_y, self.move_panel_width, self.move_panel_height)
+		pygame.draw.rect(self.screen, self.panel_color, panel_rect, border_radius=10)
+		pygame.draw.rect(self.screen, (80, 90, 105), panel_rect, width=2, border_radius=10)
+		
+		# Draw title
+		title = "Move History"
+		title_surface = load_font(26).render(title, True, (180, 180, 200))
+		title_rect = title_surface.get_rect(centerx=self.move_panel_x + self.move_panel_width // 2, top=self.move_panel_y + 10)
+		self.screen.blit(title_surface, title_rect)
+		
+		# Check if there are no valid moves
+		if not self.moves:
+			no_moves_text = "No valid moves to replay"
+			no_moves_surface = self.small_font.render(no_moves_text, True, (150, 150, 150))
+			no_moves_rect = no_moves_surface.get_rect(
+				centerx=self.move_panel_x + self.move_panel_width // 2,
+				centery=self.move_panel_y + self.move_panel_height // 2
+			)
+			self.screen.blit(no_moves_surface, no_moves_rect)
+			return
+		
+		# Create clipping region
+		clip_rect = pygame.Rect(self.move_panel_x + 10, self.move_panel_y + 50,
+		                        self.move_panel_width - 20, self.move_panel_height - 60)
+		self.screen.set_clip(clip_rect)
+		
+		# Draw moves
+		y_offset = self.move_panel_y + 50
+		line_height = 25
+		move_font = load_font(18)
+		
+		# Calculate scroll position to keep current move visible
+		visible_lines = (self.move_panel_height - 60) // line_height
+		start_index = max(0, self.current_move_index - visible_lines + 3)
+		
+		for i, move in enumerate(self.moves[start_index:start_index + visible_lines], start=start_index):
+			y = y_offset + (i - start_index) * line_height
+			
+			# Highlight current move
+			if i == self.current_move_index - 1:
+				highlight_rect = pygame.Rect(self.move_panel_x + 10, y - 2, self.move_panel_width - 20, line_height)
+				pygame.draw.rect(self.screen, (60, 70, 90), highlight_rect, border_radius=3)
+			
+			# Format move number and notation
+			move_num = i + 1
+			color_text = "White" if move['color'] == 'white' else "Black"
+			notation = move['notation']
+			check_mark = " ✓" if move['is_checkmate'] else (" +" if move['is_check'] else "")
+			
+			# Draw move
+			move_text = f"{move_num}. {color_text}: {notation}{check_mark}"
+			text_color = (240, 240, 240) if i < self.current_move_index else (150, 150, 150)
+			move_surface = move_font.render(move_text, True, text_color)
+			self.screen.blit(move_surface, (self.move_panel_x + 20, y))
+		
+		# Clear clipping
+		self.screen.set_clip(None)
+	
+	def _highlight_square(self, pos: Position, color: tuple) -> None:
+		"""Highlight a square on the board."""
+		x = self.board_offset_x + pos.col * self.square_size
+		y = self.board_offset_y + pos.row * self.square_size
+		
+		highlight = pygame.Surface((self.square_size, self.square_size))
+		highlight.set_alpha(color[3] if len(color) > 3 else 128)
+		highlight.fill(color[:3])
+		self.screen.blit(highlight, (x, y))
+	
+	def _draw_board_coordinates(self) -> None:
+		"""Draw row and column labels around the board."""
+		coord_font = load_font(16)
+		files = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+		ranks = ['8', '7', '6', '5', '4', '3', '2', '1']
+		
+		# Draw file labels (a-h) at bottom
+		for col, file in enumerate(files):
+			x = self.board_offset_x + col * self.square_size + self.square_size // 2
+			y = self.board_offset_y + self.board_size + 10
+			label = coord_font.render(file, True, (150, 150, 160))
+			label_rect = label.get_rect(center=(x, y))
+			self.screen.blit(label, label_rect)
+		
+		# Draw rank labels (1-8) on left
+		for row, rank in enumerate(ranks):
+			x = self.board_offset_x - 20
+			y = self.board_offset_y + row * self.square_size + self.square_size // 2
+			label = coord_font.render(rank, True, (150, 150, 160))
+			label_rect = label.get_rect(center=(x, y))
+			self.screen.blit(label, label_rect)
+	
+	def _draw_simple_board(self):
+		"""Draw a simple fallback chess board."""
+		light_color = (240, 217, 181)
+		dark_color = (181, 136, 99)
+		
+		for row in range(8):
+			for col in range(8):
+				color = light_color if (row + col) % 2 == 0 else dark_color
+				x = self.board_offset_x + col * self.square_size
+				y = self.board_offset_y + row * self.square_size
+				pygame.draw.rect(self.screen, color, (x, y, self.square_size, self.square_size))
+
+
 class GameScreen:
 	"""Chess game screen with board and pieces."""
 	
@@ -328,16 +957,19 @@ class GameScreen:
 		self.screen = screen
 		self.screen_width = screen.get_width()
 		self.screen_height = screen.get_height()
-		self.font = load_font(28)
-		self.small_font = load_font(18)
-		self.title_font = load_font(32)
+		self.font = load_font(22)
+		self.small_font = load_font(16)
+		self.title_font = load_font(26)
 		
 		# Initialize chess engine and assets
 		from backend.engine import ChessEngine
 		from frontend.assets import get_asset_loader
 		
-		self.engine = ChessEngine()
+		self.engine = ChessEngine(track_in_db=True)
 		self.assets = get_asset_loader()
+		
+		# Start tracked game in database
+		self.engine.start_tracked_game("Player 1", "Player 2")
 		
 		# Load Lichess assets
 		self.assets.load_board("blue.png")
@@ -385,6 +1017,13 @@ class GameScreen:
 		self.bg_color = (28, 30, 36)
 		self.panel_color = (35, 38, 45)
 		self.panel_border_color = (60, 65, 75)
+		
+		# Animation state
+		self.animating_piece = None
+		self.animation_start = None
+		self.animation_from = None
+		self.animation_to = None
+		self.animation_duration = 0.25  # 250ms
 	
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
 		"""Handle game events."""
@@ -420,6 +1059,9 @@ class GameScreen:
 							self.game_end_time = time.time()
 							winner = Color.WHITE if self.engine.board.turn == Color.BLACK else Color.BLACK
 							self.victory_screen = VictoryScreen(self.screen, winner, self._format_game_duration())
+							# Complete tracked game in database
+							duration_seconds = int(self.game_end_time - self.game_start_time)
+							self.engine.complete_tracked_game(duration_seconds)
 							self.assets.play_sound('checkmate')
 						elif self.engine.board.is_check:
 							self.assets.play_sound('check')
@@ -468,6 +1110,13 @@ class GameScreen:
 						if self.selected_piece and self.selected_pos:
 							# Try to move
 							target_piece = self.engine.board.get_piece_at(clicked_pos)
+							
+							# Start animation
+							self.animating_piece = self.selected_piece
+							self.animation_from = self.selected_pos
+							self.animation_to = clicked_pos
+							self.animation_start = time.time()
+							
 							success = self.engine.make_move(self.selected_pos, clicked_pos)
 							
 							if success:
@@ -481,6 +1130,9 @@ class GameScreen:
 										self.game_end_time = time.time()
 										winner = Color.WHITE if self.engine.board.turn == Color.BLACK else Color.BLACK
 										self.victory_screen = VictoryScreen(self.screen, winner, self._format_game_duration())
+										# Complete tracked game in database
+										duration_seconds = int(self.game_end_time - self.game_start_time)
+										self.engine.complete_tracked_game(duration_seconds)
 										self.assets.play_sound('checkmate')
 									elif self.engine.board.is_check:
 										self.assets.play_sound('check')
@@ -556,6 +1208,10 @@ class GameScreen:
 		for piece in self.engine.board.pieces:
 			pos = piece.primary_position
 			if pos:
+				# Skip animating piece during animation
+				if self.animating_piece and piece == self.animating_piece and self._is_animating():
+					continue
+				
 				sprite = self.assets.get_piece_sprite(
 					piece.piece_type,
 					piece.color,
@@ -566,6 +1222,9 @@ class GameScreen:
 					x = self.board_offset_x + pos.col * self.square_size
 					y = self.board_offset_y + pos.row * self.square_size
 					self.screen.blit(sprite, (x, y))
+		
+		# Draw animating piece on top
+		self._draw_animated_piece()
 		
 		# Draw promotion dialog if active
 		if self.promotion_dialog:
@@ -580,6 +1239,62 @@ class GameScreen:
 		
 		# Draw timer
 		self._draw_timer()
+	
+	def _is_animating(self) -> bool:
+		"""Check if a piece is currently animating."""
+		if not self.animation_start or not self.animating_piece:
+			return False
+		
+		elapsed = time.time() - self.animation_start
+		return elapsed < self.animation_duration
+	
+	def _get_animation_progress(self) -> float:
+		"""Get current animation progress (0.0 to 1.0) with easing."""
+		if not self._is_animating():
+			return 1.0
+		
+		elapsed = time.time() - self.animation_start
+		progress = min(1.0, elapsed / self.animation_duration)
+		
+		# Ease-out quadratic for smooth deceleration
+		progress = 1.0 - (1.0 - progress) ** 2
+		
+		return progress
+	
+	def _draw_animated_piece(self) -> None:
+		"""Draw the currently animating piece at interpolated position."""
+		if not self._is_animating() or not self.animating_piece:
+			return
+		
+		# Get animation progress
+		progress = self._get_animation_progress()
+		
+		# Calculate interpolated position
+		start_x = self.board_offset_x + self.animation_from.col * self.square_size
+		start_y = self.board_offset_y + self.animation_from.row * self.square_size
+		end_x = self.board_offset_x + self.animation_to.col * self.square_size
+		end_y = self.board_offset_y + self.animation_to.row * self.square_size
+		
+		current_x = start_x + (end_x - start_x) * progress
+		current_y = start_y + (end_y - start_y) * progress
+		
+		# Get piece sprite
+		sprite = self.assets.get_piece_sprite(
+			self.animating_piece.piece_type,
+			self.animating_piece.color,
+			(self.square_size, self.square_size)
+		)
+		
+		if sprite:
+			# Draw with slight elevation effect (shadow)
+			shadow_offset = 3
+			shadow = pygame.Surface((self.square_size, self.square_size))
+			shadow.set_alpha(60)
+			shadow.fill((0, 0, 0))
+			self.screen.blit(shadow, (current_x + shadow_offset, current_y + shadow_offset))
+			
+			# Draw the piece
+			self.screen.blit(sprite, (current_x, current_y))
 	
 	def _draw_header(self) -> None:
 		"""Draw the game header with title."""
@@ -812,6 +1527,8 @@ def run_pygame_app() -> None:
 	current_screen = 'menu'
 	menu = MainMenu(screen)
 	game = None
+	past_records_screen = None
+	replay_screen = None
 	
 	running = True
 	while running:
@@ -827,11 +1544,40 @@ def run_pygame_app() -> None:
 			if action == 'new_game':
 				current_screen = 'game'
 				game = GameScreen(screen)  # Create new game
+			elif action == 'past_records':
+				current_screen = 'past_records'
+				past_records_screen = PastRecordsScreen(screen)
 			elif action == 'settings':
 				print("Settings not implemented yet")
 			elif action == 'quit':
 				running = False
 			menu.draw()
+		
+		elif current_screen == 'past_records':
+			if past_records_screen:
+				action = past_records_screen.handle_events(events)
+				if action == 'menu':
+					current_screen = 'menu'
+					past_records_screen = None
+				elif action and action.startswith('replay:'):
+					# Extract game ID from action
+					game_id = int(action.split(':')[1])
+					current_screen = 'replay'
+					replay_screen = GameReplayScreen(screen, game_id)
+				
+				if past_records_screen:  # Only draw if screen still exists
+					past_records_screen.draw()
+		
+		elif current_screen == 'replay':
+			if replay_screen:
+				action = replay_screen.handle_events(events)
+				if action == 'past_records':
+					current_screen = 'past_records'
+					replay_screen = None
+					past_records_screen = PastRecordsScreen(screen)  # Reload to refresh data
+				
+				if replay_screen:  # Only draw if screen still exists
+					replay_screen.draw()
 		
 		elif current_screen == 'game':
 			if game:

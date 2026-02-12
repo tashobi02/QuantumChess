@@ -8,10 +8,17 @@ import copy
 class ChessEngine:
 	"""Chess game engine handling move validation and game logic."""
 	
-	def __init__(self, board: Optional[ChessBoard] = None):
+	def __init__(self, board: Optional[ChessBoard] = None, track_in_db: bool = False):
 		self.board = board if board else ChessBoard()
 		self.promotion_pending = None  # (piece, position) for pawn promotion
 		self.board_states: List[ChessBoard] = []  # For undo functionality
+		
+		# Database tracking
+		self.track_in_db = track_in_db
+		self.current_game_id: Optional[int] = None
+		if track_in_db:
+			from backend.database import get_database
+			self.db = get_database()
 	
 	def get_legal_moves(self, piece: Piece) -> List[Position]:
 		"""Get all legal moves for a piece."""
@@ -348,6 +355,15 @@ class ChessEngine:
 		self.board.move_history.append((from_pos, to_pos))
 		self.board.move_history_notation.append(move_notation)
 		
+		# Record in database if tracking
+		if self.track_in_db and self.current_game_id is not None:
+			# Update check status first
+			next_turn = Color.BLACK if self.board.turn == Color.WHITE else Color.WHITE
+			is_check = self.is_in_check(next_turn)
+			is_checkmate = self.is_checkmate(next_turn) if is_check else False
+			
+			self._record_move_in_db(from_pos, to_pos, piece, captured, move_notation)
+		
 		# Switch turn
 		self.board.turn = Color.BLACK if self.board.turn == Color.WHITE else Color.WHITE
 		
@@ -397,3 +413,79 @@ class ChessEngine:
 	def can_undo(self) -> bool:
 		"""Check if there are moves that can be undone."""
 		return len(self.board_states) > 0
+	
+	# ============ DATABASE INTEGRATION ============
+	
+	def start_tracked_game(self, white_player: str = "Player 1", black_player: str = "Player 2"):
+		"""Start a new game tracked in the database.
+		
+		Args:
+			white_player: Name of white player
+			black_player: Name of black player
+		"""
+		if self.track_in_db:
+			self.current_game_id = self.db.start_game(white_player, black_player)
+	
+	def complete_tracked_game(self, duration_seconds: int, notes: Optional[str] = None):
+		"""Complete the current tracked game.
+		
+		Args:
+			duration_seconds: Game duration in seconds
+			notes: Optional notes about the game
+		"""
+		if not self.track_in_db or self.current_game_id is None:
+			return
+		
+		# Determine winner and result type
+		winner = None
+		result_type = "incomplete"
+		
+		if self.board.is_checkmate:
+			# Winner is opposite of current turn (since current turn is in checkmate)
+			winner = 'white' if self.board.turn == Color.BLACK else 'black'
+			result_type = "checkmate"
+		elif self.is_stalemate(self.board.turn):
+			winner = None
+			result_type = "stalemate"
+		
+		total_moves = len(self.board.move_history)
+		
+		self.db.complete_game(
+			self.current_game_id,
+			winner,
+			result_type,
+			total_moves,
+			duration_seconds,
+			notes
+		)
+	
+	def _record_move_in_db(self, from_pos: Position, to_pos: Position, piece: Piece, 
+	                       captured: Optional[Piece], move_notation: str):
+		"""Record a move in the database.
+		
+		Args:
+			from_pos: Starting position
+			to_pos: Ending position
+			piece: Piece that moved
+			captured: Captured piece, if any
+			move_notation: Algebraic notation of the move
+		"""
+		if not self.track_in_db or self.current_game_id is None:
+			return
+		
+		move_number = len(self.board.move_history)
+		color = 'white' if piece.color == Color.WHITE else 'black'
+		captured_piece = captured.piece_type.value if captured else None
+		
+		self.db.record_move(
+			self.current_game_id,
+			move_number,
+			color,
+			move_notation,
+			from_pos.to_algebraic(),
+			to_pos.to_algebraic(),
+			piece.piece_type.value,
+			captured_piece,
+			self.board.is_check,
+			self.board.is_checkmate
+		)

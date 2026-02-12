@@ -1,8 +1,15 @@
 """Test script to verify Lichess assets are loading correctly."""
 
+import sys
+from pathlib import Path
+
+# Add parent directory to path for imports
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
 import pygame
-from assets import get_asset_loader
+from frontend.assets import get_asset_loader
 from backend.state import PieceType, Color
+
 
 def test_assets():
 	"""Test asset loading."""
@@ -77,6 +84,7 @@ def test_assets():
 	print("=" * 60)
 	
 	pygame.quit()
+
 
 if __name__ == "__main__":
 	test_assets()
