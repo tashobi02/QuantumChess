@@ -1,7 +1,7 @@
 import sys
 from pathlib import Path
 
-from interface.cli import run_cli
+from frontend.cli import run_cli
 
 
 def _print_section(title: str, items: list[str]) -> None:
@@ -46,7 +46,7 @@ def main() -> None:
 		run_cli()
 		return
 	# Lazy import to avoid pygame dependency during tests.
-	from interface.pygame_gui import run_pygame_gui
+	from frontend.pygame_gui import run_pygame_gui
 
 	run_pygame_gui()
 

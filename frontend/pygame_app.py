@@ -18,7 +18,6 @@ def load_font(size: int) -> pygame.font.Font:
 			font = pygame.font.SysFont(font_name, size)
 			# Check if we actually got the font we requested
 			if font_name.lower() in font.get_name().lower():
-				print(f"Loaded font: {font.get_name()}")
 				return font
 		except Exception as e:
 			continue
@@ -32,13 +31,11 @@ def load_font(size: int) -> pygame.font.Font:
 	for font_path in font_paths:
 		try:
 			font = pygame.font.Font(font_path, size)
-			print(f"Loaded font from file: {font_path}")
 			return font
 		except Exception as e:
 			continue
 	
 	# Fallback to default
-	print(f"Using default font (JetBrains Mono not found)")
 	return pygame.font.Font(None, size)
 
 
@@ -644,7 +641,7 @@ class GameScreen:
 			status_text = turn_text
 			color = (200, 200, 200)
 		
-		status_surface = self.font.render(status_text, True, color)
+		status_surface = self.small_font.render(status_text, True, color)
 		status_rect = status_surface.get_rect(center=(self.screen_width // 2, status_y))
 		self.screen.blit(status_surface, status_rect)
 		

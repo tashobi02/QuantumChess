@@ -142,33 +142,67 @@ class AssetLoader:
 			return
 		
 		sound_dir = self.assets_dir / "sound" / "standard"
+		
+		# Note: Check and Checkmate files in Lichess are placeholders pointing to Silence.ogg
+		# We'll use alternative sounds or load them from parent directory
 		sound_files = {
 			'move': 'Move',
 			'capture': 'Capture',
-			'check': 'Check',
-			'checkmate': 'Checkmate',
 			'select': 'Select',
 		}
 		
+		# Special handling for check and checkmate
+		sound_files_special = {
+			'check': ['Error', 'GenericNotify'],  # Fallback options
+			'checkmate': ['LowTime', 'GenericNotify'],  # Fallback options
+		}
+		
+		# Load standard sounds
 		for sound_name, filename_base in sound_files.items():
 			# Try OGG first, then MP3 as fallback
 			for ext in ['.ogg', '.mp3']:
 				sound_path = sound_dir / (filename_base + ext)
 				if sound_path.exists():
 					try:
+						# Check file size to avoid loading placeholder files
+						if sound_path.stat().st_size < 100:  # Too small to be a real sound
+							continue
 						self.sounds[sound_name] = pygame.mixer.Sound(str(sound_path))
 						break  # Successfully loaded, no need to try other format
 					except Exception as e:
-						print(f"Error loading sound {sound_path.name}: {e}")
 						continue
 			
 			# If no format worked, set to None
 			if sound_name not in self.sounds:
 				self.sounds[sound_name] = None
 		
+		# Load special sounds with fallbacks
+		for sound_name, filename_bases in sound_files_special.items():
+			loaded = False
+			for filename_base in filename_bases:
+				for ext in ['.ogg', '.mp3']:
+					sound_path = sound_dir / (filename_base + ext)
+					if sound_path.exists():
+						try:
+							# Check file size to avoid loading placeholder files
+							if sound_path.stat().st_size < 100:
+								continue
+							self.sounds[sound_name] = pygame.mixer.Sound(str(sound_path))
+							loaded = True
+							break
+						except Exception as e:
+							continue
+				if loaded:
+					break
+			
+			# If no format worked, set to None
+			if sound_name not in self.sounds:
+				self.sounds[sound_name] = None
+		
 		loaded_count = len([s for s in self.sounds.values() if s])
+		total_count = len(sound_files) + len(sound_files_special)
 		if loaded_count > 0:
-			print(f"Loaded {loaded_count}/{len(sound_files)} sounds")
+			print(f"Loaded {loaded_count}/{total_count} sounds")
 		else:
 			print("Warning: No sounds were loaded successfully")
 	
