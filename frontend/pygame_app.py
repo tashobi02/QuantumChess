@@ -165,6 +165,25 @@ class PromotionDialog:
 			sprite = self.assets.get_piece_sprite(piece_type, self.color, (rect.width, rect.height))
 			if sprite:
 				self.screen.blit(sprite, rect)
+	
+	def resize(self, screen: pygame.Surface) -> None:
+		"""Resize the promotion dialog when window dimensions change."""
+		self.screen = screen
+		
+		# Recalculate dialog position (centered)
+		self.x = (screen.get_width() - self.width) // 2
+		self.y = (screen.get_height() - self.height) // 2
+		
+		# Recalculate piece selection areas
+		piece_size = 80
+		spacing = 20
+		start_x = self.x + (self.width - (piece_size * 4 + spacing * 3)) // 2
+		start_y = self.y + 60
+		
+		self.piece_rects = []
+		for i in range(4):
+			rect = pygame.Rect(start_x + i * (piece_size + spacing), start_y, piece_size, piece_size)
+			self.piece_rects.append(rect)
 
 
 class VictoryScreen:
@@ -260,6 +279,25 @@ class VictoryScreen:
 		# Draw buttons
 		self.new_game_button.draw(self.screen)
 		self.menu_button.draw(self.screen)
+	
+	def resize(self, screen: pygame.Surface) -> None:
+		"""Resize the victory screen when window dimensions change."""
+		self.screen = screen
+		
+		# Recalculate dialog position (centered)
+		self.x = (screen.get_width() - self.width) // 2
+		self.y = (screen.get_height() - self.height) // 2
+		
+		# Recalculate button positions
+		button_width = 200
+		button_spacing = 20
+		button_y = self.y + self.height - 100
+		center_x = self.x + self.width // 2
+		
+		self.new_game_button.rect.x = center_x - button_width - button_spacing // 2
+		self.new_game_button.rect.y = button_y
+		self.menu_button.rect.x = center_x + button_spacing // 2
+		self.menu_button.rect.y = button_y
 
 
 class MainMenu:
@@ -323,6 +361,30 @@ class MainMenu:
 		# Draw buttons
 		for button in self.buttons.values():
 			button.draw(self.screen)
+	
+	def resize(self, screen: pygame.Surface) -> None:
+		"""Resize the menu when window dimensions change."""
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+		
+		# Recalculate button positions
+		button_width = 300
+		button_height = 60
+		button_x = (self.screen_width - button_width) // 2
+		start_y = 280
+		spacing = 75
+		
+		button_positions = {
+			'new_game': start_y,
+			'past_records': start_y + spacing,
+			'settings': start_y + spacing * 2,
+			'quit': start_y + spacing * 3
+		}
+		
+		for button_name, y_pos in button_positions.items():
+			self.buttons[button_name].rect.x = button_x
+			self.buttons[button_name].rect.y = y_pos
 
 
 class PastRecordsScreen:
@@ -352,7 +414,7 @@ class PastRecordsScreen:
 		self.hovered_index = None
 		
 		# Game list panel
-		self.list_panel_width = 700
+		self.list_panel_width = 900
 		self.list_panel_height = 700
 		self.list_panel_x = (self.screen_width - self.list_panel_width) // 2
 		self.list_panel_y = 140
@@ -462,10 +524,10 @@ class PastRecordsScreen:
 		header_font = load_font(18)
 		headers = [
 			("Game #", 50),
-			("Players", 150),
-			("Winner", 450),
-			("Moves", 570),
-			("Duration", 620)
+			("Players", 200),
+			("Winner", 550),
+			("Moves", 720),
+			("Duration", 800)
 		]
 		
 		for header_text, x_offset in headers:
@@ -512,17 +574,17 @@ class PastRecordsScreen:
 			duration = f"{duration_sec // 60}:{duration_sec % 60:02d}"
 			
 			# Truncate long player names
-			if len(players) > 35:
-				players = players[:32] + "..."
+			if len(players) > 45:
+				players = players[:42] + "..."
 			
 			# Draw game data
 			data_y = y + 30
 			data = [
 				(game_id, 50, (220, 220, 230)),
-				(players, 150, (200, 200, 210)),
-				(winner, 450, (255, 215, 0) if game['result_type'] == 'checkmate' else (180, 180, 190)),
-				(moves, 570, (180, 180, 190)),
-				(duration, 620, (180, 180, 190))
+				(players, 200, (200, 200, 210)),
+				(winner, 550, (255, 215, 0) if game['result_type'] == 'checkmate' else (180, 180, 190)),
+				(moves, 720, (180, 180, 190)),
+				(duration, 800, (180, 180, 190))
 			]
 			
 			for text, x_offset, color in data:
@@ -532,7 +594,7 @@ class PastRecordsScreen:
 			# Draw result type (checkmate, stalemate, etc.)
 			if game['result_type']:
 				result_surface = load_font(12).render(game['result_type'], True, (120, 120, 130))
-				self.screen.blit(result_surface, (self.list_panel_x + 450, data_y + 20))
+				self.screen.blit(result_surface, (self.list_panel_x + 550, data_y + 20))
 		
 		# Clear clipping
 		self.screen.set_clip(None)
@@ -550,6 +612,21 @@ class PastRecordsScreen:
 		count_text = f"Showing {min(len(self.games), self.visible_rows)} of {len(self.games)} games"
 		count_surface = self.small_font.render(count_text, True, (130, 130, 140))
 		self.screen.blit(count_surface, (self.list_panel_x + 10, self.screen_height - 60))
+	
+	def resize(self, screen: pygame.Surface) -> None:
+		"""Resize the past records screen when window dimensions change."""
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+		
+		# Recalculate panel dimensions and positions
+		self.list_panel_x = (self.screen_width - self.list_panel_width) // 2
+		
+		# Update button positions
+		self.back_button.rect.x = 50
+		self.back_button.rect.y = 50
+		self.view_button.rect.x = self.screen_width - 200
+		self.view_button.rect.y = 50
 
 
 class GameReplayScreen:
@@ -601,12 +678,15 @@ class GameReplayScreen:
 		# Board configuration - centered with room for move panel
 		self.board_size = 640
 		self.square_size = self.board_size // 8
-		self.board_offset_x = 100
-		self.board_offset_y = 180
 		
 		# Move list panel
 		self.move_panel_width = 300
 		self.move_panel_height = self.board_size
+		
+		# Center board and move panel together
+		total_width = self.board_size + 20 + self.move_panel_width
+		self.board_offset_x = (self.screen_width - total_width) // 2
+		self.board_offset_y = 180
 		self.move_panel_x = self.board_offset_x + self.board_size + 20
 		self.move_panel_y = self.board_offset_y
 		
@@ -948,6 +1028,35 @@ class GameReplayScreen:
 				x = self.board_offset_x + col * self.square_size
 				y = self.board_offset_y + row * self.square_size
 				pygame.draw.rect(self.screen, color, (x, y, self.square_size, self.square_size))
+	
+	def resize(self, screen: pygame.Surface) -> None:
+		"""Resize the replay screen when window dimensions change."""
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+		
+		# Recalculate board and panel positions (centered together)
+		total_width = self.board_size + 20 + self.move_panel_width
+		self.board_offset_x = (self.screen_width - total_width) // 2
+		self.move_panel_x = self.board_offset_x + self.board_size + 20
+		
+		# Recalculate button positions
+		button_width = 130
+		button_spacing = 10
+		total_button_width = button_width * 4 + button_spacing * 3
+		start_x = (self.screen_width - total_button_width) // 2
+		button_y = self.board_offset_y + self.board_size + 20
+		
+		self.back_button.rect.x = 50
+		self.back_button.rect.y = 50
+		self.first_button.rect.x = start_x
+		self.first_button.rect.y = button_y
+		self.prev_button.rect.x = start_x + button_width + button_spacing
+		self.prev_button.rect.y = button_y
+		self.next_button.rect.x = start_x + (button_width + button_spacing) * 2
+		self.next_button.rect.y = button_y
+		self.last_button.rect.x = start_x + (button_width + button_spacing) * 3
+		self.last_button.rect.y = button_y
 
 
 class GameScreen:
@@ -1514,13 +1623,64 @@ class GameScreen:
 				top=y_offset + i * line_height
 			)
 			self.screen.blit(move_surface, move_rect)
+	
+	def resize(self, screen: pygame.Surface) -> None:
+		"""Resize the game screen when window dimensions change."""
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+		
+		# Recalculate board dimensions and position
+		self.board_offset_x = (self.screen_width - self.board_size) // 2
+		self.board_offset_y = (self.screen_height - self.board_size) // 2 - 10
+		
+		# Recalculate side panel positions
+		self.left_panel_x = self.board_offset_x - self.panel_width - 20
+		self.right_panel_x = self.board_offset_x + self.board_size + 20
+		self.panel_y = self.board_offset_y
+		
+		# Recalculate move history position
+		self.move_history_y = self.panel_y + self.panel_height + 20
+		
+		# Update undo button position
+		self.undo_button.rect.x = self.left_panel_x
+		self.undo_button.rect.y = self.panel_y + self.panel_height + 20
+		
+		# Update victory screen if it exists
+		if self.victory_screen:
+			self.victory_screen.resize(screen)
+		
+		# Update promotion dialog if it exists
+		if self.promotion_dialog:
+			self.promotion_dialog.resize(screen)
 
 
 def run_pygame_app() -> None:
 	"""Main application entry point."""
 	pygame.init()
-	screen = pygame.display.set_mode((1920, 1080))
+	
+	# Start with a reasonable default size (not fullscreen)
+	default_width = 1280
+	default_height = 720
+	
+	# Create resizable window with multiple flags for better compatibility
+	flags = pygame.RESIZABLE | pygame.DOUBLEBUF
+	screen = pygame.display.set_mode((default_width, default_height), flags)
 	pygame.display.set_caption("Quantum Chess")
+	
+	# Print debugging information
+	print(f"Window initialized: {default_width}x{default_height}")
+	print(f"Pygame version: {pygame.version.ver}")
+	print(f"SDL version: {pygame.version.SDL}")
+	print("\nControls:")
+	print("  - Drag window edges/corners to resize")
+	print("  - Press F11 to toggle fullscreen")
+	print("  - Window should be resizable\n")
+	
+	# Verify window properties
+	info = pygame.display.Info()
+	print(f"Display info: {info.current_w}x{info.current_h}")
+	
 	clock = pygame.time.Clock()
 	
 	# Game state
@@ -1530,13 +1690,75 @@ def run_pygame_app() -> None:
 	past_records_screen = None
 	replay_screen = None
 	
+	# Resize state management for smooth resizing
+	pending_resize = None  # (width, height) or None
+	last_resize_time = 0
+	resize_delay = 0.1  # Wait 100ms after resize stops for smooth performance
+	
 	running = True
+	is_fullscreen = False
+	
 	while running:
+		current_time = time.time()
 		events = pygame.event.get()
 		
 		for event in events:
 			if event.type == pygame.QUIT:
 				running = False
+			elif event.type == pygame.KEYDOWN:
+				# F11 to toggle fullscreen
+				if event.key == pygame.K_F11:
+					is_fullscreen = not is_fullscreen
+					if is_fullscreen:
+						screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+						print("Switched to fullscreen mode (F11 to exit)")
+					else:
+						screen = pygame.display.set_mode((default_width, default_height), pygame.RESIZABLE | pygame.DOUBLEBUF)
+						print("Switched to windowed mode (F11 for fullscreen)")
+					
+					# Resize current screen object after mode change
+					if current_screen == 'menu' and menu:
+						menu.resize(screen)
+					elif current_screen == 'game' and game:
+						game.resize(screen)
+					elif current_screen == 'past_records' and past_records_screen:
+						past_records_screen.resize(screen)
+					elif current_screen == 'replay' and replay_screen:
+						replay_screen.resize(screen)
+					
+					pending_resize = None  # Clear any pending resize
+						
+			elif event.type == pygame.VIDEORESIZE:
+				# Enforce minimum window size
+				min_width = 800
+				min_height = 600
+				new_width = max(event.w, min_width)
+				new_height = max(event.h, min_height)
+				
+				# Store resize for debounced processing (don't recreate surface immediately)
+				pending_resize = (new_width, new_height)
+				last_resize_time = current_time
+		
+		# Apply resize after delay (debounce to avoid lag during active dragging)
+		if pending_resize and (current_time - last_resize_time) >= resize_delay:
+			new_width, new_height = pending_resize
+			
+			# Update display surface only once after resize stops
+			flags = pygame.RESIZABLE | pygame.DOUBLEBUF
+			screen = pygame.display.set_mode((new_width, new_height), flags)
+			
+			# Resize current screen object's UI elements
+			if current_screen == 'menu' and menu:
+				menu.resize(screen)
+			elif current_screen == 'game' and game:
+				game.resize(screen)
+			elif current_screen == 'past_records' and past_records_screen:
+				past_records_screen.resize(screen)
+			elif current_screen == 'replay' and replay_screen:
+				replay_screen.resize(screen)
+			
+			# Clear pending resize
+			pending_resize = None
 		
 		# Handle current screen
 		if current_screen == 'menu':
