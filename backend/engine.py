@@ -354,22 +354,30 @@ class ChessEngine:
 		# Record move
 		self.board.move_history.append((from_pos, to_pos))
 		self.board.move_history_notation.append(move_notation)
+
+		# Compute post-move state for the side that is about to play.
+		next_turn = Color.BLACK if self.board.turn == Color.WHITE else Color.WHITE
+		is_check = self.is_in_check(next_turn)
+		is_checkmate = self.is_checkmate(next_turn) if is_check else False
 		
 		# Record in database if tracking
 		if self.track_in_db and self.current_game_id is not None:
-			# Update check status first
-			next_turn = Color.BLACK if self.board.turn == Color.WHITE else Color.WHITE
-			is_check = self.is_in_check(next_turn)
-			is_checkmate = self.is_checkmate(next_turn) if is_check else False
-			
-			self._record_move_in_db(from_pos, to_pos, piece, captured, move_notation)
+			self._record_move_in_db(
+				from_pos,
+				to_pos,
+				piece,
+				captured,
+				move_notation,
+				is_check,
+				is_checkmate,
+			)
 		
 		# Switch turn
-		self.board.turn = Color.BLACK if self.board.turn == Color.WHITE else Color.WHITE
+		self.board.turn = next_turn
 		
 		# Update check and checkmate status
-		self.board.is_check = self.is_in_check(self.board.turn)
-		self.board.is_checkmate = self.is_checkmate(self.board.turn)
+		self.board.is_check = is_check
+		self.board.is_checkmate = is_checkmate
 		
 		return True
 	
@@ -459,8 +467,16 @@ class ChessEngine:
 			notes
 		)
 	
-	def _record_move_in_db(self, from_pos: Position, to_pos: Position, piece: Piece, 
-	                       captured: Optional[Piece], move_notation: str):
+	def _record_move_in_db(
+		self,
+		from_pos: Position,
+		to_pos: Position,
+		piece: Piece,
+		captured: Optional[Piece],
+		move_notation: str,
+		is_check: bool,
+		is_checkmate: bool,
+	):
 		"""Record a move in the database.
 		
 		Args:
@@ -469,6 +485,8 @@ class ChessEngine:
 			piece: Piece that moved
 			captured: Captured piece, if any
 			move_notation: Algebraic notation of the move
+			is_check: Whether this move gives check
+			is_checkmate: Whether this move gives checkmate
 		"""
 		if not self.track_in_db or self.current_game_id is None:
 			return
@@ -486,6 +504,6 @@ class ChessEngine:
 			to_pos.to_algebraic(),
 			piece.piece_type.value,
 			captured_piece,
-			self.board.is_check,
-			self.board.is_checkmate
+			is_check,
+			is_checkmate,
 		)

@@ -10,6 +10,8 @@ from contextlib import contextmanager
 
 class GameDatabase:
 	"""Manages SQLite database for game history, statistics, and saved games."""
+
+	_COMPLETED_GAMES_WHERE = "result_type IS NOT NULL AND result_type != 'incomplete'"
 	
 	def __init__(self, db_path: Optional[Path] = None):
 		"""Initialize database connection.
@@ -26,6 +28,7 @@ class GameDatabase:
 		
 		self.db_path = db_path
 		self._init_database()
+		self._rebuild_player_stats_from_games()
 	
 	@contextmanager
 	def _get_connection(self):
@@ -131,6 +134,39 @@ class GameDatabase:
 			""")
 			
 			conn.commit()
+
+	def _rebuild_player_stats_from_games(self):
+		"""Rebuild derived player statistics from completed game records."""
+		with self._get_connection() as conn:
+			cursor = conn.cursor()
+			cursor.execute("DELETE FROM player_stats")
+			cursor.execute(f"""
+				SELECT white_player, black_player, winner, total_moves, duration_seconds
+				FROM games
+				WHERE {self._COMPLETED_GAMES_WHERE}
+			""")
+			completed_games = [dict(row) for row in cursor.fetchall()]
+
+		for game in completed_games:
+			winner = game['winner']
+			is_draw = winner is None
+			moves = game['total_moves']
+			duration = game['duration_seconds']
+
+			self._update_player_stats(
+				game['white_player'],
+				winner == 'white',
+				is_draw,
+				moves,
+				duration
+			)
+			self._update_player_stats(
+				game['black_player'],
+				winner == 'black',
+				is_draw,
+				moves,
+				duration
+			)
 	
 	# ============ GAME MANAGEMENT ============
 	
@@ -182,13 +218,17 @@ class GameDatabase:
 			# Get player names
 			cursor.execute("SELECT white_player, black_player FROM games WHERE id = ?", (game_id,))
 			row = cursor.fetchone()
-			white_player, black_player = row['white_player'], row['black_player']
+			white_player = row['white_player'] if row else None
+			black_player = row['black_player'] if row else None
 		
-		# Update player statistics (outside transaction to avoid locking)
-		if row:
-			self._update_player_stats(white_player, winner == 'white', winner is None, 
+		# Update player statistics for truly completed games only.
+		# Incomplete/aborted sessions should not be counted as draws.
+		is_completed = bool(result_type) and result_type != "incomplete"
+		if row and is_completed:
+			is_draw = winner is None
+			self._update_player_stats(white_player, winner == 'white', is_draw, 
 			                         total_moves, duration_seconds)
-			self._update_player_stats(black_player, winner == 'black', winner is None, 
+			self._update_player_stats(black_player, winner == 'black', is_draw, 
 			                         total_moves, duration_seconds)
 	
 	def record_move(self, game_id: int, move_number: int, color: str, notation: str,
@@ -251,7 +291,7 @@ class GameDatabase:
 			cursor = conn.cursor()
 			cursor.execute("""
 				SELECT * FROM games 
-				WHERE winner IS NOT NULL
+				WHERE """ + self._COMPLETED_GAMES_WHERE + """
 				ORDER BY end_time DESC 
 				LIMIT ?
 			""", (limit,))
@@ -485,7 +525,11 @@ class GameDatabase:
 		with self._get_connection() as conn:
 			cursor = conn.cursor()
 			
-			cursor.execute("SELECT COUNT(*) as count FROM games WHERE winner IS NOT NULL")
+			cursor.execute("""
+				SELECT COUNT(*) as count
+				FROM games
+				WHERE """ + self._COMPLETED_GAMES_WHERE + """
+			""")
 			completed_games = cursor.fetchone()['count']
 			
 			cursor.execute("SELECT COUNT(*) as count FROM saved_games")

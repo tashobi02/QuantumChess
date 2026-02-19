@@ -3,6 +3,7 @@
 import pygame
 from pathlib import Path
 from typing import Dict, Optional
+from collections import OrderedDict
 from backend.state import PieceType, Color
 import io
 
@@ -17,6 +18,10 @@ class AssetLoader:
 		self.board_image: Optional[pygame.Surface] = None
 		self.piece_sprites: Dict[tuple[PieceType, Color], pygame.Surface] = {}
 		self.sounds: Dict[str, Optional[pygame.mixer.Sound]] = {}
+		self.scaled_board_cache: OrderedDict[tuple[int, int], pygame.Surface] = OrderedDict()
+		self.scaled_piece_cache: OrderedDict[tuple[PieceType, Color, int, int], pygame.Surface] = OrderedDict()
+		self.max_scaled_boards = 32
+		self.max_scaled_pieces = 512
 		
 		# Piece set mapping (Lichess naming convention)
 		self.piece_file_mapping = {
@@ -35,6 +40,7 @@ class AssetLoader:
 	def load_board(self, board_name: str = "blue.png") -> pygame.Surface:
 		"""Load a chess board image from Lichess assets."""
 		self.current_board = board_name
+		self.scaled_board_cache.clear()
 		board_path = self.assets_dir / "images" / "board" / board_name
 		
 		if not board_path.exists():
@@ -70,6 +76,7 @@ class AssetLoader:
 	def load_pieces(self, piece_set: str = "cburnett") -> None:
 		"""Load chess piece sprites from Lichess individual SVG files."""
 		self.current_piece_set = piece_set
+		self.scaled_piece_cache.clear()
 		piece_dir = self.assets_dir / "piece" / piece_set
 		
 		if not piece_dir.exists():
@@ -214,20 +221,60 @@ class AssetLoader:
 				sound.play()
 			except Exception as e:
 				print(f"Error playing sound '{sound_name}': {e}")
+
+	def _cache_scaled_surface(
+		self,
+		cache: OrderedDict,
+		key: tuple,
+		value: pygame.Surface,
+		max_size: int
+	) -> pygame.Surface:
+		"""Store a scaled surface with simple LRU eviction."""
+		if key in cache:
+			cache.move_to_end(key)
+			return cache[key]
+		cache[key] = value
+		if len(cache) > max_size:
+			cache.popitem(last=False)
+		return value
 	
 	def get_piece_sprite(self, piece_type: PieceType, color: Color, size: Optional[tuple[int, int]] = None) -> Optional[pygame.Surface]:
 		"""Get a piece sprite, optionally scaled to size."""
 		sprite = self.piece_sprites.get((piece_type, color))
 		
 		if sprite and size:
-			return pygame.transform.smoothscale(sprite, size)
+			width, height = size
+			cache_key = (piece_type, color, width, height)
+			cached = self.scaled_piece_cache.get(cache_key)
+			if cached is not None:
+				self.scaled_piece_cache.move_to_end(cache_key)
+				return cached
+			scaled = pygame.transform.smoothscale(sprite, size)
+			return self._cache_scaled_surface(
+				self.scaled_piece_cache,
+				cache_key,
+				scaled,
+				self.max_scaled_pieces,
+			)
 		
 		return sprite
 	
 	def get_board(self, size: Optional[tuple[int, int]] = None) -> Optional[pygame.Surface]:
 		"""Get the board image, optionally scaled."""
 		if self.board_image and size:
-			return pygame.transform.smoothscale(self.board_image, size)
+			width, height = size
+			cache_key = (width, height)
+			cached = self.scaled_board_cache.get(cache_key)
+			if cached is not None:
+				self.scaled_board_cache.move_to_end(cache_key)
+				return cached
+			scaled = pygame.transform.smoothscale(self.board_image, size)
+			return self._cache_scaled_surface(
+				self.scaled_board_cache,
+				cache_key,
+				scaled,
+				self.max_scaled_boards,
+			)
 		
 		return self.board_image
 	

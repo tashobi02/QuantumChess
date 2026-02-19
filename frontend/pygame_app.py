@@ -1,5 +1,7 @@
 import pygame
-from typing import Optional, List
+from typing import Optional
+from dataclasses import dataclass
+from functools import lru_cache
 from backend.state import PieceType, Color, Position
 from backend.engine import ChessEngine
 from backend.database import get_database
@@ -7,6 +9,7 @@ from frontend.assets import get_asset_loader
 import time
 
 
+@lru_cache(maxsize=32)
 def load_font(size: int) -> pygame.font.Font:
 	"""Load JetBrains Mono Nerd Font, fallback to default if not available."""
 	# Try to load from system fonts
@@ -40,6 +43,14 @@ def load_font(size: int) -> pygame.font.Font:
 	
 	# Fallback to default
 	return pygame.font.Font(None, size)
+
+
+@dataclass
+class AppSettings:
+	"""Runtime UI/game settings shared across screens."""
+	board_name: str = "blue.png"
+	piece_set: str = "cburnett"
+	sound_enabled: bool = True
 
 
 class Button:
@@ -135,7 +146,7 @@ class PromotionDialog:
 					return self.piece_types[i]
 		
 		return None
-	
+
 	def draw(self) -> None:
 		"""Draw the promotion dialog."""
 		# Semi-transparent overlay
@@ -243,7 +254,7 @@ class VictoryScreen:
 				return 'menu'
 		
 		return None
-	
+
 	def draw(self) -> None:
 		"""Draw the victory screen."""
 		# Semi-transparent overlay
@@ -343,7 +354,7 @@ class MainMenu:
 				return button_name
 		
 		return None
-	
+
 	def draw(self) -> None:
 		"""Draw the main menu."""
 		self.screen.fill(self.bg_color)
@@ -385,6 +396,153 @@ class MainMenu:
 		for button_name, y_pos in button_positions.items():
 			self.buttons[button_name].rect.x = button_x
 			self.buttons[button_name].rect.y = y_pos
+
+
+class SettingsScreen:
+	"""Settings screen for board/piece themes and sound preference."""
+
+	def __init__(self, screen: pygame.Surface, settings: AppSettings):
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+		self.settings = settings
+
+		self.title_font = load_font(44)
+		self.label_font = load_font(24)
+		self.value_font = load_font(20)
+		self.button_font = load_font(18)
+
+		self.bg_color = (24, 26, 32)
+		self.title_color = (200, 210, 255)
+		self.label_color = (170, 180, 205)
+		self.value_color = (220, 220, 230)
+
+		assets = get_asset_loader()
+		self.available_boards = sorted(assets.list_available_boards())
+		self.available_piece_sets = sorted(assets.list_available_piece_sets())
+
+		if not self.available_boards:
+			self.available_boards = [self.settings.board_name]
+		if not self.available_piece_sets:
+			self.available_piece_sets = [self.settings.piece_set]
+
+		if self.settings.board_name not in self.available_boards:
+			self.settings.board_name = self.available_boards[0]
+		if self.settings.piece_set not in self.available_piece_sets:
+			self.settings.piece_set = self.available_piece_sets[0]
+
+		self.board_index = self.available_boards.index(self.settings.board_name)
+		self.piece_index = self.available_piece_sets.index(self.settings.piece_set)
+
+		self.back_button = Button(0, 0, 160, 50, "Back", self.button_font)
+		self.sound_button = Button(0, 0, 280, 60, "", self.button_font)
+		self.board_prev_button = Button(0, 0, 70, 60, "◀", self.button_font)
+		self.board_next_button = Button(0, 0, 70, 60, "▶", self.button_font)
+		self.piece_prev_button = Button(0, 0, 70, 60, "◀", self.button_font)
+		self.piece_next_button = Button(0, 0, 70, 60, "▶", self.button_font)
+
+		self._refresh_labels()
+		self.resize(screen)
+
+	def _refresh_labels(self) -> None:
+		self.sound_button.text = f"Sound: {'On' if self.settings.sound_enabled else 'Off'}"
+		self.settings.board_name = self.available_boards[self.board_index]
+		self.settings.piece_set = self.available_piece_sets[self.piece_index]
+
+	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
+		mouse_pos = pygame.mouse.get_pos()
+		mouse_pressed = pygame.mouse.get_pressed()
+
+		for button in [
+			self.back_button,
+			self.sound_button,
+			self.board_prev_button,
+			self.board_next_button,
+			self.piece_prev_button,
+			self.piece_next_button,
+		]:
+			button.update(mouse_pos)
+
+		for event in events:
+			if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+				return "menu"
+
+			if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+				if self.back_button.is_clicked(mouse_pos, mouse_pressed):
+					return "menu"
+				if self.sound_button.is_clicked(mouse_pos, mouse_pressed):
+					self.settings.sound_enabled = not self.settings.sound_enabled
+					self._refresh_labels()
+				elif self.board_prev_button.is_clicked(mouse_pos, mouse_pressed):
+					self.board_index = (self.board_index - 1) % len(self.available_boards)
+					self._refresh_labels()
+				elif self.board_next_button.is_clicked(mouse_pos, mouse_pressed):
+					self.board_index = (self.board_index + 1) % len(self.available_boards)
+					self._refresh_labels()
+				elif self.piece_prev_button.is_clicked(mouse_pos, mouse_pressed):
+					self.piece_index = (self.piece_index - 1) % len(self.available_piece_sets)
+					self._refresh_labels()
+				elif self.piece_next_button.is_clicked(mouse_pos, mouse_pressed):
+					self.piece_index = (self.piece_index + 1) % len(self.available_piece_sets)
+					self._refresh_labels()
+
+		return None
+
+	def draw(self) -> None:
+		self.screen.fill(self.bg_color)
+
+		title = self.title_font.render("Settings", True, self.title_color)
+		title_rect = title.get_rect(center=(self.screen_width // 2, 110))
+		self.screen.blit(title, title_rect)
+
+		board_label = self.label_font.render("Board Theme", True, self.label_color)
+		piece_label = self.label_font.render("Piece Set", True, self.label_color)
+		board_value = self.value_font.render(self.settings.board_name, True, self.value_color)
+		piece_value = self.value_font.render(self.settings.piece_set, True, self.value_color)
+
+		board_y = 250
+		piece_y = 380
+		center_x = self.screen_width // 2
+
+		self.screen.blit(board_label, board_label.get_rect(center=(center_x, board_y - 55)))
+		self.screen.blit(board_value, board_value.get_rect(center=(center_x, board_y)))
+		self.screen.blit(piece_label, piece_label.get_rect(center=(center_x, piece_y - 55)))
+		self.screen.blit(piece_value, piece_value.get_rect(center=(center_x, piece_y)))
+
+		for button in [
+			self.back_button,
+			self.sound_button,
+			self.board_prev_button,
+			self.board_next_button,
+			self.piece_prev_button,
+			self.piece_next_button,
+		]:
+			button.draw(self.screen)
+
+	def resize(self, screen: pygame.Surface) -> None:
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+
+		center_x = self.screen_width // 2
+		board_y = 250
+		piece_y = 380
+
+		self.back_button.rect.x = 40
+		self.back_button.rect.y = 40
+
+		self.board_prev_button.rect.x = center_x - 220
+		self.board_prev_button.rect.y = board_y - 30
+		self.board_next_button.rect.x = center_x + 150
+		self.board_next_button.rect.y = board_y - 30
+
+		self.piece_prev_button.rect.x = center_x - 220
+		self.piece_prev_button.rect.y = piece_y - 30
+		self.piece_next_button.rect.x = center_x + 150
+		self.piece_next_button.rect.y = piece_y - 30
+
+		self.sound_button.rect.x = center_x - 140
+		self.sound_button.rect.y = 500
 
 
 class PastRecordsScreen:
@@ -632,11 +790,12 @@ class PastRecordsScreen:
 class GameReplayScreen:
 	"""Screen to replay a past game move by move."""
 	
-	def __init__(self, screen: pygame.Surface, game_id: int):
+	def __init__(self, screen: pygame.Surface, game_id: int, settings: Optional[AppSettings] = None):
 		self.screen = screen
 		self.screen_width = screen.get_width()
 		self.screen_height = screen.get_height()
 		self.game_id = game_id
+		self.settings = settings or AppSettings()
 		
 		# Fonts
 		self.font = load_font(18)
@@ -659,9 +818,12 @@ class GameReplayScreen:
 		
 		# Load assets
 		self.assets = get_asset_loader()
-		self.assets.load_board("blue.png")
-		self.assets.load_pieces("cburnett")
-		self.assets.load_sounds()
+		self.assets.load_board(self.settings.board_name)
+		self.assets.load_pieces(self.settings.piece_set)
+		if self.settings.sound_enabled:
+			self.assets.load_sounds()
+		else:
+			self.assets.sounds = {}
 		
 		# Pre-validate moves and filter out invalid ones
 		self.moves = self._validate_and_filter_moves(all_moves)
@@ -1062,10 +1224,11 @@ class GameReplayScreen:
 class GameScreen:
 	"""Chess game screen with board and pieces."""
 	
-	def __init__(self, screen: pygame.Surface):
+	def __init__(self, screen: pygame.Surface, settings: Optional[AppSettings] = None):
 		self.screen = screen
 		self.screen_width = screen.get_width()
 		self.screen_height = screen.get_height()
+		self.settings = settings or AppSettings()
 		self.font = load_font(22)
 		self.small_font = load_font(16)
 		self.title_font = load_font(26)
@@ -1081,9 +1244,12 @@ class GameScreen:
 		self.engine.start_tracked_game("Player 1", "Player 2")
 		
 		# Load Lichess assets
-		self.assets.load_board("blue.png")
-		self.assets.load_pieces("cburnett")
-		self.assets.load_sounds()
+		self.assets.load_board(self.settings.board_name)
+		self.assets.load_pieces(self.settings.piece_set)
+		if self.settings.sound_enabled:
+			self.assets.load_sounds()
+		else:
+			self.assets.sounds = {}
 		
 		# Board configuration - centered with room for side panels
 		self.board_size = 560
@@ -1121,6 +1287,7 @@ class GameScreen:
 		# Timer
 		self.game_start_time = time.time()
 		self.game_end_time = None
+		self.tracked_game_completed = False
 		
 		# Colors
 		self.bg_color = (28, 30, 36)
@@ -1162,18 +1329,7 @@ class GameScreen:
 						self.engine.board.turn = Color.BLACK if self.engine.board.turn == Color.WHITE else Color.WHITE
 						self.engine.board.is_check = self.engine.is_in_check(self.engine.board.turn)
 						self.engine.board.is_checkmate = self.engine.is_checkmate(self.engine.board.turn)
-						
-						# Check for checkmate and show victory screen
-						if self.engine.board.is_checkmate:
-							self.game_end_time = time.time()
-							winner = Color.WHITE if self.engine.board.turn == Color.BLACK else Color.BLACK
-							self.victory_screen = VictoryScreen(self.screen, winner, self._format_game_duration())
-							# Complete tracked game in database
-							duration_seconds = int(self.game_end_time - self.game_start_time)
-							self.engine.complete_tracked_game(duration_seconds)
-							self.assets.play_sound('checkmate')
-						elif self.engine.board.is_check:
-							self.assets.play_sound('check')
+						self._handle_post_move_state(was_capture=False)
 						
 						return None
 			return None
@@ -1234,21 +1390,7 @@ class GameScreen:
 									piece, pos = self.engine.promotion_pending
 									self.promotion_dialog = PromotionDialog(self.screen, piece.color, self.assets)
 								else:
-									# Check for checkmate and show victory screen
-									if self.engine.board.is_checkmate:
-										self.game_end_time = time.time()
-										winner = Color.WHITE if self.engine.board.turn == Color.BLACK else Color.BLACK
-										self.victory_screen = VictoryScreen(self.screen, winner, self._format_game_duration())
-										# Complete tracked game in database
-										duration_seconds = int(self.game_end_time - self.game_start_time)
-										self.engine.complete_tracked_game(duration_seconds)
-										self.assets.play_sound('checkmate')
-									elif self.engine.board.is_check:
-										self.assets.play_sound('check')
-									elif target_piece:
-										self.assets.play_sound('capture')
-									else:
-										self.assets.play_sound('move')
+									self._handle_post_move_state(was_capture=target_piece is not None)
 							
 							self.selected_piece = None
 							self.selected_pos = None
@@ -1261,6 +1403,36 @@ class GameScreen:
 								self.assets.play_sound('select')
 		
 		return None
+
+	def _complete_tracked_game_once(self) -> None:
+		"""Persist the tracked game result one time only."""
+		if self.tracked_game_completed:
+			return
+
+		if self.game_end_time is None:
+			self.game_end_time = time.time()
+
+		duration_seconds = int(self.game_end_time - self.game_start_time)
+		self.engine.complete_tracked_game(duration_seconds)
+		self.tracked_game_completed = True
+
+	def _handle_post_move_state(self, was_capture: bool) -> None:
+		"""Handle game-over checks and move feedback sounds."""
+		if self.engine.board.is_checkmate:
+			self.game_end_time = time.time()
+			winner = Color.WHITE if self.engine.board.turn == Color.BLACK else Color.BLACK
+			self.victory_screen = VictoryScreen(self.screen, winner, self._format_game_duration())
+			self._complete_tracked_game_once()
+			self.assets.play_sound('checkmate')
+		elif self.engine.is_stalemate(self.engine.board.turn):
+			self.game_end_time = time.time()
+			self._complete_tracked_game_once()
+		elif self.engine.board.is_check:
+			self.assets.play_sound('check')
+		elif was_capture:
+			self.assets.play_sound('capture')
+		else:
+			self.assets.play_sound('move')
 	
 	def draw(self) -> None:
 		"""Draw the chess board and pieces."""
@@ -1662,11 +1834,20 @@ def run_pygame_app() -> None:
 	# Start with a reasonable default size (not fullscreen)
 	default_width = 1280
 	default_height = 720
+	min_width = 800
+	min_height = 600
 	
 	# Create resizable window with multiple flags for better compatibility
 	flags = pygame.RESIZABLE | pygame.DOUBLEBUF
 	screen = pygame.display.set_mode((default_width, default_height), flags)
 	pygame.display.set_caption("Quantum Chess")
+
+	# Let SDL enforce minimum size so we can resize live without manual debounce.
+	if hasattr(pygame.display, "set_window_minimum_size"):
+		try:
+			pygame.display.set_window_minimum_size(min_width, min_height)
+		except pygame.error:
+			pass
 	
 	# Print debugging information
 	print(f"Window initialized: {default_width}x{default_height}")
@@ -1682,25 +1863,49 @@ def run_pygame_app() -> None:
 	print(f"Display info: {info.current_w}x{info.current_h}")
 	
 	clock = pygame.time.Clock()
+
+	# Shared application settings (used by game/replay/settings screens).
+	app_settings = AppSettings()
+	available_boards = get_asset_loader().list_available_boards()
+	available_piece_sets = get_asset_loader().list_available_piece_sets()
+	if available_boards and app_settings.board_name not in available_boards:
+		app_settings.board_name = available_boards[0]
+	if available_piece_sets and app_settings.piece_set not in available_piece_sets:
+		app_settings.piece_set = available_piece_sets[0]
 	
 	# Game state
 	current_screen = 'menu'
 	menu = MainMenu(screen)
+	settings_screen = None
 	game = None
 	past_records_screen = None
 	replay_screen = None
-	
-	# Resize state management for smooth resizing
-	pending_resize = None  # (width, height) or None
-	last_resize_time = 0
-	resize_delay = 0.1  # Wait 100ms after resize stops for smooth performance
+
+	def resize_active_screen() -> None:
+		"""Resize whichever screen is currently active."""
+		nonlocal screen
+		if current_screen == 'menu' and menu:
+			menu.resize(screen)
+		elif current_screen == 'settings' and settings_screen:
+			settings_screen.resize(screen)
+		elif current_screen == 'game' and game:
+			game.resize(screen)
+		elif current_screen == 'past_records' and past_records_screen:
+			past_records_screen.resize(screen)
+		elif current_screen == 'replay' and replay_screen:
+			replay_screen.resize(screen)
 	
 	running = True
 	is_fullscreen = False
+	resize_event_types = {pygame.VIDEORESIZE}
+	if hasattr(pygame, "WINDOWRESIZED"):
+		resize_event_types.add(pygame.WINDOWRESIZED)
+	if hasattr(pygame, "WINDOWSIZECHANGED"):
+		resize_event_types.add(pygame.WINDOWSIZECHANGED)
 	
 	while running:
-		current_time = time.time()
 		events = pygame.event.get()
+		resize_requested = False
 		
 		for event in events:
 			if event.type == pygame.QUIT:
@@ -1716,64 +1921,48 @@ def run_pygame_app() -> None:
 						screen = pygame.display.set_mode((default_width, default_height), pygame.RESIZABLE | pygame.DOUBLEBUF)
 						print("Switched to windowed mode (F11 for fullscreen)")
 					
-					# Resize current screen object after mode change
-					if current_screen == 'menu' and menu:
-						menu.resize(screen)
-					elif current_screen == 'game' and game:
-						game.resize(screen)
-					elif current_screen == 'past_records' and past_records_screen:
-						past_records_screen.resize(screen)
-					elif current_screen == 'replay' and replay_screen:
-						replay_screen.resize(screen)
-					
-					pending_resize = None  # Clear any pending resize
+					resize_active_screen()
 						
-			elif event.type == pygame.VIDEORESIZE:
-				# Enforce minimum window size
-				min_width = 800
-				min_height = 600
-				new_width = max(event.w, min_width)
-				new_height = max(event.h, min_height)
-				
-				# Store resize for debounced processing (don't recreate surface immediately)
-				pending_resize = (new_width, new_height)
-				last_resize_time = current_time
-		
-		# Apply resize after delay (debounce to avoid lag during active dragging)
-		if pending_resize and (current_time - last_resize_time) >= resize_delay:
-			new_width, new_height = pending_resize
-			
-			# Update display surface only once after resize stops
-			flags = pygame.RESIZABLE | pygame.DOUBLEBUF
-			screen = pygame.display.set_mode((new_width, new_height), flags)
-			
-			# Resize current screen object's UI elements
-			if current_screen == 'menu' and menu:
-				menu.resize(screen)
-			elif current_screen == 'game' and game:
-				game.resize(screen)
-			elif current_screen == 'past_records' and past_records_screen:
-				past_records_screen.resize(screen)
-			elif current_screen == 'replay' and replay_screen:
-				replay_screen.resize(screen)
-			
-			# Clear pending resize
-			pending_resize = None
+			elif (event.type in resize_event_types) and not is_fullscreen:
+				resize_requested = True
+
+		# Apply live resize once per frame.
+		if resize_requested and not is_fullscreen:
+			latest_surface = pygame.display.get_surface()
+			if latest_surface is not None:
+				screen = latest_surface
+
+			current_width, current_height = screen.get_size()
+			if current_width < min_width or current_height < min_height:
+				clamped_size = (max(current_width, min_width), max(current_height, min_height))
+				screen = pygame.display.set_mode(clamped_size, flags)
+
+			resize_active_screen()
 		
 		# Handle current screen
 		if current_screen == 'menu':
 			action = menu.handle_events(events)
 			if action == 'new_game':
 				current_screen = 'game'
-				game = GameScreen(screen)  # Create new game
+				game = GameScreen(screen, app_settings)  # Create new game
 			elif action == 'past_records':
 				current_screen = 'past_records'
 				past_records_screen = PastRecordsScreen(screen)
 			elif action == 'settings':
-				print("Settings not implemented yet")
+				current_screen = 'settings'
+				settings_screen = SettingsScreen(screen, app_settings)
 			elif action == 'quit':
 				running = False
 			menu.draw()
+
+		elif current_screen == 'settings':
+			if settings_screen:
+				action = settings_screen.handle_events(events)
+				if action == 'menu':
+					current_screen = 'menu'
+					settings_screen = None
+				if settings_screen:
+					settings_screen.draw()
 		
 		elif current_screen == 'past_records':
 			if past_records_screen:
@@ -1785,7 +1974,7 @@ def run_pygame_app() -> None:
 					# Extract game ID from action
 					game_id = int(action.split(':')[1])
 					current_screen = 'replay'
-					replay_screen = GameReplayScreen(screen, game_id)
+					replay_screen = GameReplayScreen(screen, game_id, app_settings)
 				
 				if past_records_screen:  # Only draw if screen still exists
 					past_records_screen.draw()
@@ -1808,7 +1997,7 @@ def run_pygame_app() -> None:
 					current_screen = 'menu'
 					game = None  # Clear game state
 				elif action == 'new_game':
-					game = GameScreen(screen)  # Start a new game
+					game = GameScreen(screen, app_settings)  # Start a new game
 				
 				if game:  # Only draw if game still exists
 					game.draw()

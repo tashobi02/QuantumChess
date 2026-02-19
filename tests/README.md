@@ -12,6 +12,9 @@ Tests SQLite database integration:
 - Player statistics
 - Saved game functionality
 - Data retrieval
+- Completed-vs-incomplete game filtering
+- Check/checkmate move-flag correctness
+- Uses an isolated temporary SQLite DB per test (does not mutate `data/quantum_chess.db`)
 
 ### 🎨 `test_assets.py`
 Tests asset loading system:
@@ -74,7 +77,7 @@ def test_feature_one():
     # Setup
     # Execute
     # Verify
-    print("✓ Test passed")
+    assert True
 
 
 def run_all_tests():
@@ -190,9 +193,9 @@ Current test coverage:
 - ✅ Game tracking
 - ✅ Move recording
 - ✅ Player statistics
-- 🔄 Game logic (to be added)
-- 🔄 Move validation (to be added)
-- 🔄 Check/Checkmate detection (to be added)
+- ✅ Check/Checkmate move flags (database recording)
+- ✅ Completed vs incomplete game accounting
+- 🔄 Broader move-validation matrix (to be expanded)
 
 ## Debugging Tests
 
@@ -227,7 +230,7 @@ python -m backend.db_viewer games
 Make sure you're running tests from the project root or using the test runner.
 
 ### Database Locked
-If database tests fail with "database is locked", close any other processes accessing the database.
+Database tests use a temporary DB file. If you still see lock errors, check for stale test processes.
 
 ### Pygame Display Error
 Asset tests require a display. If running headless, set:

@@ -1,158 +1,191 @@
-"""Test script for SQLite database integration."""
+"""Assertion-based tests for SQLite database integration."""
 
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from backend.database import get_database
+from backend.database import GameDatabase
 from backend.engine import ChessEngine
 from backend.state import Position
 
 
-def test_database_initialization():
-	"""Test that database initializes correctly."""
-	print("Testing database initialization...")
-	db = get_database()
-	stats = db.get_database_stats()
-	print(f"✓ Database initialized")
-	print(f"  - Completed games: {stats['completed_games']}")
-	print(f"  - Players: {stats['players']}")
-	print(f"  - Total moves: {stats['total_moves']}")
-	print()
+def _make_test_db() -> tuple[TemporaryDirectory, GameDatabase]:
+	"""Create an isolated temporary database for one test."""
+	temp_dir = TemporaryDirectory()
+	db = GameDatabase(Path(temp_dir.name) / "quantum_chess_test.db")
+	return temp_dir, db
 
 
-def test_game_tracking():
-	"""Test game tracking with a simple game."""
-	print("Testing game tracking...")
-	
-	# Create engine with tracking
+def _make_tracked_engine(db: GameDatabase) -> ChessEngine:
+	"""Create a tracked engine wired to the provided database."""
 	engine = ChessEngine(track_in_db=True)
-	engine.start_tracked_game("Alice", "Bob")
-	
-	print(f"✓ Started game #{engine.current_game_id}")
-	
-	# Make a few moves
+	engine.db = db
+	return engine
+
+
+def _play_fools_mate(engine: ChessEngine) -> None:
+	"""Play a deterministic checkmate sequence."""
 	moves = [
-		(Position(6, 4), Position(4, 4)),  # e2-e4
-		(Position(1, 4), Position(3, 4)),  # e7-e5
-		(Position(7, 6), Position(5, 5)),  # Nf3
+		("f2", "f3"),
+		("e7", "e5"),
+		("g2", "g4"),
+		("d8", "h4"),
 	]
-	
-	for i, (from_pos, to_pos) in enumerate(moves, 1):
-		success = engine.make_move(from_pos, to_pos)
-		if success:
-			print(f"  Move {i}: {from_pos.to_algebraic()}-{to_pos.to_algebraic()}")
-	
-	# Complete the game
-	engine.complete_tracked_game(120, notes="Test game")
-	print(f"✓ Completed game in 120 seconds")
-	print()
+
+	for from_sq, to_sq in moves:
+		success = engine.make_move(Position.from_algebraic(from_sq), Position.from_algebraic(to_sq))
+		assert success, f"Failed to play move {from_sq}->{to_sq}"
 
 
-def test_retrieve_games():
-	"""Test retrieving games from database."""
-	print("Testing game retrieval...")
-	db = get_database()
-	
-	games = db.get_recent_games(limit=5)
-	print(f"✓ Retrieved {len(games)} recent games")
-	
-	if games:
-		game = games[0]
-		print(f"  Latest game:")
-		print(f"    - ID: {game['id']}")
-		print(f"    - Winner: {game['winner'] or 'Draw'}")
-		print(f"    - Moves: {game['total_moves']}")
-		print(f"    - Players: {game['white_player']} vs {game['black_player']}")
-	print()
+def test_database_initialization() -> None:
+	"""Database starts empty and schema is initialized."""
+	temp_dir, db = _make_test_db()
+	try:
+		stats = db.get_database_stats()
+		assert stats["completed_games"] == 0
+		assert stats["saved_games"] == 0
+		assert stats["players"] == 0
+		assert stats["total_moves"] == 0
+	finally:
+		temp_dir.cleanup()
 
 
-def test_player_stats():
-	"""Test player statistics."""
-	print("Testing player statistics...")
-	db = get_database()
-	
-	stats = db.get_player_stats("Alice")
-	if stats:
-		print(f"✓ Retrieved stats for Alice")
-		print(f"  - Games played: {stats['games_played']}")
-		print(f"  - Games won: {stats['games_won']}")
-		if stats['games_played'] > 0:
-			win_rate = stats['games_won'] / stats['games_played'] * 100
-			print(f"  - Win rate: {win_rate:.1f}%")
-	else:
-		print("  No stats found for Alice (game may not have completed)")
-	print()
+def test_game_tracking_and_move_flags() -> None:
+	"""Tracked game stores decisive result and per-move check/checkmate flags."""
+	temp_dir, db = _make_test_db()
+	try:
+		engine = _make_tracked_engine(db)
+		engine.start_tracked_game("Alice", "Bob")
+
+		_play_fools_mate(engine)
+		assert engine.board.is_checkmate, "Expected Fool's Mate to end in checkmate"
+
+		engine.complete_tracked_game(120, notes="Test checkmate game")
+
+		game = db.get_game_by_id(engine.current_game_id)
+		assert game is not None
+		assert game["winner"] == "black"
+		assert game["result_type"] == "checkmate"
+		assert game["total_moves"] == 4
+
+		moves = db.get_game_moves(engine.current_game_id)
+		assert len(moves) == 4
+		last_move = moves[-1]
+		assert last_move["notation"] == "Qd8-h4"
+		assert int(last_move["is_check"]) == 1
+		assert int(last_move["is_checkmate"]) == 1
+	finally:
+		temp_dir.cleanup()
 
 
-def test_saved_games():
-	"""Test saving and loading game states."""
-	print("Testing saved games...")
-	db = get_database()
-	
-	# Save a game state
-	test_state = {
-		"pieces": ["K", "Q", "R"],
-		"turn": "white",
-		"move_count": 10
-	}
-	
-	db.save_game_state(
-		name="test_save",
-		board_state=test_state,
-		current_turn="white",
-		move_count=10,
-		white_player="Alice",
-		black_player="Bob",
-		description="Test saved game"
-	)
-	print("✓ Saved game state 'test_save'")
-	
-	# Load it back
-	loaded = db.load_game_state("test_save")
-	if loaded:
-		print("✓ Loaded game state")
-		print(f"  - Name: {loaded['name']}")
-		print(f"  - Turn: {loaded['current_turn']}")
-		print(f"  - Moves: {loaded['move_count']}")
-	
-	# List saved games
-	saved_games = db.list_saved_games()
-	print(f"✓ Found {len(saved_games)} saved games")
-	print()
+def test_completed_vs_incomplete_games_and_stats() -> None:
+	"""Only completed games count as completed; draws are included; incomplete games are excluded."""
+	temp_dir, db = _make_test_db()
+	try:
+		# Completed draw
+		draw_game_id = db.start_game("Carol", "Dave")
+		db.complete_game(draw_game_id, None, "stalemate", total_moves=60, duration_seconds=300)
+
+		# Completed decisive game
+		win_game_id = db.start_game("Alice", "Bob")
+		db.complete_game(win_game_id, "white", "checkmate", total_moves=40, duration_seconds=240)
+
+		# Incomplete/aborted game
+		incomplete_game_id = db.start_game("Eve", "Frank")
+		db.complete_game(incomplete_game_id, None, "incomplete", total_moves=3, duration_seconds=45)
+
+		recent_games = db.get_recent_games(limit=10)
+		recent_ids = {game["id"] for game in recent_games}
+		assert draw_game_id in recent_ids
+		assert win_game_id in recent_ids
+		assert incomplete_game_id not in recent_ids
+
+		stats = db.get_database_stats()
+		assert stats["completed_games"] == 2
+
+		carol_stats = db.get_player_stats("Carol")
+		assert carol_stats is not None
+		assert carol_stats["games_drawn"] == 1
+
+		alice_stats = db.get_player_stats("Alice")
+		assert alice_stats is not None
+		assert alice_stats["games_won"] == 1
+
+		assert db.get_player_stats("Eve") is None
+		assert db.get_player_stats("Frank") is None
+	finally:
+		temp_dir.cleanup()
+
+
+def test_saved_games_round_trip() -> None:
+	"""Saved game data can be persisted and loaded without mutating structure."""
+	temp_dir, db = _make_test_db()
+	try:
+		test_state = {
+			"pieces": ["K", "Q", "R"],
+			"turn": "white",
+			"move_count": 10,
+		}
+
+		db.save_game_state(
+			name="test_save",
+			board_state=test_state,
+			current_turn="white",
+			move_count=10,
+			white_player="Alice",
+			black_player="Bob",
+			description="Test saved game",
+		)
+
+		loaded = db.load_game_state("test_save")
+		assert loaded is not None
+		assert loaded["name"] == "test_save"
+		assert loaded["current_turn"] == "white"
+		assert loaded["move_count"] == 10
+		assert loaded["board_state"] == test_state
+
+		all_saves = db.list_saved_games()
+		assert len(all_saves) == 1
+		assert all_saves[0]["name"] == "test_save"
+	finally:
+		temp_dir.cleanup()
 
 
 def run_all_tests():
 	"""Run all database tests."""
-	print("\n" + "="*60)
+	print("\n" + "=" * 60)
 	print("  QUANTUM CHESS DATABASE TESTS")
-	print("="*60 + "\n")
-	
+	print("=" * 60 + "\n")
+
 	try:
+		print("Testing database initialization...")
 		test_database_initialization()
-		test_game_tracking()
-		test_retrieve_games()
-		test_player_stats()
-		test_saved_games()
-		
-		print("="*60)
-		print("  ALL TESTS PASSED ✓")
-		print("="*60)
-		print("\nDatabase is working correctly!")
-		print("\nNext steps:")
-		print("  1. Play some games in the GUI")
-		print("  2. View game history: python -m backend.db_viewer games")
-		print("  3. Check stats: python -m backend.db_viewer stats")
-		print()
-		
-	except Exception as e:
-		print(f"\n❌ TEST FAILED: {e}")
+		print("  PASS")
+
+		print("Testing game tracking and move flags...")
+		test_game_tracking_and_move_flags()
+		print("  PASS")
+
+		print("Testing completed/incomplete game filtering and stats...")
+		test_completed_vs_incomplete_games_and_stats()
+		print("  PASS")
+
+		print("Testing saved-game round trip...")
+		test_saved_games_round_trip()
+		print("  PASS")
+
+		print("\n" + "=" * 60)
+		print("  ALL DATABASE TESTS PASSED")
+		print("=" * 60)
+	except Exception as exc:
+		print(f"\nFAIL: {exc}")
 		import traceback
 		traceback.print_exc()
 		return False
-	
+
 	return True
 
 

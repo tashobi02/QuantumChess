@@ -33,17 +33,18 @@ def _print_project_info() -> None:
 	_print_section("Frontend modules:", frontend_items)
 
 	print("\nHow to run:")
-	print("  - CLI mode:    python main.py")
+	print("  - CLI mode:    python main.py --cli --help")
 	print("  - GUI mode:    python main.py --gui")
 	print("  - Project info: python main.py --info")
 
 
 def main() -> None:
+	if "--cli" in sys.argv:
+		cli_args = [arg for arg in sys.argv[1:] if arg != "--cli"]
+		run_cli(cli_args)
+		return
 	if "--info" in sys.argv or "--help" in sys.argv:
 		_print_project_info()
-		return
-	if "--cli" in sys.argv:
-		run_cli()
 		return
 	# Lazy import to avoid pygame dependency during tests.
 	from frontend.pygame_gui import run_pygame_gui
