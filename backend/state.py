@@ -81,6 +81,11 @@ class ChessBoard:
 		self.turn: Color = Color.WHITE
 		self.move_history: List[Tuple[Position, Position]] = []
 		self.move_history_notation: List[str] = []  # Algebraic notation of moves
+		# En passant metadata for the current side to move.
+		# target: square the capturing pawn would move to
+		# capture_pos: square of the pawn that can be captured en passant
+		self.en_passant_target: Optional[Position] = None
+		self.en_passant_capture_pos: Optional[Position] = None
 		self.captured_pieces: Dict[Color, List[Piece]] = {Color.WHITE: [], Color.BLACK: []}
 		self.is_check: bool = False
 		self.is_checkmate: bool = False

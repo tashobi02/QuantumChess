@@ -76,6 +76,13 @@ class ChessEngine:
 				target = self.board.get_piece_at(capture_pos)
 				if target and target.color != piece.color:
 					moves.append(capture_pos)
+				elif self.board.en_passant_target == capture_pos:
+					capture_square = self.board.en_passant_capture_pos
+					expected_capture_square = Position(pos.row, pos.col + col_offset)
+					if capture_square == expected_capture_square:
+						captured_pawn = self.board.get_piece_at(capture_square)
+						if captured_pawn and captured_pawn.piece_type == PieceType.PAWN and captured_pawn.color != piece.color:
+							moves.append(capture_pos)
 			except ValueError:
 				pass
 		
@@ -141,7 +148,7 @@ class ChessEngine:
 		]
 		return self._get_sliding_moves(piece, pos, all_directions)
 	
-	def _get_king_moves(self, piece: Piece, pos: Position) -> List[Position]:
+	def _get_king_moves(self, piece: Piece, pos: Position, include_castling: bool = True) -> List[Position]:
 		"""Get king moves."""
 		moves = []
 		king_offsets = [
@@ -159,7 +166,99 @@ class ChessEngine:
 			except ValueError:
 				pass
 		
+		if include_castling:
+			moves.extend(self._get_castling_moves(piece, pos))
+		
 		return moves
+
+	def _get_castling_moves(self, piece: Piece, pos: Position) -> List[Position]:
+		"""Get castling destinations for a king, if legal."""
+		if piece.piece_type != PieceType.KING or piece.has_moved:
+			return []
+		
+		enemy_color = Color.BLACK if piece.color == Color.WHITE else Color.WHITE
+		if self.is_in_check(piece.color):
+			return []
+		
+		moves = []
+		castling_sides = [
+			# Kingside: rook on h-file, king lands on g-file.
+			(7, [5, 6], [5, 6], 6),
+			# Queenside: rook on a-file, king lands on c-file.
+			(0, [1, 2, 3], [3, 2], 2),
+		]
+		
+		for rook_col, empty_cols, king_path_cols, king_target_col in castling_sides:
+			rook_pos = Position(pos.row, rook_col)
+			rook = self.board.get_piece_at(rook_pos)
+			if not rook or rook.piece_type != PieceType.ROOK or rook.color != piece.color or rook.has_moved:
+				continue
+			
+			if any(self.board.get_piece_at(Position(pos.row, col)) for col in empty_cols):
+				continue
+			
+			if any(self._is_position_under_attack(Position(pos.row, col), enemy_color) for col in king_path_cols):
+				continue
+			
+			moves.append(Position(pos.row, king_target_col))
+		
+		return moves
+
+	def _is_castling_move(self, piece: Piece, from_pos: Position, to_pos: Position) -> bool:
+		"""Check if this move is castling."""
+		return (
+			piece.piece_type == PieceType.KING
+			and from_pos.row == to_pos.row
+			and abs(from_pos.col - to_pos.col) == 2
+		)
+
+	def _get_castling_rook_move(self, from_pos: Position, to_pos: Position) -> Optional[Tuple[Position, Position]]:
+		"""Return rook start/end squares for a castling move."""
+		if to_pos.col == 6:
+			return Position(from_pos.row, 7), Position(from_pos.row, 5)
+		if to_pos.col == 2:
+			return Position(from_pos.row, 0), Position(from_pos.row, 3)
+		return None
+
+	def _is_en_passant_move(
+		self,
+		piece: Piece,
+		from_pos: Position,
+		to_pos: Position,
+		board: Optional[ChessBoard] = None,
+	) -> bool:
+		"""Check if this move is an en passant capture."""
+		if piece.piece_type != PieceType.PAWN:
+			return False
+		
+		target_board = board if board else self.board
+		if target_board.en_passant_target != to_pos:
+			return False
+		
+		if abs(from_pos.col - to_pos.col) != 1:
+			return False
+		
+		# En passant destination square must be empty.
+		if target_board.get_piece_at(to_pos):
+			return False
+		
+		capture_square = target_board.en_passant_capture_pos
+		if not capture_square or capture_square != Position(from_pos.row, to_pos.col):
+			return False
+		
+		captured_pawn = target_board.get_piece_at(capture_square)
+		return bool(captured_pawn and captured_pawn.piece_type == PieceType.PAWN and captured_pawn.color != piece.color)
+
+	def _update_en_passant_state(self, piece: Piece, from_pos: Position, to_pos: Position) -> None:
+		"""Update en passant availability after a committed move."""
+		self.board.en_passant_target = None
+		self.board.en_passant_capture_pos = None
+		
+		if piece.piece_type == PieceType.PAWN and abs(from_pos.row - to_pos.row) == 2:
+			# Square passed over by a two-square pawn advance.
+			self.board.en_passant_target = Position((from_pos.row + to_pos.row) // 2, from_pos.col)
+			# Square of the pawn that is capturable en passant.
+			self.board.en_passant_capture_pos = to_pos
 	
 	def is_valid_move(self, piece: Piece, target: Position) -> bool:
 		"""Check if a move is valid for the given piece."""
@@ -194,7 +293,8 @@ class ChessEngine:
 			elif piece.piece_type == PieceType.QUEEN:
 				moves = self._get_queen_moves(piece, pos)
 			elif piece.piece_type == PieceType.KING:
-				moves = self._get_king_moves(piece, pos)
+				# Castling does not create attack squares.
+				moves = self._get_king_moves(piece, pos, include_castling=False)
 			else:
 				moves = []
 			
@@ -237,13 +337,38 @@ class ChessEngine:
 		if not temp_piece:
 			return True
 		
+		is_castling = temp_engine._is_castling_move(temp_piece, from_pos, to_pos)
+		is_en_passant = temp_engine._is_en_passant_move(temp_piece, from_pos, to_pos, temp_board)
+		
 		# Remove captured piece if any
-		captured = temp_board.get_piece_at(to_pos)
+		captured = None
+		if is_en_passant:
+			capture_square = temp_board.en_passant_capture_pos
+			if capture_square:
+				captured = temp_board.get_piece_at(capture_square)
+		else:
+			captured = temp_board.get_piece_at(to_pos)
+		
 		if captured:
 			temp_board.pieces.remove(captured)
 		
 		# Make the move
 		temp_piece.positions = {to_pos: 1.0}
+		
+		if is_castling:
+			rook_move = temp_engine._get_castling_rook_move(from_pos, to_pos)
+			if rook_move:
+				rook_from, rook_to = rook_move
+				rook = temp_board.get_piece_at(rook_from)
+				if rook and rook.piece_type == PieceType.ROOK and rook.color == temp_piece.color:
+					rook.positions = {rook_to: 1.0}
+		
+		# En passant state is reset unless the current move is a two-square pawn push.
+		temp_board.en_passant_target = None
+		temp_board.en_passant_capture_pos = None
+		if temp_piece.piece_type == PieceType.PAWN and abs(from_pos.row - to_pos.row) == 2:
+			temp_board.en_passant_target = Position((from_pos.row + to_pos.row) // 2, from_pos.col)
+			temp_board.en_passant_capture_pos = to_pos
 		
 		# Check if in check
 		return temp_engine.is_in_check(piece.color)
@@ -325,14 +450,32 @@ class ChessEngine:
 		if not self.is_valid_move(piece, to_pos):
 			return False
 		
+		is_castling = self._is_castling_move(piece, from_pos, to_pos)
+		is_en_passant = self._is_en_passant_move(piece, from_pos, to_pos)
+		rook = None
+		rook_to = None
+		if is_castling:
+			rook_move = self._get_castling_rook_move(from_pos, to_pos)
+			if not rook_move:
+				return False
+			
+			rook_from, rook_to = rook_move
+			rook = self.board.get_piece_at(rook_from)
+			if not rook or rook.piece_type != PieceType.ROOK or rook.color != piece.color:
+				return False
+		
 		# Save current state for undo
 		self.board_states.append(copy.deepcopy(self.board))
 		
-		# Generate move notation
-		move_notation = self._generate_move_notation(piece, from_pos, to_pos)
-		
 		# Remove captured piece if any
-		captured = self.board.get_piece_at(to_pos)
+		captured = None
+		if is_en_passant:
+			capture_square = self.board.en_passant_capture_pos
+			if capture_square:
+				captured = self.board.get_piece_at(capture_square)
+		else:
+			captured = self.board.get_piece_at(to_pos)
+		
 		if captured:
 			self.board.pieces.remove(captured)
 			# Add to captured pieces list
@@ -341,6 +484,22 @@ class ChessEngine:
 		# Update piece position
 		piece.positions = {to_pos: 1.0}
 		piece.has_moved = True
+		
+		if is_castling and rook and rook_to:
+			rook.positions = {rook_to: 1.0}
+			rook.has_moved = True
+		
+		# Update en passant state for the move that just happened.
+		self._update_en_passant_state(piece, from_pos, to_pos)
+		
+		# Generate move notation after we know special-move context.
+		move_notation = self._generate_move_notation(
+			piece,
+			from_pos,
+			to_pos,
+			is_capture=bool(captured),
+			is_castling=is_castling,
+		)
 		
 		# Check for pawn promotion
 		if piece.piece_type == PieceType.PAWN:
@@ -381,8 +540,18 @@ class ChessEngine:
 		
 		return True
 	
-	def _generate_move_notation(self, piece: Piece, from_pos: Position, to_pos: Position) -> str:
+	def _generate_move_notation(
+		self,
+		piece: Piece,
+		from_pos: Position,
+		to_pos: Position,
+		is_capture: Optional[bool] = None,
+		is_castling: bool = False,
+	) -> str:
 		"""Generate algebraic notation for a move."""
+		if is_castling:
+			return "O-O" if to_pos.col == 6 else "O-O-O"
+		
 		piece_symbols = {
 			PieceType.KING: 'K',
 			PieceType.QUEEN: 'Q',
@@ -392,14 +561,15 @@ class ChessEngine:
 			PieceType.PAWN: ''
 		}
 		
-		captured = self.board.get_piece_at(to_pos)
 		symbol = piece_symbols.get(piece.piece_type, '')
 		from_sq = from_pos.to_algebraic()
 		to_sq = to_pos.to_algebraic()
-		capture_marker = 'x' if captured else '-'
+		if is_capture is None:
+			is_capture = bool(self.board.get_piece_at(to_pos))
+		capture_marker = 'x' if is_capture else '-'
 		
 		# For pawns, include file letter if capturing
-		if piece.piece_type == PieceType.PAWN and captured:
+		if piece.piece_type == PieceType.PAWN and is_capture:
 			return f"{from_sq[0]}{capture_marker}{to_sq}"
 		
 		return f"{symbol}{from_sq}{capture_marker}{to_sq}"
