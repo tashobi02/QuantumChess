@@ -45,6 +45,88 @@ def load_font(size: int) -> pygame.font.Font:
 	return pygame.font.Font(None, size)
 
 
+UI_BG_TOP = (28, 35, 47)
+UI_BG_BOTTOM = (18, 24, 34)
+UI_PANEL_FILL = (40, 49, 62)
+UI_PANEL_BORDER = (100, 114, 132)
+UI_TEXT_PRIMARY = (236, 240, 246)
+UI_TEXT_MUTED = (181, 191, 206)
+
+
+def _lerp_color(color_a: tuple[int, int, int], color_b: tuple[int, int, int], factor: float) -> tuple[int, int, int]:
+	"""Linearly interpolate between two RGB colors."""
+	return tuple(
+		int(color_a[i] + (color_b[i] - color_a[i]) * factor)
+		for i in range(3)
+	)
+
+
+def _shade_color(color: tuple[int, int, int], delta: int) -> tuple[int, int, int]:
+	"""Shift RGB values by delta while keeping them in valid range."""
+	return tuple(
+		max(0, min(255, channel + delta))
+		for channel in color
+	)
+
+
+@lru_cache(maxsize=12)
+def _build_background_surface(width: int, height: int) -> pygame.Surface:
+	"""Build a cached soft gradient background."""
+	surface = pygame.Surface((width, height))
+	height_denom = max(1, height - 1)
+	
+	for y in range(height):
+		t = y / height_denom
+		color = _lerp_color(UI_BG_TOP, UI_BG_BOTTOM, t)
+		pygame.draw.line(surface, color, (0, y), (width, y))
+
+	return surface
+
+
+def draw_app_background(screen: pygame.Surface) -> None:
+	"""Draw the shared app background with a rich gradient texture."""
+	width, height = screen.get_size()
+	screen.blit(_build_background_surface(width, height), (0, 0))
+
+
+def draw_panel(
+	screen: pygame.Surface,
+	rect: pygame.Rect,
+	fill_color: tuple[int, int, int] = UI_PANEL_FILL,
+	border_color: tuple[int, int, int] = UI_PANEL_BORDER,
+	radius: int = 12,
+) -> None:
+	"""Draw a rounded panel with subtle depth and clean contrast."""
+	if rect.width <= 0 or rect.height <= 0:
+		return
+
+	shadow_surface = pygame.Surface((rect.width + 6, rect.height + 6), pygame.SRCALPHA)
+	pygame.draw.rect(
+		shadow_surface,
+		(0, 0, 0, 72),
+		pygame.Rect(0, 0, rect.width + 2, rect.height + 2),
+		border_radius=radius + 1,
+	)
+	screen.blit(shadow_surface, (rect.x + 2, rect.y + 3))
+
+	panel_surface = pygame.Surface((rect.width, rect.height), pygame.SRCALPHA)
+	top_color = _shade_color(fill_color, 8)
+	bottom_color = _shade_color(fill_color, -6)
+	height_denom = max(1, rect.height - 1)
+	for y in range(rect.height):
+		color = _lerp_color(top_color, bottom_color, y / height_denom)
+		pygame.draw.line(panel_surface, color, (0, y), (rect.width, y))
+
+	pygame.draw.rect(
+		panel_surface,
+		(255, 255, 255, 14),
+		pygame.Rect(1, 1, rect.width - 2, max(6, rect.height // 8)),
+		border_radius=max(4, radius - 4),
+	)
+	screen.blit(panel_surface, rect.topleft)
+	pygame.draw.rect(screen, border_color, rect, width=2, border_radius=radius)
+
+
 @dataclass
 class AppSettings:
 	"""Runtime UI/game settings shared across screens."""
@@ -62,24 +144,53 @@ class Button:
 		self.font = font
 		self.hovered = False
 		self.disabled = False
-		self.base_color = (60, 60, 80)
-		self.hover_color = (80, 80, 120)
-		self.disabled_color = (40, 40, 50)
-		self.text_color = (220, 220, 220)
-		self.disabled_text_color = (100, 100, 110)
+		self.base_color = (60, 78, 100)
+		self.hover_color = (72, 91, 115)
+		self.disabled_color = (52, 60, 72)
+		self.base_border_color = (122, 138, 158)
+		self.hover_border_color = (144, 162, 186)
+		self.disabled_border_color = (93, 103, 117)
+		self.text_color = UI_TEXT_PRIMARY
+		self.disabled_text_color = (149, 160, 175)
 		
 	def draw(self, screen: pygame.Surface) -> None:
 		"""Draw the button on screen."""
 		if self.disabled:
 			color = self.disabled_color
+			border_color = self.disabled_border_color
 			text_color = self.disabled_text_color
 		else:
 			color = self.hover_color if self.hovered else self.base_color
+			border_color = self.hover_border_color if self.hovered else self.base_border_color
 			text_color = self.text_color
-			
-		pygame.draw.rect(screen, color, self.rect, border_radius=8)
-		pygame.draw.rect(screen, (100, 100, 140), self.rect, width=2, border_radius=8)
 		
+		shadow = pygame.Surface((self.rect.width + 5, self.rect.height + 6), pygame.SRCALPHA)
+		pygame.draw.rect(
+			shadow,
+			(0, 0, 0, 66 if not self.disabled else 44),
+			pygame.Rect(0, 0, self.rect.width + 1, self.rect.height + 2),
+			border_radius=10,
+		)
+		screen.blit(shadow, (self.rect.x + 1, self.rect.y + 2))
+
+		button_surface = pygame.Surface((self.rect.width, self.rect.height), pygame.SRCALPHA)
+		top_color = _shade_color(color, 8)
+		bottom_color = _shade_color(color, -5)
+		height_denom = max(1, self.rect.height - 1)
+		for y in range(self.rect.height):
+			row_color = _lerp_color(top_color, bottom_color, y / height_denom)
+			pygame.draw.line(button_surface, row_color, (0, y), (self.rect.width, y))
+
+		pygame.draw.rect(
+			button_surface,
+			(255, 255, 255, 14),
+			pygame.Rect(2, 2, self.rect.width - 4, max(5, self.rect.height // 5)),
+			border_radius=7,
+		)
+		screen.blit(button_surface, self.rect.topleft)
+
+		pygame.draw.rect(screen, border_color, self.rect, width=2, border_radius=9)
+
 		text_surface = self.font.render(self.text, True, text_color)
 		text_rect = text_surface.get_rect(center=self.rect.center)
 		screen.blit(text_surface, text_rect)
@@ -151,16 +262,15 @@ class PromotionDialog:
 		"""Draw the promotion dialog."""
 		# Semi-transparent overlay
 		overlay = pygame.Surface((self.screen.get_width(), self.screen.get_height()), pygame.SRCALPHA)
-		overlay.fill((0, 0, 0, 180))
+		overlay.fill((5, 8, 14, 190))
 		self.screen.blit(overlay, (0, 0))
 		
 		# Dialog background
 		dialog_rect = pygame.Rect(self.x, self.y, self.width, self.height)
-		pygame.draw.rect(self.screen, (40, 45, 55), dialog_rect, border_radius=12)
-		pygame.draw.rect(self.screen, (100, 110, 130), dialog_rect, width=3, border_radius=12)
+		draw_panel(self.screen, dialog_rect, fill_color=(31, 40, 57), border_color=(102, 124, 154), radius=14)
 		
 		# Title
-		title_text = self.font.render("Choose Promotion Piece", True, (220, 220, 220))
+		title_text = self.font.render("Choose Promotion Piece", True, (225, 236, 248))
 		title_rect = title_text.get_rect(centerx=self.x + self.width // 2, top=self.y + 20)
 		self.screen.blit(title_text, title_rect)
 		
@@ -169,7 +279,7 @@ class PromotionDialog:
 			# Highlight if hovered
 			if i == self.hovered_index:
 				highlight = pygame.Surface((rect.width, rect.height), pygame.SRCALPHA)
-				highlight.fill((100, 150, 255, 100))
+				highlight.fill((98, 178, 214, 120))
 				self.screen.blit(highlight, rect)
 			
 			# Draw piece sprite
@@ -259,13 +369,16 @@ class VictoryScreen:
 		"""Draw the victory screen."""
 		# Semi-transparent overlay
 		overlay = pygame.Surface((self.screen.get_width(), self.screen.get_height()), pygame.SRCALPHA)
-		overlay.fill((0, 0, 0, 200))
+		overlay.fill((5, 8, 14, 205))
 		self.screen.blit(overlay, (0, 0))
 		
 		# Dialog background with gradient effect
 		dialog_rect = pygame.Rect(self.x, self.y, self.width, self.height)
-		pygame.draw.rect(self.screen, (45, 50, 60), dialog_rect, border_radius=15)
-		pygame.draw.rect(self.screen, (120, 130, 150), dialog_rect, width=4, border_radius=15)
+		draw_panel(self.screen, dialog_rect, fill_color=(30, 38, 54), border_color=(118, 140, 171), radius=18)
+		
+		glow_surface = pygame.Surface((self.width, 130), pygame.SRCALPHA)
+		pygame.draw.ellipse(glow_surface, (255, 205, 96, 36), (30, 6, self.width - 60, 118))
+		self.screen.blit(glow_surface, (self.x, self.y + 14))
 		
 		# Victory title
 		winner_name = self.winner_color.value.capitalize()
@@ -283,7 +396,7 @@ class VictoryScreen:
 		
 		# Game duration
 		duration_text = f"Game Duration: {self.game_duration}"
-		duration_surface = self.info_font.render(duration_text, True, (180, 190, 210))
+		duration_surface = self.info_font.render(duration_text, True, (189, 204, 226))
 		duration_rect = duration_surface.get_rect(centerx=self.x + self.width // 2, top=self.y + 200)
 		self.screen.blit(duration_surface, duration_rect)
 		
@@ -320,28 +433,55 @@ class MainMenu:
 		self.screen_height = screen.get_height()
 		
 		# Fonts
-		self.title_font = load_font(56)
-		self.button_font = load_font(36)
-		self.subtitle_font = load_font(24)
+		self.title_font = load_font(58)
+		self.button_font = load_font(30)
+		self.subtitle_font = load_font(21)
+		self.meta_font = load_font(15)
 		
 		# Colors
-		self.bg_color = (24, 26, 32)
-		self.title_color = (200, 200, 255)
-		self.subtitle_color = (150, 150, 180)
+		self.bg_color = UI_BG_TOP
+		self.title_color = UI_TEXT_PRIMARY
+		self.subtitle_color = UI_TEXT_MUTED
+		self.panel_fill = (42, 52, 66)
+		self.panel_border = (106, 120, 140)
 		
-		# Create buttons
-		button_width = 300
-		button_height = 60
-		button_x = (self.screen_width - button_width) // 2
-		start_y = 280
-		spacing = 75
+		self.menu_panel_rect = pygame.Rect(0, 0, 0, 0)
+		self.title_y = 150
 		
 		self.buttons = {
-			'new_game': Button(button_x, start_y, button_width, button_height, "New Game", self.button_font),
-			'past_records': Button(button_x, start_y + spacing, button_width, button_height, "Past Records", self.button_font),
-			'settings': Button(button_x, start_y + spacing * 2, button_width, button_height, "Settings", self.button_font),
-			'quit': Button(button_x, start_y + spacing * 3, button_width, button_height, "Quit", self.button_font)
+			'new_game': Button(0, 0, 300, 58, "New Game", self.button_font),
+			'past_records': Button(0, 0, 300, 58, "Past Records", self.button_font),
+			'settings': Button(0, 0, 300, 58, "Settings", self.button_font),
+			'quit': Button(0, 0, 300, 58, "Quit", self.button_font),
 		}
+
+		self._layout_ui()
+
+	def _layout_ui(self) -> None:
+		"""Position menu elements based on current window dimensions."""
+		self.title_y = max(140, min(190, self.screen_height // 4))
+		panel_width = min(540, self.screen_width - 120)
+		panel_height = min(430, self.screen_height - self.title_y - 110)
+		panel_height = max(320, panel_height)
+		panel_x = (self.screen_width - panel_width) // 2
+		panel_y = self.title_y + 80
+		self.menu_panel_rect = pygame.Rect(panel_x, panel_y, panel_width, panel_height)
+
+		button_width = self.menu_panel_rect.width - 80
+		button_height = 58
+		available_height = self.menu_panel_rect.height - 130
+		total_button_height = button_height * len(self.buttons)
+		num_gaps = max(1, len(self.buttons) - 1)
+		gap = max(12, min(24, (available_height - total_button_height) // num_gaps))
+		start_y = self.menu_panel_rect.y + 70 + max(0, (available_height - (total_button_height + gap * num_gaps)) // 2)
+		button_x = self.menu_panel_rect.centerx - button_width // 2
+
+		for idx, button_name in enumerate(self.buttons):
+			button = self.buttons[button_name]
+			button.rect.x = button_x
+			button.rect.y = start_y + idx * (button_height + gap)
+			button.rect.width = button_width
+			button.rect.height = button_height
 	
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
 		"""Handle menu events and return action if button clicked."""
@@ -357,17 +497,32 @@ class MainMenu:
 
 	def draw(self) -> None:
 		"""Draw the main menu."""
-		self.screen.fill(self.bg_color)
+		draw_app_background(self.screen)
 		
 		# Draw title
 		title_text = self.title_font.render("QUANTUM CHESS", True, self.title_color)
-		title_rect = title_text.get_rect(center=(self.screen_width // 2, 150))
+		title_rect = title_text.get_rect(center=(self.screen_width // 2, self.title_y))
 		self.screen.blit(title_text, title_rect)
 		
 		# Draw subtitle
 		subtitle_text = self.subtitle_font.render("A Stochastic Chess Simulation", True, self.subtitle_color)
-		subtitle_rect = subtitle_text.get_rect(center=(self.screen_width // 2, 200))
+		subtitle_rect = subtitle_text.get_rect(center=(self.screen_width // 2, self.title_y + 42))
 		self.screen.blit(subtitle_text, subtitle_rect)
+
+		draw_panel(self.screen, self.menu_panel_rect, fill_color=self.panel_fill, border_color=self.panel_border, radius=18)
+		header_text = self.meta_font.render("Main Menu", True, UI_TEXT_PRIMARY)
+		header_rect = header_text.get_rect(topleft=(self.menu_panel_rect.x + 22, self.menu_panel_rect.y + 16))
+		self.screen.blit(header_text, header_rect)
+		help_text = self.meta_font.render("Mouse: Select • F11: Toggle Fullscreen", True, UI_TEXT_MUTED)
+		help_rect = help_text.get_rect(topright=(self.menu_panel_rect.right - 20, self.menu_panel_rect.y + 16))
+		self.screen.blit(help_text, help_rect)
+		pygame.draw.line(
+			self.screen,
+			(96, 134, 174),
+			(self.menu_panel_rect.x + 18, self.menu_panel_rect.y + 42),
+			(self.menu_panel_rect.right - 18, self.menu_panel_rect.y + 42),
+			2,
+		)
 		
 		# Draw buttons
 		for button in self.buttons.values():
@@ -378,24 +533,7 @@ class MainMenu:
 		self.screen = screen
 		self.screen_width = screen.get_width()
 		self.screen_height = screen.get_height()
-		
-		# Recalculate button positions
-		button_width = 300
-		button_height = 60
-		button_x = (self.screen_width - button_width) // 2
-		start_y = 280
-		spacing = 75
-		
-		button_positions = {
-			'new_game': start_y,
-			'past_records': start_y + spacing,
-			'settings': start_y + spacing * 2,
-			'quit': start_y + spacing * 3
-		}
-		
-		for button_name, y_pos in button_positions.items():
-			self.buttons[button_name].rect.x = button_x
-			self.buttons[button_name].rect.y = y_pos
+		self._layout_ui()
 
 
 class SettingsScreen:
@@ -411,11 +549,15 @@ class SettingsScreen:
 		self.label_font = load_font(24)
 		self.value_font = load_font(20)
 		self.button_font = load_font(18)
+		self.meta_font = load_font(15)
 
-		self.bg_color = (24, 26, 32)
-		self.title_color = (200, 210, 255)
-		self.label_color = (170, 180, 205)
-		self.value_color = (220, 220, 230)
+		self.bg_color = (18, 24, 38)
+		self.title_color = UI_TEXT_PRIMARY
+		self.label_color = (177, 198, 224)
+		self.value_color = UI_TEXT_PRIMARY
+		self.content_rect = pygame.Rect(0, 0, 0, 0)
+		self.board_y = 250
+		self.piece_y = 380
 
 		assets = get_asset_loader()
 		self.available_boards = sorted(assets.list_available_boards())
@@ -489,25 +631,42 @@ class SettingsScreen:
 		return None
 
 	def draw(self) -> None:
-		self.screen.fill(self.bg_color)
+		draw_app_background(self.screen)
+
+		draw_panel(self.screen, self.content_rect, fill_color=(42, 53, 68), border_color=(106, 121, 141), radius=16)
 
 		title = self.title_font.render("Settings", True, self.title_color)
-		title_rect = title.get_rect(center=(self.screen_width // 2, 110))
+		title_rect = title.get_rect(center=(self.screen_width // 2, self.content_rect.y - 34))
 		self.screen.blit(title, title_rect)
+		subtitle = self.meta_font.render("Board, pieces, and audio preferences", True, UI_TEXT_MUTED)
+		subtitle_rect = subtitle.get_rect(center=(self.screen_width // 2, self.content_rect.y - 10))
+		self.screen.blit(subtitle, subtitle_rect)
+
+		header_text = self.meta_font.render("Appearance", True, UI_TEXT_PRIMARY)
+		self.screen.blit(header_text, (self.content_rect.x + 24, self.content_rect.y + 16))
+		pygame.draw.line(
+			self.screen,
+			(109, 124, 144),
+			(self.content_rect.x + 20, self.content_rect.y + 38),
+			(self.content_rect.right - 20, self.content_rect.y + 38),
+			2,
+		)
 
 		board_label = self.label_font.render("Board Theme", True, self.label_color)
 		piece_label = self.label_font.render("Piece Set", True, self.label_color)
 		board_value = self.value_font.render(self.settings.board_name, True, self.value_color)
 		piece_value = self.value_font.render(self.settings.piece_set, True, self.value_color)
-
-		board_y = 250
-		piece_y = 380
 		center_x = self.screen_width // 2
 
-		self.screen.blit(board_label, board_label.get_rect(center=(center_x, board_y - 55)))
-		self.screen.blit(board_value, board_value.get_rect(center=(center_x, board_y)))
-		self.screen.blit(piece_label, piece_label.get_rect(center=(center_x, piece_y - 55)))
-		self.screen.blit(piece_value, piece_value.get_rect(center=(center_x, piece_y)))
+		self.screen.blit(board_label, board_label.get_rect(center=(center_x, self.board_y - 55)))
+		self.screen.blit(piece_label, piece_label.get_rect(center=(center_x, self.piece_y - 55)))
+
+		board_value_bg = board_value.get_rect(center=(center_x, self.board_y)).inflate(38, 18)
+		piece_value_bg = piece_value.get_rect(center=(center_x, self.piece_y)).inflate(38, 18)
+		draw_panel(self.screen, board_value_bg, fill_color=(50, 62, 79), border_color=(117, 132, 152), radius=10)
+		draw_panel(self.screen, piece_value_bg, fill_color=(50, 62, 79), border_color=(117, 132, 152), radius=10)
+		self.screen.blit(board_value, board_value.get_rect(center=board_value_bg.center))
+		self.screen.blit(piece_value, piece_value.get_rect(center=piece_value_bg.center))
 
 		for button in [
 			self.back_button,
@@ -525,24 +684,31 @@ class SettingsScreen:
 		self.screen_height = screen.get_height()
 
 		center_x = self.screen_width // 2
-		board_y = 250
-		piece_y = 380
+		content_width = min(700, self.screen_width - 120)
+		content_height = min(460, self.screen_height - 220)
+		content_height = max(390, content_height)
+		content_x = center_x - content_width // 2
+		content_y = max(140, self.screen_height // 2 - content_height // 2 + 30)
+		self.content_rect = pygame.Rect(content_x, content_y, content_width, content_height)
+		self.board_y = self.content_rect.y + 150
+		self.piece_y = self.content_rect.y + 280
 
-		self.back_button.rect.x = 40
-		self.back_button.rect.y = 40
+		self.back_button.rect.x = 34
+		self.back_button.rect.y = 26
 
-		self.board_prev_button.rect.x = center_x - 220
-		self.board_prev_button.rect.y = board_y - 30
-		self.board_next_button.rect.x = center_x + 150
-		self.board_next_button.rect.y = board_y - 30
+		offset = max(190, self.content_rect.width // 2 - 90)
+		self.board_prev_button.rect.x = center_x - offset
+		self.board_prev_button.rect.y = self.board_y - 30
+		self.board_next_button.rect.x = center_x + offset - self.board_next_button.rect.width
+		self.board_next_button.rect.y = self.board_y - 30
 
-		self.piece_prev_button.rect.x = center_x - 220
-		self.piece_prev_button.rect.y = piece_y - 30
-		self.piece_next_button.rect.x = center_x + 150
-		self.piece_next_button.rect.y = piece_y - 30
+		self.piece_prev_button.rect.x = center_x - offset
+		self.piece_prev_button.rect.y = self.piece_y - 30
+		self.piece_next_button.rect.x = center_x + offset - self.piece_next_button.rect.width
+		self.piece_next_button.rect.y = self.piece_y - 30
 
 		self.sound_button.rect.x = center_x - 140
-		self.sound_button.rect.y = 500
+		self.sound_button.rect.y = self.content_rect.bottom - 76
 
 
 class PastRecordsScreen:
@@ -557,10 +723,10 @@ class PastRecordsScreen:
 		self.small_font = load_font(15)
 		
 		# Colors
-		self.bg_color = (24, 26, 32)
-		self.panel_color = (35, 38, 45)
-		self.hover_color = (50, 55, 65)
-		self.selected_color = (60, 70, 90)
+		self.bg_color = (18, 24, 38)
+		self.panel_color = (41, 52, 67)
+		self.hover_color = (57, 71, 91)
+		self.selected_color = (74, 90, 113)
 		
 		# Load games from database
 		self.db = get_database()
@@ -571,20 +737,35 @@ class PastRecordsScreen:
 		self.selected_game_index = None
 		self.hovered_index = None
 		
-		# Game list panel
+		# Game row height
+		self.row_height = 78
 		self.list_panel_width = 900
 		self.list_panel_height = 700
-		self.list_panel_x = (self.screen_width - self.list_panel_width) // 2
+		self.list_panel_x = 0
 		self.list_panel_y = 140
-		
-		# Game row height
-		self.row_height = 80
-		self.visible_rows = (self.list_panel_height - 60) // self.row_height
+		self.visible_rows = 1
 		
 		# Buttons
 		self.back_button = Button(50, 50, 150, 50, "← Back", self.font)
 		self.view_button = Button(self.screen_width - 200, 50, 150, 50, "View Replay", self.font)
 		self.view_button.disabled = True
+		self._layout_panels()
+
+	def _layout_panels(self) -> None:
+		"""Adapt panel dimensions to current window size."""
+		self.list_panel_width = min(980, self.screen_width - 90)
+		self.list_panel_width = max(660, self.list_panel_width)
+		self.list_panel_height = min(700, self.screen_height - 210)
+		self.list_panel_height = max(360, self.list_panel_height)
+		self.list_panel_x = (self.screen_width - self.list_panel_width) // 2
+		self.list_panel_y = 135
+		self.visible_rows = max(1, (self.list_panel_height - 60) // self.row_height)
+		if hasattr(self, "back_button"):
+			self.back_button.rect.x = 36
+			self.back_button.rect.y = 46
+		if hasattr(self, "view_button"):
+			self.view_button.rect.x = self.screen_width - self.view_button.rect.width - 36
+			self.view_button.rect.y = 46
 	
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
 		"""Handle past records screen events."""
@@ -660,13 +841,16 @@ class PastRecordsScreen:
 	
 	def draw(self) -> None:
 		"""Draw the past records screen."""
-		self.screen.fill(self.bg_color)
-		
+		draw_app_background(self.screen)
+
 		# Draw title
 		title = "Past Game Records"
-		title_surface = self.title_font.render(title, True, (200, 210, 255))
-		title_rect = title_surface.get_rect(center=(self.screen_width // 2, 80))
+		title_surface = self.title_font.render(title, True, UI_TEXT_PRIMARY)
+		title_rect = title_surface.get_rect(center=(self.screen_width // 2, 84))
 		self.screen.blit(title_surface, title_rect)
+		subtitle = self.small_font.render("Scroll to browse • Enter to replay selected game", True, UI_TEXT_MUTED)
+		subtitle_rect = subtitle.get_rect(center=(self.screen_width // 2, 112))
+		self.screen.blit(subtitle, subtitle_rect)
 		
 		# Draw buttons
 		self.back_button.draw(self.screen)
@@ -674,33 +858,37 @@ class PastRecordsScreen:
 		
 		# Draw list panel
 		list_rect = pygame.Rect(self.list_panel_x, self.list_panel_y, self.list_panel_width, self.list_panel_height)
-		pygame.draw.rect(self.screen, self.panel_color, list_rect, border_radius=10)
-		pygame.draw.rect(self.screen, (80, 90, 105), list_rect, width=2, border_radius=10)
+		draw_panel(self.screen, list_rect, fill_color=self.panel_color, border_color=(108, 122, 143), radius=14)
 		
 		# Draw column headers
 		header_y = self.list_panel_y + 10
 		header_font = load_font(18)
+		col_game_x = 28
+		col_players_x = int(self.list_panel_width * 0.18)
+		col_winner_x = int(self.list_panel_width * 0.57)
+		col_moves_x = int(self.list_panel_width * 0.76)
+		col_duration_x = int(self.list_panel_width * 0.86)
 		headers = [
-			("Game #", 50),
-			("Players", 200),
-			("Winner", 550),
-			("Moves", 720),
-			("Duration", 800)
+			("Game #", col_game_x),
+			("Players", col_players_x),
+			("Winner", col_winner_x),
+			("Moves", col_moves_x),
+			("Duration", col_duration_x),
 		]
 		
 		for header_text, x_offset in headers:
-			header_surface = header_font.render(header_text, True, (150, 160, 180))
+			header_surface = header_font.render(header_text, True, UI_TEXT_MUTED)
 			self.screen.blit(header_surface, (self.list_panel_x + x_offset, header_y))
 		
 		# Draw separator line
-		pygame.draw.line(self.screen, (80, 90, 105),
+		pygame.draw.line(self.screen, (116, 129, 148),
 		                (self.list_panel_x + 10, self.list_panel_y + 50),
 		                (self.list_panel_x + self.list_panel_width - 10, self.list_panel_y + 50), 2)
 		
 		# Draw games
 		if not self.games:
 			no_games_text = "No games found. Play some games to see them here!"
-			text_surface = self.font.render(no_games_text, True, (150, 150, 150))
+			text_surface = self.font.render(no_games_text, True, UI_TEXT_MUTED)
 			text_rect = text_surface.get_rect(center=(self.screen_width // 2, self.screen_height // 2))
 			self.screen.blit(text_surface, text_rect)
 			return
@@ -732,17 +920,18 @@ class PastRecordsScreen:
 			duration = f"{duration_sec // 60}:{duration_sec % 60:02d}"
 			
 			# Truncate long player names
-			if len(players) > 45:
-				players = players[:42] + "..."
+			player_char_limit = max(18, (self.list_panel_width - 360) // 7)
+			if len(players) > player_char_limit:
+				players = players[:player_char_limit - 3] + "..."
 			
 			# Draw game data
 			data_y = y + 30
 			data = [
-				(game_id, 50, (220, 220, 230)),
-				(players, 200, (200, 200, 210)),
-				(winner, 550, (255, 215, 0) if game['result_type'] == 'checkmate' else (180, 180, 190)),
-				(moves, 720, (180, 180, 190)),
-				(duration, 800, (180, 180, 190))
+				(game_id, col_game_x, (224, 228, 235)),
+				(players, col_players_x, (206, 212, 223)),
+				(winner, col_winner_x, (229, 205, 144) if game['result_type'] == 'checkmate' else (188, 195, 206)),
+				(moves, col_moves_x, (188, 195, 206)),
+				(duration, col_duration_x, (188, 195, 206)),
 			]
 			
 			for text, x_offset, color in data:
@@ -751,8 +940,8 @@ class PastRecordsScreen:
 			
 			# Draw result type (checkmate, stalemate, etc.)
 			if game['result_type']:
-				result_surface = load_font(12).render(game['result_type'], True, (120, 120, 130))
-				self.screen.blit(result_surface, (self.list_panel_x + 550, data_y + 20))
+				result_surface = load_font(12).render(game['result_type'], True, (150, 162, 179))
+				self.screen.blit(result_surface, (self.list_panel_x + col_winner_x, data_y + 20))
 		
 		# Clear clipping
 		self.screen.set_clip(None)
@@ -764,11 +953,11 @@ class PastRecordsScreen:
 			indicator_y = self.list_panel_y + 60 + scroll_pct * (self.list_panel_height - 60 - indicator_height)
 			
 			scroll_rect = pygame.Rect(self.list_panel_x + self.list_panel_width - 15, indicator_y, 10, indicator_height)
-			pygame.draw.rect(self.screen, (100, 110, 130), scroll_rect, border_radius=5)
+			pygame.draw.rect(self.screen, (118, 132, 151), scroll_rect, border_radius=5)
 		
 		# Draw game count
 		count_text = f"Showing {min(len(self.games), self.visible_rows)} of {len(self.games)} games"
-		count_surface = self.small_font.render(count_text, True, (130, 130, 140))
+		count_surface = self.small_font.render(count_text, True, UI_TEXT_MUTED)
 		self.screen.blit(count_surface, (self.list_panel_x + 10, self.screen_height - 60))
 	
 	def resize(self, screen: pygame.Surface) -> None:
@@ -776,15 +965,7 @@ class PastRecordsScreen:
 		self.screen = screen
 		self.screen_width = screen.get_width()
 		self.screen_height = screen.get_height()
-		
-		# Recalculate panel dimensions and positions
-		self.list_panel_x = (self.screen_width - self.list_panel_width) // 2
-		
-		# Update button positions
-		self.back_button.rect.x = 50
-		self.back_button.rect.y = 50
-		self.view_button.rect.x = self.screen_width - 200
-		self.view_button.rect.y = 50
+		self._layout_panels()
 
 
 class GameReplayScreen:
@@ -803,9 +984,9 @@ class GameReplayScreen:
 		self.small_font = load_font(15)
 		
 		# Colors
-		self.bg_color = (28, 30, 36)
-		self.panel_color = (35, 38, 45)
-		self.highlight_color = (60, 70, 90)
+		self.bg_color = (18, 24, 38)
+		self.panel_color = (41, 52, 67)
+		self.highlight_color = (70, 90, 124)
 		
 		# Load game data from database
 		self.db = get_database()
@@ -997,22 +1178,22 @@ class GameReplayScreen:
 	
 	def draw(self) -> None:
 		"""Draw the replay screen."""
-		self.screen.fill(self.bg_color)
+		draw_app_background(self.screen)
 		
 		# Draw title
 		title = f"Game #{self.game_id} Replay"
-		title_surface = self.title_font.render(title, True, (200, 210, 255))
-		title_rect = title_surface.get_rect(center=(self.screen_width // 2, 40))
+		title_surface = self.title_font.render(title, True, UI_TEXT_PRIMARY)
+		title_rect = title_surface.get_rect(center=(self.screen_width // 2, 44))
 		self.screen.blit(title_surface, title_rect)
 		
 		# Draw game info
-		info_y = 75
+		info_y = 76
 		white_player = self.game_data['white_player']
 		black_player = self.game_data['black_player']
 		winner = self.game_data['winner'].capitalize() if self.game_data['winner'] else 'Draw'
 		
 		info_text = f"{white_player} (White) vs {black_player} (Black) • Winner: {winner}"
-		info_surface = self.small_font.render(info_text, True, (180, 190, 210))
+		info_surface = self.small_font.render(info_text, True, UI_TEXT_MUTED)
 		info_rect = info_surface.get_rect(center=(self.screen_width // 2, info_y))
 		self.screen.blit(info_surface, info_rect)
 		
@@ -1030,7 +1211,7 @@ class GameReplayScreen:
 			else:
 				position_text = f"Position {self.current_move_index} • Turn: {current_turn}"
 		
-		position_surface = self.font.render(position_text, True, (220, 220, 230))
+		position_surface = self.font.render(position_text, True, UI_TEXT_PRIMARY)
 		position_rect = position_surface.get_rect(center=(self.screen_width // 2, position_y))
 		self.screen.blit(position_surface, position_rect)
 		
@@ -1042,6 +1223,14 @@ class GameReplayScreen:
 		self.last_button.draw(self.screen)
 		
 		# Draw board background
+		board_frame = pygame.Rect(
+			self.board_offset_x - 10,
+			self.board_offset_y - 10,
+			self.board_size + 20,
+			self.board_size + 20,
+		)
+		draw_panel(self.screen, board_frame, fill_color=(38, 49, 63), border_color=(108, 122, 143), radius=16)
+		
 		board_surface = self.assets.get_board((self.board_size, self.board_size))
 		if board_surface:
 			self.screen.blit(board_surface, (self.board_offset_x, self.board_offset_y))
@@ -1082,27 +1271,28 @@ class GameReplayScreen:
 		
 		# Draw move counter
 		move_counter = f"Move {self.current_move_index} / {self.max_moves}"
-		counter_surface = self.font.render(move_counter, True, (200, 200, 210))
+		counter_surface = self.font.render(move_counter, True, UI_TEXT_PRIMARY)
 		counter_rect = counter_surface.get_rect(center=(self.screen_width // 2, self.board_offset_y + self.board_size + 90))
+		counter_bg = counter_rect.inflate(26, 14)
+		draw_panel(self.screen, counter_bg, fill_color=(46, 58, 74), border_color=(112, 126, 147), radius=10)
 		self.screen.blit(counter_surface, counter_rect)
 	
 	def _draw_move_panel(self):
 		"""Draw the move list panel."""
 		# Draw panel background
 		panel_rect = pygame.Rect(self.move_panel_x, self.move_panel_y, self.move_panel_width, self.move_panel_height)
-		pygame.draw.rect(self.screen, self.panel_color, panel_rect, border_radius=10)
-		pygame.draw.rect(self.screen, (80, 90, 105), panel_rect, width=2, border_radius=10)
+		draw_panel(self.screen, panel_rect, fill_color=self.panel_color, border_color=(108, 122, 143), radius=14)
 		
 		# Draw title
 		title = "Move History"
-		title_surface = load_font(26).render(title, True, (180, 180, 200))
+		title_surface = load_font(26).render(title, True, UI_TEXT_PRIMARY)
 		title_rect = title_surface.get_rect(centerx=self.move_panel_x + self.move_panel_width // 2, top=self.move_panel_y + 10)
 		self.screen.blit(title_surface, title_rect)
 		
 		# Check if there are no valid moves
 		if not self.moves:
 			no_moves_text = "No valid moves to replay"
-			no_moves_surface = self.small_font.render(no_moves_text, True, (150, 150, 150))
+			no_moves_surface = self.small_font.render(no_moves_text, True, UI_TEXT_MUTED)
 			no_moves_rect = no_moves_surface.get_rect(
 				centerx=self.move_panel_x + self.move_panel_width // 2,
 				centery=self.move_panel_y + self.move_panel_height // 2
@@ -1130,7 +1320,7 @@ class GameReplayScreen:
 			# Highlight current move
 			if i == self.current_move_index - 1:
 				highlight_rect = pygame.Rect(self.move_panel_x + 10, y - 2, self.move_panel_width - 20, line_height)
-				pygame.draw.rect(self.screen, (60, 70, 90), highlight_rect, border_radius=3)
+				pygame.draw.rect(self.screen, (78, 95, 120), highlight_rect, border_radius=4)
 			
 			# Format move number and notation
 			move_num = i + 1
@@ -1140,7 +1330,7 @@ class GameReplayScreen:
 			
 			# Draw move
 			move_text = f"{move_num}. {color_text}: {notation}{check_mark}"
-			text_color = (240, 240, 240) if i < self.current_move_index else (150, 150, 150)
+			text_color = UI_TEXT_PRIMARY if i < self.current_move_index else UI_TEXT_MUTED
 			move_surface = move_font.render(move_text, True, text_color)
 			self.screen.blit(move_surface, (self.move_panel_x + 20, y))
 		
@@ -1181,8 +1371,8 @@ class GameReplayScreen:
 	
 	def _draw_simple_board(self):
 		"""Draw a simple fallback chess board."""
-		light_color = (240, 217, 181)
-		dark_color = (181, 136, 99)
+		light_color = (236, 226, 208)
+		dark_color = (122, 152, 176)
 		
 		for row in range(8):
 			for col in range(8):
@@ -1290,9 +1480,9 @@ class GameScreen:
 		self.tracked_game_completed = False
 		
 		# Colors
-		self.bg_color = (28, 30, 36)
-		self.panel_color = (35, 38, 45)
-		self.panel_border_color = (60, 65, 75)
+		self.bg_color = (18, 24, 38)
+		self.panel_color = (31, 40, 57)
+		self.panel_border_color = (101, 123, 152)
 		
 		# Animation state
 		self.animating_piece = None
@@ -1438,7 +1628,7 @@ class GameScreen:
 		"""Draw the chess board and pieces."""
 		from backend.state import Position
 		
-		self.screen.fill(self.bg_color)
+		draw_app_background(self.screen)
 		
 		# Draw title and game info at top
 		self._draw_header()
@@ -1455,6 +1645,14 @@ class GameScreen:
 		self._draw_move_history_panel()
 		
 		# Draw board background
+		board_frame = pygame.Rect(
+			self.board_offset_x - 10,
+			self.board_offset_y - 10,
+			self.board_size + 20,
+			self.board_size + 20,
+		)
+		draw_panel(self.screen, board_frame, fill_color=(27, 35, 49), border_color=(98, 124, 162), radius=16)
+		
 		board_surface = self.assets.get_board((self.board_size, self.board_size))
 		if board_surface:
 			self.screen.blit(board_surface, (self.board_offset_x, self.board_offset_y))
@@ -1580,25 +1778,34 @@ class GameScreen:
 	def _draw_header(self) -> None:
 		"""Draw the game header with title."""
 		title = "QUANTUM CHESS"
-		title_surface = self.title_font.render(title, True, (200, 210, 255))
+		title_surface = self.title_font.render(title, True, UI_TEXT_PRIMARY)
 		title_rect = title_surface.get_rect(centerx=self.screen_width // 2, top=20)
 		self.screen.blit(title_surface, title_rect)
+		
+		subtitle_surface = self.small_font.render("Classical Rules", True, UI_TEXT_MUTED)
+		subtitle_rect = subtitle_surface.get_rect(centerx=self.screen_width // 2, top=52)
+		self.screen.blit(subtitle_surface, subtitle_rect)
 	
 	def _draw_captured_pieces_panel(self, color: Color, x: int, y: int) -> None:
 		"""Draw panel showing captured pieces."""
 		# Draw panel background
 		panel_rect = pygame.Rect(x, y, self.panel_width, self.panel_height)
-		pygame.draw.rect(self.screen, self.panel_color, panel_rect, border_radius=10)
-		pygame.draw.rect(self.screen, self.panel_border_color, panel_rect, width=2, border_radius=10)
+		draw_panel(self.screen, panel_rect, fill_color=self.panel_color, border_color=self.panel_border_color, radius=12)
 		
 		# Title
 		title = f"{color.value.capitalize()} Captured"
-		title_surface = self.small_font.render(title, True, (180, 180, 200))
+		title_surface = self.small_font.render(title, True, UI_TEXT_MUTED)
 		title_rect = title_surface.get_rect(centerx=x + self.panel_width // 2, top=y + 15)
 		self.screen.blit(title_surface, title_rect)
 		
 		# Draw captured pieces
 		captured = self.engine.board.captured_pieces[color]
+		if not captured:
+			empty_text = self.small_font.render("No captures", True, UI_TEXT_MUTED)
+			empty_rect = empty_text.get_rect(center=(x + self.panel_width // 2, y + self.panel_height // 2))
+			self.screen.blit(empty_text, empty_rect)
+			return
+		
 		piece_size = 40
 		pieces_per_row = 4
 		padding = 10
@@ -1616,7 +1823,7 @@ class GameScreen:
 	
 	def _draw_status_bar(self) -> None:
 		"""Draw the status bar at the bottom."""
-		status_y = self.screen_height - 40
+		status_y = self.screen_height - 34
 		
 		# Turn indicator
 		turn_color = self.engine.board.turn.value.capitalize()
@@ -1639,17 +1846,19 @@ class GameScreen:
 		
 		status_surface = self.small_font.render(status_text, True, color)
 		status_rect = status_surface.get_rect(center=(self.screen_width // 2, status_y))
+		status_bg = status_rect.inflate(46, 16)
+		draw_panel(self.screen, status_bg, fill_color=(31, 43, 61), border_color=(103, 132, 170), radius=10)
 		self.screen.blit(status_surface, status_rect)
 		
 		# Hint
-		hint = self.small_font.render("ESC: Menu", True, (130, 130, 140))
-		hint_rect = hint.get_rect(midbottom=(self.screen_width // 2, self.screen_height - 10))
+		hint = self.small_font.render("ESC: Menu • U/Z: Undo", True, UI_TEXT_MUTED)
+		hint_rect = hint.get_rect(midbottom=(self.screen_width // 2, self.screen_height - 6))
 		self.screen.blit(hint, hint_rect)
 	
 	def _draw_simple_board(self) -> None:
 		"""Draw a simple fallback chess board."""
-		light_color = (240, 217, 181)
-		dark_color = (181, 136, 99)
+		light_color = (236, 226, 208)
+		dark_color = (122, 152, 176)
 		
 		for row in range(8):
 			for col in range(8):
@@ -1672,10 +1881,11 @@ class GameScreen:
 		x = self.board_offset_x + position.col * self.square_size + self.square_size // 2
 		y = self.board_offset_y + position.row * self.square_size + self.square_size // 2
 		
-		# Draw semi-transparent circle
+		# Draw concentric indicator for better visibility on any board theme.
 		circle_surface = pygame.Surface((self.square_size, self.square_size), pygame.SRCALPHA)
-		pygame.draw.circle(circle_surface, (100, 200, 100, 120), 
-		                  (self.square_size // 2, self.square_size // 2), 15)
+		center = (self.square_size // 2, self.square_size // 2)
+		pygame.draw.circle(circle_surface, (95, 205, 168, 95), center, 16)
+		pygame.draw.circle(circle_surface, (175, 242, 217, 180), center, 8)
 		self.screen.blit(circle_surface, 
 		                (self.board_offset_x + position.col * self.square_size,
 		                 self.board_offset_y + position.row * self.square_size))
@@ -1695,7 +1905,7 @@ class GameScreen:
 		"""Draw the game timer in the top right corner."""
 		# Calculate position in top-right corner
 		timer_text = f"Time: {self._format_game_duration()}"
-		timer_surface = self.small_font.render(timer_text, True, (200, 210, 220))
+		timer_surface = self.small_font.render(timer_text, True, (220, 231, 244))
 		timer_rect = timer_surface.get_rect(topright=(self.screen_width - 30, 20))
 		
 		# Draw background panel
@@ -1706,8 +1916,7 @@ class GameScreen:
 			timer_rect.width + padding * 2,
 			timer_rect.height + padding * 2
 		)
-		pygame.draw.rect(self.screen, (40, 45, 55), bg_rect, border_radius=8)
-		pygame.draw.rect(self.screen, (80, 90, 105), bg_rect, width=2, border_radius=8)
+		draw_panel(self.screen, bg_rect, fill_color=(33, 42, 59), border_color=(96, 122, 153), radius=10)
 		
 		# Draw timer text
 		self.screen.blit(timer_surface, timer_rect)
@@ -1761,17 +1970,24 @@ class GameScreen:
 			self.panel_width,
 			self.move_history_height
 		)
-		pygame.draw.rect(self.screen, self.panel_color, panel_rect, border_radius=10)
-		pygame.draw.rect(self.screen, self.panel_border_color, panel_rect, width=2, border_radius=10)
+		draw_panel(self.screen, panel_rect, fill_color=self.panel_color, border_color=self.panel_border_color, radius=12)
 		
 		# Title
 		title = "Move History"
-		title_surface = self.small_font.render(title, True, (180, 180, 200))
+		title_surface = self.small_font.render(title, True, UI_TEXT_MUTED)
 		title_rect = title_surface.get_rect(
 			centerx=self.right_panel_x + self.panel_width // 2,
 			top=self.move_history_y + 10
 		)
 		self.screen.blit(title_surface, title_rect)
+		
+		pygame.draw.line(
+			self.screen,
+			(99, 122, 150),
+			(self.right_panel_x + 12, self.move_history_y + 33),
+			(self.right_panel_x + self.panel_width - 12, self.move_history_y + 33),
+			1,
+		)
 		
 		# Draw recent moves (last 6 moves)
 		moves = self.engine.board.move_history_notation
