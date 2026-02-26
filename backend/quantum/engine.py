@@ -188,12 +188,70 @@ class QuantumChessEngine:
                 if self.board.occupied(middle):
                     continue
 
-            if self._path_blockers(piece, source, target):
-                continue
+            blockers = self._path_blockers(piece, source, target)
+            if blockers:
+                if piece.piece_type == PieceType.PAWN:
+                    continue
+                if not is_sliding_piece(piece.piece_type):
+                    continue
+                # This destination branch cannot be merged with another split branch,
+                # so its pass probability must independently satisfy the minimum.
+                pass_probability = source_probability / 2.0
+                for _, _, blocker_probability in blockers:
+                    pass_probability *= 1.0 - blocker_probability
+                if pass_probability < MIN_BRANCH_PROBABILITY - EPSILON:
+                    continue
 
             targets.append(target)
 
         return targets
+
+    def legal_split_second_targets(
+        self,
+        piece_id: str,
+        source: Position,
+        first_target: Position,
+    ) -> List[Position]:
+        """Return legal second split destinations for a chosen first destination."""
+        piece = self.board.get_piece(piece_id)
+        if (
+            piece is None
+            or piece.color != self.board.turn
+            or piece.probability_at(source) <= EPSILON
+            or self.board.winner is not None
+        ):
+            return []
+
+        candidates = self.legal_split_targets(piece_id, source)
+        if first_target not in candidates:
+            return []
+
+        second_targets: List[Position] = []
+        for target in candidates:
+            if target == first_target:
+                continue
+            first_is_castling = is_castling_geometry(piece, source, first_target)
+            target_is_castling = is_castling_geometry(piece, source, target)
+            if (
+                piece.piece_type == PieceType.KING
+                and (first_is_castling or target_is_castling)
+            ):
+                if first_is_castling and target_is_castling:
+                    if not self._is_opposite_castling_pair(source, first_target, target):
+                        continue
+                    second_targets.append(target)
+                    continue
+                castling_target = first_target if first_is_castling else target
+                other_target = target if castling_target == first_target else first_target
+                if self._is_disallowed_split_castling_line(source, castling_target, other_target):
+                    continue
+            if not (
+                piece.piece_type == PieceType.KING
+                and (first_is_castling or target_is_castling)
+            ) and not self._is_legal_split_pair(piece, source, first_target, target):
+                continue
+            second_targets.append(target)
+        return second_targets
 
     def legal_merge_second_sources(self, piece_id: str, source_a: Position) -> List[Position]:
         """Return second-source branch candidates for merge mode."""
@@ -201,7 +259,6 @@ class QuantumChessEngine:
         if (
             piece is None
             or piece.color != self.board.turn
-            or piece.piece_type == PieceType.KING
             or piece.probability_at(source_a) <= EPSILON
             or self.board.winner is not None
         ):
@@ -226,7 +283,6 @@ class QuantumChessEngine:
         if (
             piece is None
             or piece.color != self.board.turn
-            or piece.piece_type == PieceType.KING
             or source_a == source_b
             or piece.probability_at(source_a) <= EPSILON
             or piece.probability_at(source_b) <= EPSILON
@@ -236,19 +292,31 @@ class QuantumChessEngine:
 
         targets: List[Position] = []
         for target in self._iter_squares():
-            if target in {source_a, source_b}:
-                # Explicit merge move requires an empty target.
+            # Merge may target an existing source square, but never a square
+            # occupied by another piece.
+            if self.board.occupied_by_other_piece(target, piece.piece_id):
                 continue
-            if self.board.occupied(target):
+            if target not in {source_a, source_b} and self.board.occupied(target):
                 continue
-            if not is_valid_geometry(piece, source_a, target, capture=False, allow_castling=False):
+
+            if target == source_a:
+                moving_sources = [source_b]
+            elif target == source_b:
+                moving_sources = [source_a]
+            else:
+                moving_sources = [source_a, source_b]
+
+            is_reachable = True
+            for source in moving_sources:
+                if not is_valid_geometry(piece, source, target, capture=False, allow_castling=False):
+                    is_reachable = False
+                    break
+                if self._path_blockers(piece, source, target):
+                    is_reachable = False
+                    break
+            if not is_reachable:
                 continue
-            if not is_valid_geometry(piece, source_b, target, capture=False, allow_castling=False):
-                continue
-            if self._path_blockers(piece, source_a, target):
-                continue
-            if self._path_blockers(piece, source_b, target):
-                continue
+
             targets.append(target)
         return targets
 
@@ -392,11 +460,6 @@ class QuantumChessEngine:
                 if self.board.occupied(middle_b):
                     return MoveOutcome(False, "Pawn split branch cannot jump over occupied intermediate square.")
 
-        for target in (target_a, target_b):
-            blockers = self._path_blockers(piece, source, target)
-            if blockers:
-                return MoveOutcome(False, "Split destinations must be reachable on unobstructed paths.")
-
         source_probability = piece.probability_at(source)
         if source_probability < 0.25 - EPSILON:
             return MoveOutcome(False, "Split requires branch probability >= 25%.")
@@ -409,9 +472,11 @@ class QuantumChessEngine:
                 return MoveOutcome(False, "King split branches must each be at least 25%.")
 
         try:
-            check_new_branch_probabilities(
-                [(target_a, split_probability), (target_b, split_probability)],
-                minimum=MIN_BRANCH_PROBABILITY,
+            split_additions, split_dependencies, split_events = self._plan_split_distribution(
+                piece,
+                source,
+                target_a,
+                target_b,
             )
         except QuantumRuleError as exc:
             return MoveOutcome(False, str(exc))
@@ -419,8 +484,17 @@ class QuantumChessEngine:
         self._push_history()
         try:
             piece.remove_square(source)
-            piece.add_probability(target_a, split_probability)
-            piece.add_probability(target_b, split_probability)
+            for destination, probability in split_additions:
+                piece.add_probability(destination, probability)
+            for blocker_piece_id, blocker_square, pass_square, blocked_square, include_absent in split_dependencies:
+                self.entanglement.register_pass_through_dependency(
+                    blocker_piece_id=blocker_piece_id,
+                    blocker_square=blocker_square,
+                    mover_piece_id=piece.piece_id,
+                    pass_square=pass_square,
+                    blocked_square=blocked_square,
+                    include_absent=include_absent,
+                )
             piece.has_moved = True
             validate_piece(piece)
         except QuantumRuleError as exc:
@@ -428,8 +502,10 @@ class QuantumChessEngine:
             return MoveOutcome(False, str(exc))
         events.append(
             f"Split {piece.piece_id} from {source.to_algebraic()} into "
-            f"{target_a.to_algebraic()} and {target_b.to_algebraic()} ({split_probability:.3f} each)."
+            f"{target_a.to_algebraic()} and {target_b.to_algebraic()} "
+            f"({split_probability:.3f} per direction before blocker resolution)."
         )
+        events.extend(split_events)
 
         promoted_piece_id = self._auto_promote_if_needed(piece.piece_id, events)
         self._complete_turn(
@@ -464,21 +540,29 @@ class QuantumChessEngine:
             return MoveOutcome(False, "Game is already over.")
         if piece.color != self.board.turn:
             return MoveOutcome(False, "It is not this piece's turn.")
-        if piece.piece_type == PieceType.KING:
-            return MoveOutcome(False, "Kings cannot perform merge moves.")
         if source_a == source_b:
             return MoveOutcome(False, "Merge requires two distinct source branches.")
         if piece.probability_at(source_a) <= EPSILON or piece.probability_at(source_b) <= EPSILON:
             return MoveOutcome(False, "Both merge sources must be existing branches of the piece.")
-        if self.board.occupied(target):
+        if self.board.occupied_by_other_piece(target, piece.piece_id):
+            return MoveOutcome(False, "Merge destination is occupied by another piece.")
+        if target not in {source_a, source_b} and self.board.occupied(target):
             return MoveOutcome(False, "Merge destination must be empty.")
 
-        if not is_valid_geometry(piece, source_a, target, capture=False, allow_castling=False):
-            return MoveOutcome(False, "First source cannot legally reach merge destination.")
-        if not is_valid_geometry(piece, source_b, target, capture=False, allow_castling=False):
-            return MoveOutcome(False, "Second source cannot legally reach merge destination.")
+        if target == source_a:
+            moving_sources = [source_b]
+        elif target == source_b:
+            moving_sources = [source_a]
+        else:
+            moving_sources = [source_a, source_b]
 
-        for source in (source_a, source_b):
+        for source in moving_sources:
+            if not is_valid_geometry(piece, source, target, capture=False, allow_castling=False):
+                if source == source_a:
+                    return MoveOutcome(False, "First source cannot legally reach merge destination.")
+                return MoveOutcome(False, "Second source cannot legally reach merge destination.")
+
+        for source in moving_sources:
             blockers = self._path_blockers(piece, source, target)
             if blockers:
                 return MoveOutcome(False, "Merge paths must be free of blocking occupancy.")
@@ -756,6 +840,16 @@ class QuantumChessEngine:
                 False,
                 "Split castling currently supports a classical king source branch only (p=1).",
             )
+        is_castle_a = is_castling_geometry(king, source, target_a)
+        is_castle_b = is_castling_geometry(king, source, target_b)
+        if is_castle_a and is_castle_b:
+            return self._split_king_double_castling(
+                king,
+                source,
+                target_a,
+                target_b,
+                events,
+            )
 
         castling_target = target_a if is_castling_geometry(king, source, target_a) else target_b
         other_target = target_b if castling_target == target_a else target_a
@@ -768,6 +862,13 @@ class QuantumChessEngine:
         if rook_move is None:
             return MoveOutcome(False, "Invalid castling geometry in king split.")
         rook_source, rook_target = rook_move
+        if self._is_disallowed_split_castling_line(source, castling_target, other_target):
+            return MoveOutcome(
+                False,
+                "Split castling cannot place the second king branch on the castling line in the same direction.",
+            )
+        if other_target == rook_target:
+            return MoveOutcome(False, "King and rook split-castling branches cannot share the same square.")
         rook_candidates = [
             piece
             for piece, probability in self.board.pieces_at(rook_source)
@@ -822,6 +923,244 @@ class QuantumChessEngine:
             events=events,
             winner=self.board.winner,
         )
+
+    def _split_king_double_castling(
+        self,
+        king: QuantumPiece,
+        source: Position,
+        target_a: Position,
+        target_b: Position,
+        events: List[str],
+    ) -> MoveOutcome:
+        """Handle king split where both branches are castling targets (queen + king side)."""
+        if not self._is_opposite_castling_pair(source, target_a, target_b):
+            return MoveOutcome(False, "Dual split castling must use opposite castling sides.")
+        if self.board.occupied(target_a) or self.board.occupied(target_b):
+            return MoveOutcome(False, "King split destinations must be empty.")
+
+        rook_move_a = rook_castling_squares(source, target_a)
+        rook_move_b = rook_castling_squares(source, target_b)
+        if rook_move_a is None or rook_move_b is None:
+            return MoveOutcome(False, "Invalid castling geometry in king split.")
+        rook_source_a, rook_target_a = rook_move_a
+        rook_source_b, rook_target_b = rook_move_b
+        if rook_source_a == rook_source_b:
+            return MoveOutcome(False, "Dual split castling requires two distinct rooks.")
+        if rook_target_a == rook_target_b:
+            return MoveOutcome(False, "Dual split castling produced conflicting rook destinations.")
+
+        rook_a_candidates = [
+            piece
+            for piece, probability in self.board.pieces_at(rook_source_a)
+            if piece.color == king.color and piece.piece_type == PieceType.ROOK and probability > EPSILON
+        ]
+        rook_b_candidates = [
+            piece
+            for piece, probability in self.board.pieces_at(rook_source_b)
+            if piece.color == king.color and piece.piece_type == PieceType.ROOK and probability > EPSILON
+        ]
+        if len(rook_a_candidates) != 1 or len(rook_b_candidates) != 1:
+            return MoveOutcome(False, "Expected exactly one rook branch on each castling side.")
+        rook_a = rook_a_candidates[0]
+        rook_b = rook_b_candidates[0]
+
+        if rook_a.has_moved or rook_b.has_moved:
+            return MoveOutcome(False, "Rook already moved; split castling is illegal.")
+        if rook_a.probability_at(rook_source_a) < 1.0 - EPSILON:
+            return MoveOutcome(False, "Split castling currently supports a classical rook source branch only.")
+        if rook_b.probability_at(rook_source_b) < 1.0 - EPSILON:
+            return MoveOutcome(False, "Split castling currently supports a classical rook source branch only.")
+
+        for rook_source in (rook_source_a, rook_source_b):
+            between = squares_between(source, rook_source)
+            for square in between:
+                if square in {source, rook_source}:
+                    continue
+                if self.board.occupied(square):
+                    return MoveOutcome(False, "Split castling path is occupied.")
+
+        if self.board.occupied(rook_target_a) or self.board.occupied(rook_target_b):
+            return MoveOutcome(False, "Rook split-castling destination must be empty.")
+
+        source_probability = king.probability_at(source)
+        half = source_probability / 2.0
+        if half < KING_MIN_SPLIT_RESULT - EPSILON:
+            return MoveOutcome(False, "King split castling requires resulting 25%+ branches.")
+
+        self._push_history()
+        king.remove_square(source)
+        king.add_probability(target_a, half)
+        king.add_probability(target_b, half)
+        rook_a.branches = {rook_source_a: half, rook_target_a: half}
+        rook_b.branches = {rook_source_b: half, rook_target_b: half}
+        king.has_moved = True
+        rook_a.has_moved = True
+        rook_b.has_moved = True
+        validate_piece(king)
+        validate_piece(rook_a)
+        validate_piece(rook_b)
+        events.append(
+            f"Split-castled king to {target_a.to_algebraic()} and {target_b.to_algebraic()} with rooks "
+            f"{rook_source_a.to_algebraic()}|{rook_target_a.to_algebraic()} and "
+            f"{rook_source_b.to_algebraic()}|{rook_target_b.to_algebraic()}."
+        )
+
+        self._complete_turn(
+            notation=f"SO:{source.to_algebraic()}->{target_a.to_algebraic()}|{target_b.to_algebraic()}",
+            events=events,
+            en_passant_data=None,
+        )
+        return MoveOutcome(
+            True,
+            "King dual split castling applied.",
+            turn_consumed=True,
+            events=events,
+            winner=self.board.winner,
+        )
+
+    def _is_legal_split_pair(
+        self,
+        piece: QuantumPiece,
+        source: Position,
+        target_a: Position,
+        target_b: Position,
+    ) -> bool:
+        """Precheck whether two non-castling split destinations are jointly legal."""
+        try:
+            self._plan_split_distribution(piece, source, target_a, target_b)
+        except QuantumRuleError:
+            return False
+        return True
+
+    def _plan_split_distribution(
+        self,
+        piece: QuantumPiece,
+        source: Position,
+        target_a: Position,
+        target_b: Position,
+    ) -> Tuple[
+        List[Tuple[Position, float]],
+        List[Tuple[str, Position, Position, Position, bool]],
+        List[str],
+    ]:
+        """Build the full split outcome (including blocker interactions) without mutating state."""
+        source_probability = piece.probability_at(source)
+        if source_probability <= EPSILON:
+            raise QuantumRuleError(
+                f"Piece {piece.piece_id} has no branch at {source.to_algebraic()}."
+            )
+        split_probability = source_probability / 2.0
+
+        additions_a, dependencies_a, events_a = self._split_path_distribution(
+            piece,
+            source,
+            target_a,
+            split_probability,
+        )
+        additions_b, dependencies_b, events_b = self._split_path_distribution(
+            piece,
+            source,
+            target_b,
+            split_probability,
+        )
+
+        additions = additions_a + additions_b
+        self._validate_split_distribution(piece, source, additions)
+        return additions, dependencies_a + dependencies_b, events_a + events_b
+
+    def _split_path_distribution(
+        self,
+        piece: QuantumPiece,
+        source: Position,
+        target: Position,
+        split_probability: float,
+    ) -> Tuple[
+        List[Tuple[Position, float]],
+        List[Tuple[str, Position, Position, Position, bool]],
+        List[str],
+    ]:
+        """Return one split-branch distribution and entanglement dependencies for source->target."""
+        blockers = self._path_blockers(piece, source, target)
+        if not blockers:
+            return [(target, split_probability)], [], []
+
+        if piece.piece_type == PieceType.PAWN:
+            raise QuantumRuleError("Pawns cannot pass through probabilistically occupied squares.")
+        if not is_sliding_piece(piece.piece_type):
+            raise QuantumRuleError("Only sliding pieces can have intermediate path blockers.")
+        if piece.probability_at(target) > EPSILON:
+            raise QuantumRuleError(
+                "Pass-through move requires an empty destination square for branch bookkeeping."
+            )
+
+        if len(blockers) == 1:
+            blocker_square, blocker_piece, q = blockers[0]
+            pass_probability = split_probability * (1.0 - q)
+            blocked_probability = split_probability * q
+            return (
+                [(target, pass_probability), (source, blocked_probability)],
+                [(blocker_piece.piece_id, blocker_square, target, source, True)],
+                [
+                    (
+                        f"Split path {source.to_algebraic()}->{target.to_algebraic()} over "
+                        f"{blocker_piece.piece_id}@{blocker_square.to_algebraic()}: "
+                        f"pass={pass_probability:.3f}, blocked={blocked_probability:.3f}."
+                    )
+                ],
+            )
+
+        running_probability = split_probability
+        dependencies: List[Tuple[str, Position, Position, Position, bool]] = []
+        for blocker_square, blocker_piece, q in blockers:
+            running_probability = running_probability * (1.0 - q)
+            # A single blocker being absent is insufficient to infer "not blocked"
+            # when multiple blockers exist. Keep only present-state dependency.
+            dependencies.append((blocker_piece.piece_id, blocker_square, target, source, False))
+
+        pass_probability = running_probability
+        blocked_probability = split_probability - pass_probability
+
+        return (
+            [(target, pass_probability), (source, blocked_probability)],
+            dependencies,
+            [
+                (
+                    f"Split path {source.to_algebraic()}->{target.to_algebraic()} crossed "
+                    f"{len(blockers)} blocker(s): pass={pass_probability:.3f}, "
+                    f"blocked={blocked_probability:.3f}."
+                )
+            ],
+        )
+
+    def _validate_split_distribution(
+        self,
+        piece: QuantumPiece,
+        source: Position,
+        additions: Sequence[Tuple[Position, float]],
+    ) -> None:
+        """Validate minimum branch and conservation constraints for planned split outcomes."""
+        prospective = dict(piece.branches)
+        removed = prospective.pop(source, 0.0)
+        if removed <= EPSILON:
+            raise QuantumRuleError(
+                f"Piece {piece.piece_id} has no branch at {source.to_algebraic()}."
+            )
+
+        for square, probability in additions:
+            if probability <= EPSILON:
+                continue
+            prospective[square] = prospective.get(square, 0.0) + probability
+
+        candidate = QuantumPiece(
+            piece_id=piece.piece_id,
+            piece_type=piece.piece_type,
+            color=piece.color,
+            origin=piece.origin,
+            branches={square: probability for square, probability in prospective.items() if probability > EPSILON},
+            has_moved=piece.has_moved,
+            promoted_from=piece.promoted_from,
+        )
+        validate_piece(candidate)
 
     def _apply_branch_relocation(
         self,
@@ -891,32 +1230,31 @@ class QuantumChessEngine:
             )
         else:
             running_probability = source_probability
-            blocked_parts: List[Tuple[Position, QuantumPiece, float]] = []
             for blocker_square, blocker_piece, q in blockers:
-                blocked_probability = running_probability * q
-                blocked_parts.append((blocker_square, blocker_piece, blocked_probability))
                 running_probability = running_probability * (1.0 - q)
 
             pass_probability = running_probability
+            blocked_probability = source_probability - pass_probability
             check_new_branch_probabilities(
-                [(target, pass_probability)] + [(square, probability) for square, _, probability in blocked_parts],
+                [(target, pass_probability), (source, blocked_probability)],
                 minimum=MIN_BRANCH_PROBABILITY,
             )
 
             piece.add_probability(target, pass_probability)
-            for blocker_square, blocker_piece, blocked_probability in blocked_parts:
-                piece.add_probability(blocker_square, blocked_probability)
+            piece.add_probability(source, blocked_probability)
+            for blocker_square, blocker_piece, _ in blockers:
                 self.entanglement.register_pass_through_dependency(
                     blocker_piece_id=blocker_piece.piece_id,
                     blocker_square=blocker_square,
                     mover_piece_id=piece.piece_id,
                     pass_square=target,
-                    blocked_square=blocker_square,
+                    blocked_square=source,
+                    include_absent=False,
                 )
 
             events.append(
-                f"Multi-blocker pass-through split for {piece.piece_id}: pass={pass_probability:.3f}, "
-                f"blocked parts={len(blocked_parts)}."
+                f"Multi-blocker pass-through split for {piece.piece_id}: "
+                f"pass={pass_probability:.3f}, blocked={blocked_probability:.3f}."
             )
 
         validate_piece(piece)
@@ -1068,11 +1406,13 @@ class QuantumChessEngine:
 
         running_probability = source_probability
         for _, _, q in blockers:
-            blocked_probability = running_probability * q
-            if blocked_probability < MIN_BRANCH_PROBABILITY - EPSILON:
-                return False
             running_probability = running_probability * (1.0 - q)
-        return running_probability >= MIN_BRANCH_PROBABILITY - EPSILON
+        pass_probability = running_probability
+        blocked_probability = source_probability - pass_probability
+        return (
+            pass_probability >= MIN_BRANCH_PROBABILITY - EPSILON
+            and blocked_probability >= MIN_BRANCH_PROBABILITY - EPSILON
+        )
 
     def _regular_capture_precheck(
         self,
@@ -1168,6 +1508,38 @@ class QuantumChessEngine:
         if self.board.occupied(rook_target):
             return False
         return True
+
+    def _is_disallowed_split_castling_line(
+        self,
+        source: Position,
+        castling_target: Position,
+        other_target: Position,
+    ) -> bool:
+        """Block split-castle pairs where second king branch continues on castling line."""
+        if other_target.row != source.row:
+            return False
+        castling_delta = castling_target.col - source.col
+        other_delta = other_target.col - source.col
+        if castling_delta == 0 or other_delta == 0:
+            return False
+        if castling_delta * other_delta <= 0:
+            return False
+        return abs(other_delta) < abs(castling_delta)
+
+    def _is_opposite_castling_pair(
+        self,
+        source: Position,
+        target_a: Position,
+        target_b: Position,
+    ) -> bool:
+        """True when both king targets are castling displacements on opposite sides."""
+        delta_a = target_a.col - source.col
+        delta_b = target_b.col - source.col
+        return (
+            target_a.row == source.row
+            and target_b.row == source.row
+            and {delta_a, delta_b} == {-2, 2}
+        )
 
     def _path_blockers(
         self,

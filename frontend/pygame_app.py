@@ -2198,7 +2198,8 @@ class QuantumGameScreen:
 					self.status_color = (255, 135, 135)
 				return
 
-			if square not in self.engine.legal_split_targets(self.selected_piece_id, self.selected_source):
+			first_targets = self._legal_split_first_targets(self.selected_piece_id, self.selected_source)
+			if square not in first_targets:
 				self.status_message = "Illegal first split destination."
 				self.status_color = (255, 135, 135)
 				return
@@ -2224,6 +2225,16 @@ class QuantumGameScreen:
 			else:
 				self.status_message = "This branch needs two legal split destinations."
 				self.status_color = (255, 135, 135)
+			return
+
+		second_targets = self.engine.legal_split_second_targets(
+			self.selected_piece_id,
+			self.selected_source,
+			self.split_first_target,
+		)
+		if square not in second_targets:
+			self.status_message = "Illegal second split destination."
+			self.status_color = (255, 135, 135)
 			return
 
 		outcome = self.engine.split_move(
@@ -2309,16 +2320,22 @@ class QuantumGameScreen:
 
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
 		mouse_pos = pygame.mouse.get_pos()
+		game_over = self.engine.board.winner is not None
 
 		for button in self.mode_buttons.values():
+			button.disabled = game_over
 			button.update(mouse_pos)
 		self.undo_button.update(mouse_pos)
-		self.undo_button.disabled = not self.engine.can_undo()
+		self.undo_button.disabled = game_over or not self.engine.can_undo()
 
 		for event in events:
 			if event.type == pygame.KEYDOWN:
 				if event.key == pygame.K_ESCAPE:
 					return "menu"
+				if game_over:
+					if event.key in (pygame.K_RETURN, pygame.K_n):
+						return "new_game"
+					continue
 				if event.key in (pygame.K_u, pygame.K_z) and self.engine.can_undo():
 					self.engine.undo_move()
 					self._clear_selection()
@@ -2333,6 +2350,8 @@ class QuantumGameScreen:
 					self._set_mode("merge")
 
 			elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+				if game_over:
+					continue
 				for mode_name, button in self.mode_buttons.items():
 					if button.rect.collidepoint(event.pos):
 						self._set_mode(mode_name)
@@ -2434,7 +2453,9 @@ class QuantumGameScreen:
 
 	def _draw_probability_badge(self, x: int, y: int, probability: float) -> None:
 		"""Render superposition probability with a low-opacity dark gradient badge."""
-		label = f"{int(round(probability * 100))}%"
+		percent = probability * 100.0
+		label_value = f"{percent:.1f}".rstrip("0").rstrip(".")
+		label = f"{label_value}%"
 		label_surface = self.tiny_font.render(label, True, (248, 246, 224))
 		padding_x = 5
 		padding_y = 2
@@ -2552,9 +2573,21 @@ class QuantumGameScreen:
 			),
 		)
 
+	def _legal_split_first_targets(self, piece_id: str, source: Position) -> list[Position]:
+		"""Return first split destinations that still have a valid second destination."""
+		candidates = self.engine.legal_split_targets(piece_id, source)
+		second_target_fn = getattr(self.engine, "legal_split_second_targets", None)
+		if second_target_fn is None:
+			return candidates
+		return [
+			target
+			for target in candidates
+			if second_target_fn(piece_id, source, target)
+		]
+
 	def _can_split_from_source(self, piece_id: str, source: Position) -> bool:
-		"""True only when this source has two or more distinct split destinations."""
-		return len(self.engine.legal_split_targets(piece_id, source)) >= 2
+		"""True only when this source has at least one valid split pair."""
+		return bool(self._legal_split_first_targets(piece_id, source))
 
 	def _legal_source_squares_for_mode(self) -> set[Position]:
 		"""Return source squares that have at least one legal action for the active mode."""
@@ -2641,12 +2674,19 @@ class QuantumGameScreen:
 			for square in legal["captures"]:
 				self._highlight_square(square, (236, 121, 121, 100))
 		elif self.mode == "split":
-			candidates = self.engine.legal_split_targets(self.selected_piece_id, self.selected_source)
 			if self.split_first_target is not None:
 				self._highlight_square(self.split_first_target, (124, 184, 255, 130))
+				candidates = self.engine.legal_split_second_targets(
+					self.selected_piece_id,
+					self.selected_source,
+					self.split_first_target,
+				)
+			else:
+				candidates = self._legal_split_first_targets(
+					self.selected_piece_id,
+					self.selected_source,
+				)
 			for square in candidates:
-				if self.split_first_target is not None and square == self.split_first_target:
-					continue
 				self._draw_move_indicator(square, (119, 176, 255, 165))
 		else:
 			if self.merge_second_source is None:
@@ -2829,6 +2869,59 @@ class QuantumGameScreen:
 			self.screen.blit(surface, rect)
 			text_y += line_height
 
+	def _winner_popup_message(self) -> Optional[str]:
+		"""Return centered winner text once the game has ended."""
+		if self.engine.board.winner == Color.WHITE:
+			return "Player 1 (White) won"
+		if self.engine.board.winner == Color.BLACK:
+			return "Player 2 (Black) won"
+		return None
+
+	def _draw_winner_popup(self) -> None:
+		"""Draw modal winner dialog in the center of the screen."""
+		message = self._winner_popup_message()
+		if message is None:
+			return
+
+		overlay = pygame.Surface((self.screen_width, self.screen_height), pygame.SRCALPHA)
+		overlay.fill((8, 12, 20, 170))
+		self.screen.blit(overlay, (0, 0))
+
+		dialog_width = min(520, self.screen_width - 56)
+		dialog_height = 190
+		dialog_rect = pygame.Rect(
+			(self.screen_width - dialog_width) // 2,
+			(self.screen_height - dialog_height) // 2,
+			dialog_width,
+			dialog_height,
+		)
+		draw_panel(
+			self.screen,
+			dialog_rect,
+			fill_color=(30, 39, 56),
+			border_color=(116, 139, 170),
+			radius=16,
+		)
+
+		title_surface = self.small_font.render("Game Over", True, UI_TEXT_PRIMARY)
+		self.screen.blit(
+			title_surface,
+			title_surface.get_rect(centerx=dialog_rect.centerx, top=dialog_rect.y + 22),
+		)
+
+		winner_color = (244, 221, 164) if self.engine.board.winner == Color.WHITE else (198, 208, 224)
+		message_surface = self.font.render(message, True, winner_color)
+		self.screen.blit(
+			message_surface,
+			message_surface.get_rect(center=dialog_rect.center),
+		)
+
+		hint_surface = self.tiny_font.render("N/Enter: New Game  •  Esc: Menu", True, (174, 190, 213))
+		self.screen.blit(
+			hint_surface,
+			hint_surface.get_rect(centerx=dialog_rect.centerx, bottom=dialog_rect.bottom - 18),
+		)
+
 	def draw(self) -> None:
 		draw_app_background(self.screen)
 		self._draw_header()
@@ -2854,6 +2947,7 @@ class QuantumGameScreen:
 		self._draw_branches()
 		self._draw_board_coordinates()
 		self._draw_status_bar()
+		self._draw_winner_popup()
 
 	def resize(self, screen: pygame.Surface) -> None:
 		self.screen = screen

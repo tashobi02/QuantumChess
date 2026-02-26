@@ -24,11 +24,12 @@ class EntanglementManager:
         mover_piece_id: str,
         pass_square: Position,
         blocked_square: Position,
+        include_absent: bool = True,
     ) -> None:
         """Register the standard two-way dependency from a pass-through split.
 
         - If blocker is observed present: mover's pass branch is removed.
-        - If blocker is observed absent: mover's blocked branch is removed.
+        - If `include_absent` and blocker is observed absent: mover's blocked branch is removed.
         """
         rules_to_add = [
             EntanglementRule(
@@ -38,16 +39,19 @@ class EntanglementManager:
                 affected_piece_id=mover_piece_id,
                 affected_square=pass_square,
                 reason="pass-through blocker present",
-            ),
-            EntanglementRule(
-                trigger_piece_id=blocker_piece_id,
-                trigger_square=blocker_square,
-                trigger_present=False,
-                affected_piece_id=mover_piece_id,
-                affected_square=blocked_square,
-                reason="pass-through blocker absent",
-            ),
+            )
         ]
+        if include_absent:
+            rules_to_add.append(
+                EntanglementRule(
+                    trigger_piece_id=blocker_piece_id,
+                    trigger_square=blocker_square,
+                    trigger_present=False,
+                    affected_piece_id=mover_piece_id,
+                    affected_square=blocked_square,
+                    reason="pass-through blocker absent",
+                )
+            )
         for candidate in rules_to_add:
             exists = any(
                 rule.trigger_piece_id == candidate.trigger_piece_id

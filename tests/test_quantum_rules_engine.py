@@ -86,6 +86,65 @@ def test_split_then_merge_preserves_probability() -> None:
     assert len(knight.branches) == 1
 
 
+def test_merge_can_target_existing_source_square() -> None:
+    board = _empty_board()
+    knight = _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.WHITE,
+        "b1",
+        piece_id="wnm",
+        branches={
+            Position.from_algebraic("b1"): 0.4,
+            Position.from_algebraic("c3"): 0.6,
+        },
+    )
+    engine = QuantumChessEngine(board)
+
+    legal_targets = engine.legal_merge_targets(
+        knight.piece_id,
+        Position.from_algebraic("b1"),
+        Position.from_algebraic("c3"),
+    )
+    assert Position.from_algebraic("b1") in legal_targets
+
+    outcome = engine.merge_move(
+        knight.piece_id,
+        Position.from_algebraic("b1"),
+        Position.from_algebraic("c3"),
+        Position.from_algebraic("b1"),
+    )
+    assert outcome.success
+    assert knight.probability_at(Position.from_algebraic("b1")) == 1.0
+    assert knight.probability_at(Position.from_algebraic("c3")) == 0.0
+
+
+def test_merge_to_source_rejects_when_other_piece_occupies_target() -> None:
+    board = _empty_board()
+    knight = _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.WHITE,
+        "b1",
+        piece_id="wnm",
+        branches={
+            Position.from_algebraic("b1"): 0.5,
+            Position.from_algebraic("c3"): 0.5,
+        },
+    )
+    _add_piece(board, PieceType.PAWN, Color.BLACK, "b1", piece_id="bp_blocker")
+    engine = QuantumChessEngine(board)
+
+    outcome = engine.merge_move(
+        knight.piece_id,
+        Position.from_algebraic("b1"),
+        Position.from_algebraic("c3"),
+        Position.from_algebraic("b1"),
+    )
+    assert not outcome.success
+    assert "occupied by another piece" in outcome.message
+
+
 def test_split_is_blocked_when_branch_is_below_25_percent() -> None:
     board = _empty_board()
     piece = _add_piece(
@@ -137,6 +196,189 @@ def test_single_blocker_pass_through_creates_entanglement() -> None:
     engine._apply_observation(blocker, Position.from_algebraic("a2"), True, events)  # Test direct rule effect.
     assert rook.probability_at(Position.from_algebraic("a4")) == 0.0
     assert rook.probability_at(Position.from_algebraic("a1")) == 1.0
+
+
+def test_split_can_pass_through_superposed_blocker() -> None:
+    board = _empty_board()
+    rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("h8"): 0.5,
+        },
+    )
+    engine = QuantumChessEngine(board)
+
+    first_targets = engine.legal_split_targets(rook.piece_id, Position.from_algebraic("a1"))
+    assert Position.from_algebraic("a4") in first_targets
+
+    second_targets = engine.legal_split_second_targets(
+        rook.piece_id,
+        Position.from_algebraic("a1"),
+        Position.from_algebraic("a4"),
+    )
+    assert Position.from_algebraic("b1") in second_targets
+
+    outcome = engine.split_move(
+        rook.piece_id,
+        Position.from_algebraic("a1"),
+        Position.from_algebraic("a4"),
+        Position.from_algebraic("b1"),
+    )
+    assert outcome.success
+    assert rook.probability_at(Position.from_algebraic("a4")) == 0.25
+    assert rook.probability_at(Position.from_algebraic("b1")) == 0.5
+    assert rook.probability_at(Position.from_algebraic("a1")) == 0.25
+    assert len(board.entanglement_rules) == 2
+
+
+def test_split_pass_through_combines_source_blocked_mass_from_both_paths() -> None:
+    board = _empty_board()
+    rook = _add_piece(
+        board,
+        PieceType.ROOK,
+        Color.WHITE,
+        "a1",
+        piece_id="wr1",
+        branches={
+            Position.from_algebraic("a1"): 0.5,
+            Position.from_algebraic("h1"): 0.5,
+        },
+    )
+    _add_piece(
+        board,
+        PieceType.BISHOP,
+        Color.BLACK,
+        "a2",
+        piece_id="bb1",
+        branches={
+            Position.from_algebraic("a2"): 0.3,
+            Position.from_algebraic("h8"): 0.7,
+        },
+    )
+    _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "b1",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("b1"): 0.3,
+            Position.from_algebraic("g8"): 0.7,
+        },
+    )
+    engine = QuantumChessEngine(board)
+
+    second_targets = engine.legal_split_second_targets(
+        rook.piece_id,
+        Position.from_algebraic("a1"),
+        Position.from_algebraic("a4"),
+    )
+    assert Position.from_algebraic("d1") in second_targets
+
+    outcome = engine.split_move(
+        rook.piece_id,
+        Position.from_algebraic("a1"),
+        Position.from_algebraic("a4"),
+        Position.from_algebraic("d1"),
+    )
+    assert outcome.success
+    assert abs(rook.probability_at(Position.from_algebraic("a4")) - 0.175) < 1e-9
+    assert abs(rook.probability_at(Position.from_algebraic("d1")) - 0.175) < 1e-9
+    assert abs(rook.probability_at(Position.from_algebraic("a1")) - 0.15) < 1e-9
+    assert abs(rook.probability_at(Position.from_algebraic("h1")) - 0.5) < 1e-9
+    assert len(board.entanglement_rules) == 4
+
+
+def test_multi_blocker_pass_through_keeps_blocked_mass_at_source() -> None:
+    board = _empty_board(turn=Color.BLACK)
+    queen = _add_piece(board, PieceType.QUEEN, Color.BLACK, "a1", piece_id="bq")
+    _add_piece(
+        board,
+        PieceType.BISHOP,
+        Color.WHITE,
+        "c1",
+        piece_id="wa",
+        branches={
+            Position.from_algebraic("c1"): 0.5,
+            Position.from_algebraic("h8"): 0.5,
+        },
+    )
+    _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.WHITE,
+        "f1",
+        piece_id="wb",
+        branches={
+            Position.from_algebraic("f1"): 0.25,
+            Position.from_algebraic("g8"): 0.75,
+        },
+    )
+    _add_piece(board, PieceType.KING, Color.WHITE, "e8", piece_id="wk")
+    _add_piece(board, PieceType.KING, Color.BLACK, "a8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+
+    outcome = engine.classical_move(
+        queen.piece_id,
+        Position.from_algebraic("a1"),
+        Position.from_algebraic("g1"),
+    )
+    assert outcome.success
+    assert abs(queen.probability_at(Position.from_algebraic("g1")) - 0.375) < 1e-9
+    assert abs(queen.probability_at(Position.from_algebraic("a1")) - 0.625) < 1e-9
+    assert queen.probability_at(Position.from_algebraic("c1")) == 0.0
+    assert queen.probability_at(Position.from_algebraic("f1")) == 0.0
+    assert len(board.entanglement_rules) == 2
+
+
+def test_split_multi_blocker_paths_do_not_create_intermediate_branches() -> None:
+    board = _empty_board(turn=Color.BLACK)
+    queen = _add_piece(board, PieceType.QUEEN, Color.BLACK, "a1", piece_id="bq")
+    _add_piece(
+        board,
+        PieceType.BISHOP,
+        Color.WHITE,
+        "c1",
+        piece_id="wa",
+        branches={
+            Position.from_algebraic("c1"): 0.5,
+            Position.from_algebraic("h8"): 0.5,
+        },
+    )
+    _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.WHITE,
+        "f1",
+        piece_id="wb",
+        branches={
+            Position.from_algebraic("f1"): 0.25,
+            Position.from_algebraic("g8"): 0.75,
+        },
+    )
+    _add_piece(board, PieceType.KING, Color.WHITE, "e8", piece_id="wk")
+    _add_piece(board, PieceType.KING, Color.BLACK, "a8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+
+    outcome = engine.split_move(
+        queen.piece_id,
+        Position.from_algebraic("a1"),
+        Position.from_algebraic("g1"),
+        Position.from_algebraic("h1"),
+    )
+    assert outcome.success
+    assert abs(queen.probability_at(Position.from_algebraic("g1")) - 0.1875) < 1e-9
+    assert abs(queen.probability_at(Position.from_algebraic("h1")) - 0.1875) < 1e-9
+    assert abs(queen.probability_at(Position.from_algebraic("a1")) - 0.625) < 1e-9
+    assert queen.probability_at(Position.from_algebraic("c1")) == 0.0
+    assert queen.probability_at(Position.from_algebraic("f1")) == 0.0
+    assert len(board.entanglement_rules) == 4
 
 
 def test_entanglement_observation_cascades_through_chain() -> None:
@@ -280,7 +522,7 @@ def test_pawn_diagonal_capture_to_empty_square_keeps_attacker_at_source() -> Non
     assert defender.probability_at(Position.from_algebraic("f7")) == 1.0
 
 
-def test_king_split_limits_and_no_merge_rule() -> None:
+def test_king_split_limits_and_merge_is_geometry_bound() -> None:
     board = _empty_board()
     king = _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
     engine = QuantumChessEngine(board)
@@ -304,7 +546,40 @@ def test_king_split_limits_and_no_merge_rule() -> None:
     board.turn = Color.WHITE
     merge = engine.merge_move("wk", Position.from_algebraic("c2"), Position.from_algebraic("f1"), Position.from_algebraic("e1"))
     assert not merge.success
-    assert "cannot perform merge" in merge.message
+    assert "legally reach merge destination" in merge.message
+
+
+def test_king_merge_allowed_when_reachable() -> None:
+    board = _empty_board()
+    king = _add_piece(
+        board,
+        PieceType.KING,
+        Color.WHITE,
+        "d1",
+        piece_id="wk",
+        branches={
+            Position.from_algebraic("d1"): 0.5,
+            Position.from_algebraic("e2"): 0.5,
+        },
+    )
+    engine = QuantumChessEngine(board)
+
+    legal_targets = engine.legal_merge_targets(
+        king.piece_id,
+        Position.from_algebraic("d1"),
+        Position.from_algebraic("e2"),
+    )
+    assert Position.from_algebraic("e1") in legal_targets
+    assert Position.from_algebraic("d1") in legal_targets
+
+    merge = engine.merge_move(
+        king.piece_id,
+        Position.from_algebraic("d1"),
+        Position.from_algebraic("e2"),
+        Position.from_algebraic("d1"),
+    )
+    assert merge.success
+    assert king.probability_at(Position.from_algebraic("d1")) == 1.0
 
 
 def test_split_castling_splits_rook_and_king() -> None:
@@ -319,6 +594,95 @@ def test_split_castling_splits_rook_and_king() -> None:
     assert king.probability_at(Position.from_algebraic("d1")) == 0.5
     assert rook.probability_at(Position.from_algebraic("f1")) == 0.5
     assert rook.probability_at(Position.from_algebraic("h1")) == 0.5
+
+
+def test_split_castling_both_sides_allowed_with_two_rooks() -> None:
+    board = _empty_board()
+    king = _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    rook_q = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr_q")
+    rook_k = _add_piece(board, PieceType.ROOK, Color.WHITE, "h1", piece_id="wr_k")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+
+    second_targets = engine.legal_split_second_targets(
+        king.piece_id,
+        Position.from_algebraic("e1"),
+        Position.from_algebraic("c1"),
+    )
+    assert Position.from_algebraic("g1") in second_targets
+
+    outcome = engine.split_move(
+        king.piece_id,
+        Position.from_algebraic("e1"),
+        Position.from_algebraic("c1"),
+        Position.from_algebraic("g1"),
+    )
+    assert outcome.success
+    assert king.probability_at(Position.from_algebraic("c1")) == 0.5
+    assert king.probability_at(Position.from_algebraic("g1")) == 0.5
+    assert rook_q.probability_at(Position.from_algebraic("a1")) == 0.5
+    assert rook_q.probability_at(Position.from_algebraic("d1")) == 0.5
+    assert rook_k.probability_at(Position.from_algebraic("h1")) == 0.5
+    assert rook_k.probability_at(Position.from_algebraic("f1")) == 0.5
+
+
+def test_classical_castling_targets_include_both_sides() -> None:
+    board = _empty_board()
+    king = _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr_a")
+    _add_piece(board, PieceType.ROOK, Color.WHITE, "h1", piece_id="wr_h")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+
+    legal = engine.legal_regular_targets(king.piece_id, Position.from_algebraic("e1"))
+    assert Position.from_algebraic("c1") in legal["moves"]
+    assert Position.from_algebraic("g1") in legal["moves"]
+
+
+def test_split_castling_queenside_disallows_inline_second_branch() -> None:
+    board = _empty_board()
+    _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+
+    second_targets = engine.legal_split_second_targets(
+        "wk",
+        Position.from_algebraic("e1"),
+        Position.from_algebraic("c1"),
+    )
+    assert Position.from_algebraic("d1") not in second_targets
+    assert Position.from_algebraic("g1") not in second_targets
+    assert Position.from_algebraic("f1") in second_targets
+
+    outcome = engine.split_move(
+        "wk",
+        Position.from_algebraic("e1"),
+        Position.from_algebraic("c1"),
+        Position.from_algebraic("d1"),
+    )
+    assert not outcome.success
+    assert "castling line" in outcome.message
+
+
+def test_split_castling_queenside_still_allowed_with_valid_second_branch() -> None:
+    board = _empty_board()
+    king = _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+
+    outcome = engine.split_move(
+        "wk",
+        Position.from_algebraic("e1"),
+        Position.from_algebraic("c1"),
+        Position.from_algebraic("f1"),
+    )
+    assert outcome.success
+    assert king.probability_at(Position.from_algebraic("c1")) == 0.5
+    assert king.probability_at(Position.from_algebraic("f1")) == 0.5
+    assert rook.probability_at(Position.from_algebraic("a1")) == 0.5
+    assert rook.probability_at(Position.from_algebraic("d1")) == 0.5
 
 
 def test_en_passant_uses_capture_observation_pipeline() -> None:
