@@ -2,45 +2,50 @@ import pygame
 from typing import Optional
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from backend.state import PieceType, Color, Position
+from backend.quantum.constants import EPSILON as QUANTUM_EPSILON
 from backend.engine import ChessEngine
 from backend.database import get_database
 from frontend.assets import get_asset_loader
 import time
 
 
+FONT_FILE_CANDIDATES = (
+	Path("/home/tashobi_02/.local/share/fonts/JetBrainsMonoNF/JetBrainsMonoNerdFontMono-Regular.ttf"),
+	Path("/home/tashobi_02/.local/share/fonts/JetBrainsMonoNF/JetBrainsMonoNerdFont-Regular.ttf"),
+	Path("/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf"),
+)
+FONT_NAME_CANDIDATES = (
+	"JetBrainsMono Nerd Font Mono",
+	"JetBrainsMono Nerd Font",
+	"JetBrainsMono NF",
+	"JetBrains Mono",
+)
+
+
 @lru_cache(maxsize=32)
 def load_font(size: int) -> pygame.font.Font:
 	"""Load JetBrains Mono Nerd Font, fallback to default if not available."""
-	# Try to load from system fonts
-	font_names = [
-		"JetBrainsMono Nerd Font",
-		"JetBrainsMono NF",
-		"JetBrains Mono",
-	]
-	
-	for font_name in font_names:
+	for font_path in FONT_FILE_CANDIDATES:
+		if not font_path.exists():
+			continue
+		try:
+			return pygame.font.Font(str(font_path), size)
+		except Exception:
+			continue
+
+	for font_name in FONT_NAME_CANDIDATES:
 		try:
 			font = pygame.font.SysFont(font_name, size)
-			# Check if we actually got the font we requested
-			if font_name.lower() in font.get_name().lower():
-				return font
-		except Exception as e:
+		except Exception:
 			continue
-	
-	# Try loading from file path directly
-	font_paths = [
-		"/home/tashobi_02/.local/share/fonts/JetBrainsMonoNF/JetBrainsMonoNerdFont-Regular.ttf",
-		"/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
-	]
-	
-	for font_path in font_paths:
 		try:
-			font = pygame.font.Font(font_path, size)
-			return font
-		except Exception as e:
-			continue
-	
+			if "jetbrains" in font.get_name().lower():
+				return font
+		except Exception:
+			pass
+
 	# Fallback to default
 	return pygame.font.Font(None, size)
 
@@ -2043,6 +2048,866 @@ class GameScreen:
 			self.promotion_dialog.resize(screen)
 
 
+class QuantumGameScreen:
+	"""Main gameplay screen driven by the quantum rules engine."""
+
+	def __init__(self, screen: pygame.Surface, settings: Optional[AppSettings] = None):
+		from backend.quantum import QuantumChessEngine
+
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+		self.settings = settings or AppSettings()
+
+		self.engine = QuantumChessEngine()
+		self.assets = get_asset_loader()
+		self.assets.load_board(self.settings.board_name)
+		self.assets.load_pieces(self.settings.piece_set)
+		if self.settings.sound_enabled:
+			self.assets.load_sounds()
+		else:
+			self.assets.sounds = {}
+
+		self.title_font = load_font(26)
+		self.font = load_font(20)
+		self.small_font = load_font(16)
+		self.tiny_font = load_font(12)
+
+		self.board_size = 560
+		self.square_size = self.board_size // 8
+		self.board_offset_x = 0
+		self.board_offset_y = 0
+
+		self.left_panel_width = 240
+		self.right_panel_width = 290
+		self.side_panel_gap = 28
+		self.panel_y = 0
+
+		self.mode = "regular"
+		self.mode_buttons: dict[str, Button] = {
+			"regular": Button(0, 0, 130, 44, "Regular", self.small_font),
+			"split": Button(0, 0, 130, 44, "Split", self.small_font),
+			"merge": Button(0, 0, 130, 44, "Merge", self.small_font),
+		}
+		self.undo_button = Button(0, 0, 170, 44, "Undo", self.small_font)
+
+		self.selected_piece_id: Optional[str] = None
+		self.selected_source: Optional[Position] = None
+		self.split_first_target: Optional[Position] = None
+		self.merge_second_source: Optional[Position] = None
+
+		self.status_message = "Choose a move mode, then select a piece branch."
+		self.status_color = UI_TEXT_PRIMARY
+		self.event_lines: list[str] = []
+
+		self.resize(screen)
+
+	def _clear_selection(self) -> None:
+		self.selected_piece_id = None
+		self.selected_source = None
+		self.split_first_target = None
+		self.merge_second_source = None
+
+	def _set_mode(self, mode: str) -> None:
+		self.mode = mode
+		self._clear_selection()
+		self.status_message = f"Mode set to {mode.capitalize()}."
+		self.status_color = UI_TEXT_PRIMARY
+
+	def _set_outcome_feedback(self, outcome) -> None:
+		self.event_lines = outcome.events[-5:] if outcome.events else []
+		if not outcome.success:
+			self.status_message = outcome.message
+			self.status_color = (255, 135, 135)
+			return
+		if outcome.winner is not None:
+			self.status_message = (
+				f"{outcome.winner.value.capitalize()} wins: opponent king existence reached zero."
+			)
+			self.status_color = (255, 215, 110)
+		elif outcome.capture_succeeded is True:
+			self.status_message = "Capture succeeded."
+			self.status_color = (255, 214, 140)
+		elif outcome.capture_succeeded is False:
+			self.status_message = "Capture attempt resolved."
+			self.status_color = (204, 220, 255)
+		else:
+			self.status_message = outcome.message
+			self.status_color = UI_TEXT_PRIMARY
+
+	def _get_turn_piece_at(self, square: Position):
+		return self.engine.preferred_piece_on_square(square, color=self.engine.board.turn)
+
+	def _get_piece_at(self, square: Position):
+		return self.engine.preferred_piece_on_square(square)
+
+	def _handle_regular_click(self, square: Position) -> None:
+		if self.selected_piece_id is None or self.selected_source is None:
+			piece = self._get_turn_piece_at(square)
+			if piece is None:
+				self.status_message = "Select one of your piece branches first."
+				self.status_color = UI_TEXT_MUTED
+				return
+			self.selected_piece_id = piece.piece_id
+			self.selected_source = square
+			self.status_message = f"Selected {piece.piece_type.value} at {square.to_algebraic()}."
+			self.status_color = UI_TEXT_PRIMARY
+			return
+
+		reselect = self._get_turn_piece_at(square)
+		if reselect is not None:
+			self.selected_piece_id = reselect.piece_id
+			self.selected_source = square
+			self.status_message = f"Selected {reselect.piece_type.value} at {square.to_algebraic()}."
+			self.status_color = UI_TEXT_PRIMARY
+			return
+
+		outcome = self.engine.apply_regular_action(self.selected_piece_id, self.selected_source, square)
+		self._set_outcome_feedback(outcome)
+		if outcome.success:
+			self._clear_selection()
+			self.assets.play_sound("capture" if outcome.capture_succeeded else "move")
+
+	def _handle_split_click(self, square: Position) -> None:
+		if self.selected_piece_id is None or self.selected_source is None:
+			piece = self._get_turn_piece_at(square)
+			if piece is None:
+				self.status_message = "Select a source branch for split."
+				self.status_color = UI_TEXT_MUTED
+				return
+			if not self._can_split_from_source(piece.piece_id, square):
+				self.status_message = "This branch needs two legal split destinations."
+				self.status_color = (255, 135, 135)
+				return
+			self.selected_piece_id = piece.piece_id
+			self.selected_source = square
+			self.status_message = "Select first split destination."
+			self.status_color = UI_TEXT_PRIMARY
+			return
+
+		if self.split_first_target is None:
+			reselect = self._get_turn_piece_at(square)
+			if reselect is not None:
+				if self._can_split_from_source(reselect.piece_id, square):
+					self.selected_piece_id = reselect.piece_id
+					self.selected_source = square
+					self.status_message = "Select first split destination."
+					self.status_color = UI_TEXT_PRIMARY
+				else:
+					self.status_message = "This branch needs two legal split destinations."
+					self.status_color = (255, 135, 135)
+				return
+
+			if square not in self.engine.legal_split_targets(self.selected_piece_id, self.selected_source):
+				self.status_message = "Illegal first split destination."
+				self.status_color = (255, 135, 135)
+				return
+			self.split_first_target = square
+			self.status_message = "Select second split destination."
+			self.status_color = UI_TEXT_PRIMARY
+			return
+
+		if square == self.split_first_target:
+			self.split_first_target = None
+			self.status_message = "First split destination cleared."
+			self.status_color = UI_TEXT_MUTED
+			return
+
+		reselect = self._get_turn_piece_at(square)
+		if reselect is not None:
+			if self._can_split_from_source(reselect.piece_id, square):
+				self.selected_piece_id = reselect.piece_id
+				self.selected_source = square
+				self.split_first_target = None
+				self.status_message = "Select first split destination."
+				self.status_color = UI_TEXT_PRIMARY
+			else:
+				self.status_message = "This branch needs two legal split destinations."
+				self.status_color = (255, 135, 135)
+			return
+
+		outcome = self.engine.split_move(
+			self.selected_piece_id,
+			self.selected_source,
+			self.split_first_target,
+			square,
+		)
+		self._set_outcome_feedback(outcome)
+		if outcome.success:
+			self._clear_selection()
+			self.assets.play_sound("move")
+
+	def _handle_merge_click(self, square: Position) -> None:
+		if self.selected_piece_id is None or self.selected_source is None:
+			piece = self._get_turn_piece_at(square)
+			if piece is None:
+				self.status_message = "Select a source branch for merge."
+				self.status_color = UI_TEXT_MUTED
+				return
+			second_sources = self.engine.legal_merge_second_sources(piece.piece_id, square)
+			if not second_sources:
+				self.status_message = "This branch cannot merge with another branch."
+				self.status_color = (255, 135, 135)
+				return
+			self.selected_piece_id = piece.piece_id
+			self.selected_source = square
+			self.status_message = "Select second source branch."
+			self.status_color = UI_TEXT_PRIMARY
+			return
+
+		if self.merge_second_source is None:
+			reselect = self._get_turn_piece_at(square)
+			if reselect is not None and reselect.piece_id != self.selected_piece_id:
+				second_sources = self.engine.legal_merge_second_sources(reselect.piece_id, square)
+				if second_sources:
+					self.selected_piece_id = reselect.piece_id
+					self.selected_source = square
+					self.status_message = "Select second source branch."
+					self.status_color = UI_TEXT_PRIMARY
+				return
+
+			legal_second = self.engine.legal_merge_second_sources(self.selected_piece_id, self.selected_source)
+			if square not in legal_second:
+				self.status_message = "Illegal second merge source."
+				self.status_color = (255, 135, 135)
+				return
+			self.merge_second_source = square
+			self.status_message = "Select merge destination."
+			self.status_color = UI_TEXT_PRIMARY
+			return
+
+		legal_targets = self.engine.legal_merge_targets(
+			self.selected_piece_id,
+			self.selected_source,
+			self.merge_second_source,
+		)
+		if square not in legal_targets:
+			self.status_message = "Illegal merge destination."
+			self.status_color = (255, 135, 135)
+			return
+
+		outcome = self.engine.merge_move(
+			self.selected_piece_id,
+			self.selected_source,
+			self.merge_second_source,
+			square,
+		)
+		self._set_outcome_feedback(outcome)
+		if outcome.success:
+			self._clear_selection()
+			self.assets.play_sound("move")
+
+	def _handle_board_click(self, square: Position) -> None:
+		if self.engine.board.winner is not None:
+			return
+		if self.mode == "regular":
+			self._handle_regular_click(square)
+		elif self.mode == "split":
+			self._handle_split_click(square)
+		else:
+			self._handle_merge_click(square)
+
+	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
+		mouse_pos = pygame.mouse.get_pos()
+
+		for button in self.mode_buttons.values():
+			button.update(mouse_pos)
+		self.undo_button.update(mouse_pos)
+		self.undo_button.disabled = not self.engine.can_undo()
+
+		for event in events:
+			if event.type == pygame.KEYDOWN:
+				if event.key == pygame.K_ESCAPE:
+					return "menu"
+				if event.key in (pygame.K_u, pygame.K_z) and self.engine.can_undo():
+					self.engine.undo_move()
+					self._clear_selection()
+					self.status_message = "Undid last move."
+					self.status_color = UI_TEXT_PRIMARY
+					self.event_lines = []
+				elif event.key == pygame.K_1:
+					self._set_mode("regular")
+				elif event.key == pygame.K_2:
+					self._set_mode("split")
+				elif event.key == pygame.K_3:
+					self._set_mode("merge")
+
+			elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+				for mode_name, button in self.mode_buttons.items():
+					if button.rect.collidepoint(event.pos):
+						self._set_mode(mode_name)
+						return None
+
+				if self.undo_button.rect.collidepoint(event.pos) and self.engine.can_undo():
+					self.engine.undo_move()
+					self._clear_selection()
+					self.status_message = "Undid last move."
+					self.status_color = UI_TEXT_PRIMARY
+					self.event_lines = []
+					return None
+
+				board_x = event.pos[0] - self.board_offset_x
+				board_y = event.pos[1] - self.board_offset_y
+				if 0 <= board_x < self.board_size and 0 <= board_y < self.board_size:
+					col = board_x // self.square_size
+					row = board_y // self.square_size
+					self._handle_board_click(Position(row, col))
+
+		return None
+
+	def _draw_header(self) -> None:
+		title_surface = self.title_font.render("QUANTUM CHESS", True, UI_TEXT_PRIMARY)
+		self.screen.blit(title_surface, title_surface.get_rect(centerx=self.screen_width // 2, top=16))
+
+		subtitle = "Quantum Rules • 1:Regular  2:Split  3:Merge"
+		subtitle_surface = self.small_font.render(subtitle, True, UI_TEXT_MUTED)
+		self.screen.blit(subtitle_surface, subtitle_surface.get_rect(centerx=self.screen_width // 2, top=50))
+
+	def _draw_mode_buttons(self) -> None:
+		for mode_name, button in self.mode_buttons.items():
+			if mode_name == self.mode:
+				button.base_color = (53, 111, 96)
+				button.hover_color = (67, 132, 115)
+				button.base_border_color = (132, 196, 178)
+				button.hover_border_color = (164, 224, 208)
+			else:
+				button.base_color = (60, 78, 100)
+				button.hover_color = (72, 91, 115)
+				button.base_border_color = (122, 138, 158)
+				button.hover_border_color = (144, 162, 186)
+			button.draw(self.screen)
+		self.undo_button.draw(self.screen)
+
+	def _clip_text_to_width(self, text: str, font: pygame.font.Font, max_width: int) -> str:
+		"""Clamp text to fit the given width, adding ellipsis when needed."""
+		if font.size(text)[0] <= max_width:
+			return text
+		ellipsis = "..."
+		if font.size(ellipsis)[0] >= max_width:
+			return ""
+		clipped = text
+		while clipped and font.size(f"{clipped}{ellipsis}")[0] > max_width:
+			clipped = clipped[:-1]
+		return f"{clipped.rstrip()}{ellipsis}"
+
+	def _wrap_text(
+		self,
+		text: str,
+		font: pygame.font.Font,
+		max_width: int,
+		max_lines: Optional[int] = None,
+	) -> list[str]:
+		"""Word-wrap text to a target pixel width."""
+		words = text.split()
+		if not words:
+			return [""]
+
+		lines: list[str] = []
+		current = ""
+		index = 0
+
+		while index < len(words):
+			word = words[index]
+			candidate = word if not current else f"{current} {word}"
+			if font.size(candidate)[0] <= max_width:
+				current = candidate
+				index += 1
+				continue
+
+			if not current:
+				current = self._clip_text_to_width(word, font, max_width)
+				index += 1
+
+			if max_lines is not None and len(lines) >= max_lines - 1:
+				remainder = " ".join(words[index:])
+				final_line = f"{current} {remainder}".strip()
+				lines.append(self._clip_text_to_width(final_line, font, max_width))
+				return lines
+
+			lines.append(current)
+			current = ""
+
+		if current:
+			lines.append(current)
+
+		return lines[:max_lines] if max_lines else lines
+
+	def _draw_probability_badge(self, x: int, y: int, probability: float) -> None:
+		"""Render superposition probability with a low-opacity dark gradient badge."""
+		label = f"{int(round(probability * 100))}%"
+		label_surface = self.tiny_font.render(label, True, (248, 246, 224))
+		padding_x = 5
+		padding_y = 2
+		badge_width = label_surface.get_width() + padding_x * 2
+		badge_height = label_surface.get_height() + padding_y * 2
+		badge_x = x + self.square_size - badge_width - 3
+		badge_y = y + self.square_size - badge_height - 3
+
+		badge_surface = pygame.Surface((badge_width, badge_height), pygame.SRCALPHA)
+		height_denom = max(1, badge_height - 1)
+		for row in range(badge_height):
+			t = row / height_denom
+			alpha = int(70 + 70 * t)
+			pygame.draw.line(badge_surface, (8, 12, 20, alpha), (0, row), (badge_width, row))
+
+		pygame.draw.rect(
+			badge_surface,
+			(255, 255, 255, 20),
+			pygame.Rect(1, 1, badge_width - 2, max(2, badge_height // 3)),
+			border_radius=4,
+		)
+		pygame.draw.rect(
+			badge_surface,
+			(220, 232, 246, 58),
+			pygame.Rect(0, 0, badge_width, badge_height),
+			width=1,
+			border_radius=5,
+		)
+		self.screen.blit(badge_surface, (badge_x, badge_y))
+		self.screen.blit(label_surface, (badge_x + padding_x, badge_y + padding_y))
+
+	def _left_panel_rect(self) -> pygame.Rect:
+		"""Compute the left side panel rectangle from current layout state."""
+		return pygame.Rect(
+			self.board_offset_x - self.left_panel_width - self.side_panel_gap,
+			self.panel_y,
+			self.left_panel_width,
+			self.board_size,
+		)
+
+	def _right_panel_rect(self) -> pygame.Rect:
+		"""Compute the right side panel rectangle from current layout state."""
+		return pygame.Rect(
+			self.board_offset_x + self.board_size + self.side_panel_gap,
+			self.panel_y,
+			self.right_panel_width,
+			self.board_size,
+		)
+
+	def _last_observation_state(self) -> tuple[str, tuple[int, int, int]]:
+		"""Return the latest observation state derived from event lines."""
+		for line in reversed(self.event_lines):
+			if "-> present." in line:
+				return ("Positive", (156, 223, 186))
+			if "-> absent." in line:
+				return ("Negative", (255, 194, 149))
+		return ("None", UI_TEXT_MUTED)
+
+	def _captured_pieces(self, captor: Color) -> list:
+		"""Return eliminated opponent pieces, interpreted as captured by `captor`."""
+		opponent = Color.BLACK if captor == Color.WHITE else Color.WHITE
+		return [
+			piece
+			for piece in self.engine.board.pieces.values()
+			if piece.color == opponent and piece.is_eliminated()
+		]
+
+	def _draw_captured_row(self, panel_rect: pygame.Rect, y: int, label: str, pieces: list) -> int:
+		"""Draw one compact captured-pieces row with icons and overflow count."""
+		label_surface = self.tiny_font.render(label, True, (168, 189, 214))
+		self.screen.blit(label_surface, (panel_rect.x + 14, y))
+
+		icon_size = 20
+		icon_spacing = 4
+		start_x = panel_rect.x + 82
+		max_icons = max(1, (panel_rect.right - start_x - 10) // (icon_size + icon_spacing))
+		for index, piece in enumerate(pieces[:max_icons]):
+			sprite = self.assets.get_piece_sprite(piece.piece_type, piece.color, (icon_size, icon_size))
+			if sprite:
+				self.screen.blit(sprite, (start_x + index * (icon_size + icon_spacing), y - 1))
+		remaining = len(pieces) - max_icons
+		if remaining > 0:
+			more = self.tiny_font.render(f"+{remaining}", True, UI_TEXT_MUTED)
+			self.screen.blit(more, (panel_rect.right - more.get_width() - 10, y + 2))
+		return y + icon_size + 6
+
+	def _draw_simple_board(self) -> None:
+		light_color = (236, 226, 208)
+		dark_color = (122, 152, 176)
+		for row in range(8):
+			for col in range(8):
+				color = light_color if (row + col) % 2 == 0 else dark_color
+				x = self.board_offset_x + col * self.square_size
+				y = self.board_offset_y + row * self.square_size
+				pygame.draw.rect(self.screen, color, (x, y, self.square_size, self.square_size))
+
+	def _highlight_square(self, position: Position, color: tuple[int, int, int, int]) -> None:
+		x = self.board_offset_x + position.col * self.square_size
+		y = self.board_offset_y + position.row * self.square_size
+		surface = pygame.Surface((self.square_size, self.square_size), pygame.SRCALPHA)
+		surface.fill(color)
+		self.screen.blit(surface, (x, y))
+
+	def _draw_move_indicator(self, position: Position, color: tuple[int, int, int, int]) -> None:
+		x = self.board_offset_x + position.col * self.square_size + self.square_size // 2
+		y = self.board_offset_y + position.row * self.square_size + self.square_size // 2
+		circle_surface = pygame.Surface((self.square_size, self.square_size), pygame.SRCALPHA)
+		center = (self.square_size // 2, self.square_size // 2)
+		pygame.draw.circle(circle_surface, color, center, 13)
+		self.screen.blit(
+			circle_surface,
+			(
+				self.board_offset_x + position.col * self.square_size,
+				self.board_offset_y + position.row * self.square_size,
+			),
+		)
+
+	def _can_split_from_source(self, piece_id: str, source: Position) -> bool:
+		"""True only when this source has two or more distinct split destinations."""
+		return len(self.engine.legal_split_targets(piece_id, source)) >= 2
+
+	def _legal_source_squares_for_mode(self) -> set[Position]:
+		"""Return source squares that have at least one legal action for the active mode."""
+		legal_sources: set[Position] = set()
+		for piece in self.engine.board.pieces.values():
+			if piece.color != self.engine.board.turn or piece.is_eliminated():
+				continue
+
+			for source, probability in piece.branches.items():
+				if probability <= QUANTUM_EPSILON:
+					continue
+
+				if self.mode == "regular":
+					regular = self.engine.legal_regular_targets(piece.piece_id, source)
+					if regular["moves"] or regular["captures"]:
+						legal_sources.add(source)
+				elif self.mode == "split":
+					if self._can_split_from_source(piece.piece_id, source):
+						legal_sources.add(source)
+				else:
+					if self.engine.legal_merge_second_sources(piece.piece_id, source):
+						legal_sources.add(source)
+
+		return legal_sources
+
+	def _draw_legal_source_hints(self) -> None:
+		"""Draw subtle rounded-square hints for legal source branches only."""
+		mode_colors: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = {
+			"regular": ((118, 208, 171, 38), (174, 238, 214, 128)),
+			"split": ((124, 184, 255, 36), (186, 220, 255, 124)),
+			"merge": ((255, 188, 122, 36), (255, 220, 173, 128)),
+		}
+		fill_color, border_color = mode_colors.get(self.mode, ((138, 163, 194, 34), (194, 211, 230, 118)))
+		padding = max(3, self.square_size // 12)
+		radius = max(8, self.square_size // 6)
+
+		for source in self._legal_source_squares_for_mode():
+			x = self.board_offset_x + source.col * self.square_size
+			y = self.board_offset_y + source.row * self.square_size
+			hint_surface = pygame.Surface((self.square_size, self.square_size), pygame.SRCALPHA)
+			hint_rect = pygame.Rect(
+				padding,
+				padding,
+				self.square_size - padding * 2,
+				self.square_size - padding * 2,
+			)
+			if hint_rect.width <= 0 or hint_rect.height <= 0:
+				continue
+			pygame.draw.rect(hint_surface, fill_color, hint_rect, border_radius=radius)
+			pygame.draw.rect(hint_surface, border_color, hint_rect, width=2, border_radius=radius)
+			self.screen.blit(hint_surface, (x, y))
+
+	def _draw_branches(self) -> None:
+		for piece in self.engine.board.pieces.values():
+			for square, probability in piece.branches.items():
+				sprite = self.assets.get_piece_sprite(
+					piece.piece_type,
+					piece.color,
+					(self.square_size, self.square_size),
+				)
+				if not sprite:
+					continue
+				alpha = int(90 + probability * 165)
+				alpha = max(50, min(255, alpha))
+				sprite_draw = sprite.copy()
+				sprite_draw.set_alpha(alpha)
+				x = self.board_offset_x + square.col * self.square_size
+				y = self.board_offset_y + square.row * self.square_size
+				self.screen.blit(sprite_draw, (x, y))
+				if probability < 0.999:
+					self._draw_probability_badge(x, y, probability)
+
+	def _draw_mode_highlights(self) -> None:
+		if self.selected_source:
+			self._highlight_square(self.selected_source, (255, 233, 121, 110))
+
+		if self.selected_piece_id is None or self.selected_source is None:
+			return
+
+		if self.mode == "regular":
+			legal = self.engine.legal_regular_targets(self.selected_piece_id, self.selected_source)
+			for square in legal["moves"]:
+				self._draw_move_indicator(square, (120, 214, 174, 170))
+			for square in legal["captures"]:
+				self._highlight_square(square, (236, 121, 121, 100))
+		elif self.mode == "split":
+			candidates = self.engine.legal_split_targets(self.selected_piece_id, self.selected_source)
+			if self.split_first_target is not None:
+				self._highlight_square(self.split_first_target, (124, 184, 255, 130))
+			for square in candidates:
+				if self.split_first_target is not None and square == self.split_first_target:
+					continue
+				self._draw_move_indicator(square, (119, 176, 255, 165))
+		else:
+			if self.merge_second_source is None:
+				second_sources = self.engine.legal_merge_second_sources(self.selected_piece_id, self.selected_source)
+				for square in second_sources:
+					self._highlight_square(square, (255, 176, 96, 95))
+			else:
+				self._highlight_square(self.merge_second_source, (255, 176, 96, 130))
+				targets = self.engine.legal_merge_targets(
+					self.selected_piece_id,
+					self.selected_source,
+					self.merge_second_source,
+				)
+				for square in targets:
+					self._draw_move_indicator(square, (255, 206, 120, 180))
+
+	def _draw_board_coordinates(self) -> None:
+		coord_color = (180, 190, 200)
+		coord_gap = max(11, self.square_size // 6)
+		for col in range(8):
+			letter = chr(ord("a") + col).upper()
+			label = self.small_font.render(letter, True, coord_color)
+			rect = label.get_rect(
+				centerx=self.board_offset_x + col * self.square_size + self.square_size // 2,
+				top=self.board_offset_y + self.board_size + coord_gap,
+			)
+			self.screen.blit(label, rect)
+		for row in range(8):
+			number = str(8 - row)
+			label = self.small_font.render(number, True, coord_color)
+			rect = label.get_rect(
+				right=self.board_offset_x - coord_gap,
+				centery=self.board_offset_y + row * self.square_size + self.square_size // 2,
+			)
+			self.screen.blit(label, rect)
+
+	def _draw_left_panel(self) -> None:
+		panel_rect = self._left_panel_rect()
+		draw_panel(self.screen, panel_rect, fill_color=(31, 40, 57), border_color=(101, 123, 152), radius=12)
+		title = self.small_font.render("Turn Info", True, UI_TEXT_PRIMARY)
+		self.screen.blit(title, (panel_rect.x + 14, panel_rect.y + 12))
+		white_king_probability = self.engine.king_existence_probability(Color.WHITE)
+		black_king_probability = self.engine.king_existence_probability(Color.BLACK)
+		obs_state, obs_color = self._last_observation_state()
+		entanglement_links = len(self.engine.board.entanglement_rules)
+		entangled_value = f"Yes ({entanglement_links})" if entanglement_links else "No"
+		selected_value = "-"
+		if self.selected_piece_id and self.selected_source:
+			selected_value = f"{self.selected_piece_id}@{self.selected_source.to_algebraic()}"
+
+		rows: list[tuple[str, str, tuple[int, int, int]]] = [
+			("Turn", self.engine.board.turn.value.capitalize(), UI_TEXT_PRIMARY),
+			("Mode", self.mode.capitalize(), UI_TEXT_MUTED),
+			("Move", str(self.engine.board.move_number), UI_TEXT_MUTED),
+			("Kings", f"W {white_king_probability:.3f} | B {black_king_probability:.3f}", (194, 208, 229)),
+			("Obs", obs_state, obs_color),
+			("Entangled", entangled_value, (190, 208, 234)),
+			("Selected", selected_value, UI_TEXT_MUTED),
+		]
+
+		row_y = panel_rect.y + 44
+		label_x = panel_rect.x + 14
+		value_x = label_x + 84
+		value_width = panel_rect.width - (value_x - panel_rect.x) - 14
+		line_height = self.tiny_font.get_linesize() + 4
+
+		for label, value, value_color in rows:
+			label_surface = self.tiny_font.render(f"{label}:", True, (164, 183, 209))
+			value_surface = self.tiny_font.render(
+				self._clip_text_to_width(value, self.tiny_font, value_width),
+				True,
+				value_color,
+			)
+			self.screen.blit(label_surface, (label_x, row_y))
+			self.screen.blit(value_surface, (value_x, row_y))
+			row_y += line_height
+
+		separator_y = row_y + 5
+		pygame.draw.line(
+			self.screen,
+			(91, 114, 142),
+			(panel_rect.x + 12, separator_y),
+			(panel_rect.right - 12, separator_y),
+			1,
+		)
+		hint_message = self._clip_text_to_width(
+			"1/2/3 Mode  •  U/Z Undo  •  Esc Menu",
+			self.tiny_font,
+			panel_rect.width - 28,
+		)
+		hint_text = self.tiny_font.render(hint_message, True, (168, 189, 214))
+		self.screen.blit(hint_text, (panel_rect.x + 14, separator_y + 10))
+
+		captured_title_y = max(separator_y + 34, panel_rect.bottom - 94)
+		pygame.draw.line(
+			self.screen,
+			(91, 114, 142),
+			(panel_rect.x + 12, captured_title_y - 6),
+			(panel_rect.right - 12, captured_title_y - 6),
+			1,
+		)
+		captured_title = self.small_font.render("Captured", True, UI_TEXT_PRIMARY)
+		self.screen.blit(captured_title, (panel_rect.x + 14, captured_title_y))
+
+		row_y = captured_title_y + 24
+		row_y = self._draw_captured_row(panel_rect, row_y, "By White", self._captured_pieces(Color.WHITE))
+		self._draw_captured_row(panel_rect, row_y, "By Black", self._captured_pieces(Color.BLACK))
+
+	def _draw_right_panel(self) -> None:
+		panel_rect = self._right_panel_rect()
+		draw_panel(self.screen, panel_rect, fill_color=(31, 40, 57), border_color=(101, 123, 152), radius=12)
+		text_x = panel_rect.x + 14
+		max_text_width = panel_rect.width - 28
+
+		title = self.small_font.render("Move Log", True, UI_TEXT_PRIMARY)
+		self.screen.blit(title, (text_x, panel_rect.y + 12))
+		pygame.draw.line(
+			self.screen,
+			(93, 118, 149),
+			(panel_rect.x + 12, panel_rect.y + 34),
+			(panel_rect.right - 12, panel_rect.y + 34),
+			1,
+		)
+
+		move_lines = self.engine.board.move_log[-20:]
+		y = panel_rect.y + 42
+		for idx, move in enumerate(move_lines, start=max(1, len(self.engine.board.move_log) - len(move_lines) + 1)):
+			move_text = self._clip_text_to_width(f"{idx}. {move}", self.tiny_font, max_text_width)
+			text = self.tiny_font.render(move_text, True, UI_TEXT_MUTED)
+			self.screen.blit(text, (text_x, y))
+			y += 18
+			if y > panel_rect.bottom - 140:
+				break
+
+		events_title = self.small_font.render("Last Events", True, UI_TEXT_PRIMARY)
+		events_y = panel_rect.bottom - 120
+		self.screen.blit(events_title, (text_x, events_y))
+
+		event_lines_to_draw: list[str] = []
+		for event in self.event_lines[-4:]:
+			event_lines_to_draw.extend(self._wrap_text(event, self.tiny_font, max_text_width, max_lines=2))
+
+		if not event_lines_to_draw:
+			event_lines_to_draw = ["No events yet."]
+
+		line_height = self.tiny_font.get_linesize() + 1
+		max_event_lines = max(2, (panel_rect.bottom - (events_y + 24) - 12) // line_height)
+		event_lines_to_draw = event_lines_to_draw[-max_event_lines:]
+
+		y = events_y + 24
+		for line in event_lines_to_draw:
+			text = self.tiny_font.render(line, True, (192, 207, 228))
+			self.screen.blit(text, (text_x, y))
+			y += line_height
+
+	def _draw_status_bar(self) -> None:
+		status_width = min(self.board_size + 220, self.screen_width - 72)
+		status_height = 66
+		status_rect = pygame.Rect(
+			(self.screen_width - status_width) // 2,
+			self.screen_height - status_height - 14,
+			status_width,
+			status_height,
+		)
+		draw_panel(self.screen, status_rect, fill_color=(31, 43, 61), border_color=(103, 132, 170), radius=10)
+
+		text_lines = self._wrap_text(
+			self.status_message,
+			self.small_font,
+			status_rect.width - 30,
+			max_lines=2,
+		)
+		line_height = self.small_font.get_linesize()
+		text_block_height = len(text_lines) * line_height
+		text_y = status_rect.y + (status_rect.height - text_block_height) // 2
+
+		for line in text_lines:
+			surface = self.small_font.render(line, True, self.status_color)
+			rect = surface.get_rect(centerx=status_rect.centerx, y=text_y)
+			self.screen.blit(surface, rect)
+			text_y += line_height
+
+	def draw(self) -> None:
+		draw_app_background(self.screen)
+		self._draw_header()
+		self._draw_mode_buttons()
+		self._draw_left_panel()
+		self._draw_right_panel()
+
+		board_frame = pygame.Rect(
+			self.board_offset_x - 10,
+			self.board_offset_y - 10,
+			self.board_size + 20,
+			self.board_size + 20,
+		)
+		draw_panel(self.screen, board_frame, fill_color=(27, 35, 49), border_color=(98, 124, 162), radius=16)
+		board_surface = self.assets.get_board((self.board_size, self.board_size))
+		if board_surface:
+			self.screen.blit(board_surface, (self.board_offset_x, self.board_offset_y))
+		else:
+			self._draw_simple_board()
+
+		self._draw_legal_source_hints()
+		self._draw_mode_highlights()
+		self._draw_branches()
+		self._draw_board_coordinates()
+		self._draw_status_bar()
+
+	def resize(self, screen: pygame.Surface) -> None:
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+
+		if self.screen_width < 1220:
+			self.left_panel_width = 200
+			self.right_panel_width = 230
+			self.side_panel_gap = 22
+		else:
+			self.left_panel_width = 240
+			self.right_panel_width = 290
+			self.side_panel_gap = 28
+
+		max_board_width = self.screen_width - (
+			self.left_panel_width + self.right_panel_width + self.side_panel_gap * 2
+		)
+		max_board_height = self.screen_height - 184
+		target_board = min(624, max_board_width, max_board_height)
+		target_board = max(336, target_board)
+		self.board_size = (target_board // 8) * 8
+		self.square_size = self.board_size // 8
+
+		total_width = self.left_panel_width + self.side_panel_gap + self.board_size + self.side_panel_gap + self.right_panel_width
+		start_x = (self.screen_width - total_width) // 2
+		self.board_offset_x = start_x + self.left_panel_width + self.side_panel_gap
+		target_y = (self.screen_height - self.board_size) // 2 - 8
+		max_y = self.screen_height - self.board_size - 96
+		self.board_offset_y = max(88, min(target_y, max_y))
+		self.panel_y = self.board_offset_y
+
+		mode_button_width = max(94, min(130, (self.board_size - 32) // 3))
+		for button in self.mode_buttons.values():
+			button.rect.width = mode_button_width
+			button.rect.height = 44
+		self.undo_button.rect.width = 170 if self.right_panel_width >= 220 else 150
+		self.undo_button.rect.height = 44
+
+		mode_y = self.board_offset_y - 58
+		mode_total_width = sum(button.rect.width for button in self.mode_buttons.values()) + 16 * 2
+		mode_start_x = self.board_offset_x + (self.board_size - mode_total_width) // 2
+		x = mode_start_x
+		for mode in ("regular", "split", "merge"):
+			button = self.mode_buttons[mode]
+			button.rect.x = x
+			button.rect.y = mode_y
+			x += button.rect.width + 16
+
+		right_panel_x = self.board_offset_x + self.board_size + self.side_panel_gap
+		self.undo_button.rect.x = right_panel_x + self.right_panel_width - self.undo_button.rect.width - 12
+		self.undo_button.rect.y = mode_y
+
+
 def run_pygame_app() -> None:
 	"""Main application entry point."""
 	pygame.init()
@@ -2160,7 +3025,7 @@ def run_pygame_app() -> None:
 			action = menu.handle_events(events)
 			if action == 'new_game':
 				current_screen = 'game'
-				game = GameScreen(screen, app_settings)  # Create new game
+				game = QuantumGameScreen(screen, app_settings)  # Create new quantum game
 			elif action == 'past_records':
 				current_screen = 'past_records'
 				past_records_screen = PastRecordsScreen(screen)
@@ -2213,7 +3078,7 @@ def run_pygame_app() -> None:
 					current_screen = 'menu'
 					game = None  # Clear game state
 				elif action == 'new_game':
-					game = GameScreen(screen, app_settings)  # Start a new game
+					game = QuantumGameScreen(screen, app_settings)  # Start a new quantum game
 				
 				if game:  # Only draw if game still exists
 					game.draw()
