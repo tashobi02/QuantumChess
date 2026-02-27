@@ -41,7 +41,7 @@ Quantum Chess is a variant of classical chess that introduces **randomness and s
 - **Multiple possible board states** co-exist at any given time.
 - The game can only be played on a computer; a physical board cannot represent superposed positions.
 
-Quantum Chess has never been a widely adopted variant, partly because its rules have differed across implementations and have never been fully documented. This document provides both plain-language rules and their formal mathematical definitions.
+Quantum Chess has never been a widely adopted variant, partly because its rules have differed across implementations and have never been fully documented. This document provides both plain-language rules and their formal mathematical definitions, and reflects the current `backend.quantum` implementation.
 
 ---
 
@@ -61,7 +61,7 @@ The **existence probability** of $X$ is:
 
 $$P(X\ \text{exists}) = \sum_{(s_i,\ p_i)\,\in\,\mathcal{S}(X)} p_i$$
 
-Two pieces $X$ and $Y$ are **entangled** when their probability distributions are not independent — an observation on one alters the state of the other. This is tracked via an entanglement graph $\mathcal{E}$, detailed in [Entanglement](#entanglement).
+Two pieces $X$ and $Y$ are **entangled** when their probability distributions are not independent — an observation on one alters the state of the other. In this implementation, this is represented by a set of conditional entanglement rules $\mathcal{E}$, detailed in [Entanglement](#entanglement).
 
 > **Notation note.** Throughout this document, $X$ and $Y$ denote arbitrary pieces; $\alpha$ and $\beta$ denote pieces in the context of passing-through moves; $s, t, o, d$ denote squares; $p, q$ denote probability values.
 
@@ -111,7 +111,7 @@ $$\mathcal{S}'(X) = \bigl(\mathcal{S}(X) \setminus \{(s,\ p)\}\bigr) \cup \{(t,\
 
 The branch probability $p$ is **unchanged**. All other branches of $X$ are unaffected. The conservation constraint is trivially preserved.
 
-> **How to perform:** Select "Classic" mode, click the piece, then click a highlighted destination square.
+> **How to perform:** Select "Regular" mode, click the piece, then click a highlighted destination square.
 
 ---
 
@@ -199,8 +199,11 @@ Sample an observation for the defender:
 
 $$O_D \sim \text{Bernoulli}(p_D), \quad P(O_D = 1) = p_D, \quad P(O_D = 0) = 1 - p_D$$
 
-- **If $O_D = 0$:** The defender is not at $t$ — the square is empty. The attacker **moves** to $t$ (the square was empty, so this is just a classical move). Global normalisation applies to $D$.
-- **If $O_D = 1$:** The defender is confirmed at $t$. The **capture succeeds** — $D$'s branch at $t$ is removed, and $A$ moves to $t$.
+- **If $O_D = 0$:** The defender is not at the observed defender square.  
+  - For **non-pawns**, the attacker moves to $t$.  
+  - For **pawns**, diagonal movement into an empty square is illegal, so the attacker remains at source after its Step-1 collapse.  
+  In both cases, the observed defender branch is removed and global normalisation applies to $D$.
+- **If $O_D = 1$:** The defender is confirmed at the observed defender square. The **capture succeeds** — that defender branch is removed, and $A$ moves to $t$.
 
 ### Collapse Rule
 
@@ -224,14 +227,14 @@ $$P(\text{capture}) = p_A \cdot p_D$$
 
 ### Pawn Captures
 
-Pawn captures are a special case of Step 3. Because a pawn's diagonal move is **only legal if it captures** — it may not move diagonally to an empty square — the defender must be definitively present at the target. If $O_D = 0$ (the target square is empty), the pawn's move is **illegal** and the attacker branch is removed (not moved). Global normalisation applies to the pawn afterward.
+Pawn captures are a special case of Step 3. Because a pawn's diagonal move is **only legal if it captures** — it may not move diagonally to an empty square — the defender must be present for a successful capture. If $O_D = 0$, the pawn does **not** advance and remains at its source square after collapse.
 
 Full pawn capture outcomes for pawn $A$ at $(s, p_A)$ capturing target $D$ at $(t, p_D)$:
 
 | $O_A$ | $O_D$ | Outcome |
 |:---:|:---:|---|
 | 0 | — | Pawn branch at $s$ removed; $D$ unchanged. |
-| 1 | 0 | Pawn collapses to $s$ at 100%; pawn branch removed (illegal move); $D$ branch at $t$ removed and $D$ normalised. |
+| 1 | 0 | Pawn collapses to $s$ at 100% and stays at $s$; $D$ branch at observed defender square is removed and $D$ normalised. |
 | 1 | 1 | Capture succeeds: pawn collapses to $s$, moves to $t$; $D$ branch at $t$ removed and $D$ normalised. |
 
 $$P(\text{pawn capture succeeds}) = p_A \cdot p_D$$
@@ -272,17 +275,21 @@ If $\alpha$ must pass through $n$ squares $m_1, m_2, \ldots, m_n$ occupied by pi
 
 $$p_\alpha^{\,\text{pass}} = p_\alpha \cdot \prod_{k=1}^{n} (1 - q_k)$$
 
-At each step $k$, the **blocked portion** at $m_k$ is:
+In the current engine, all non-passing mass is aggregated back to the **source** branch (not split into per-blocker intermediate branches):
 
-$$p_\alpha^{(k)\,\text{block}} = p_\alpha \cdot \left(\prod_{j=1}^{k-1}(1 - q_j)\right) \cdot q_k$$
+$$p_\alpha^{\,\text{blocked,source}} = p_\alpha - p_\alpha^{\,\text{pass}}$$
 
-This represents the probability of having cleared blockers $\beta_1, \ldots, \beta_{k-1}$ but being stopped by $\beta_k$. All blocked branches remain at their respective $m_k$ squares. The sum of all branches is conserved:
+So the resulting state is:
 
-$$p_\alpha^{\,\text{pass}} + \sum_{k=1}^{n} p_\alpha^{(k)\,\text{block}} = p_\alpha \cdot \prod_{k=1}^{n}(1-q_k) + p_\alpha \sum_{k=1}^{n} q_k \prod_{j=1}^{k-1}(1-q_j) = p_\alpha \checkmark$$
+$$\mathcal{S}'(\alpha)=\bigl(\mathcal{S}(\alpha)\setminus\{(o,p_\alpha)\}\bigr)\cup\{(d,p_\alpha^{\,\text{pass}}),(o,p_\alpha^{\,\text{blocked,source}})\}$$
 
-> *Example: With two blockers at $q_1 = 0.5$ and $q_2 = 0.5$, the passing probability is $p_\alpha \cdot 0.5 \cdot 0.5 = 0.25\,p_\alpha$, the branch blocked at $m_1$ has probability $0.5\,p_\alpha$, and the branch blocked at $m_2$ has probability $0.25\,p_\alpha$. Total: $0.25 + 0.50 + 0.25 = 1.00$, times $p_\alpha$. $\checkmark$*
+Conservation still holds:
 
-**No normalisation occurs** from pass-through splits alone. The probability is simply distributed across branches. Normalisation only occurs when a branch is **removed** by an observation.
+$$p_\alpha^{\,\text{pass}} + p_\alpha^{\,\text{blocked,source}} = p_\alpha \checkmark$$
+
+Both resulting branches must satisfy the minimum branch threshold; otherwise, the move is illegal.
+
+**No normalisation occurs** from pass-through splits alone. The probability is distributed across branches. Normalisation only occurs when a branch is **removed** by an observation.
 
 ---
 
@@ -317,13 +324,19 @@ The piece collapses to a classical single-location state at $s'$.
 
 The branching created by pass-through moves introduces **entanglement** — a correlation between branches of $\alpha$ and the state of the blocking piece $\beta$.
 
-After $\alpha$ passes through $m$ (where $\beta$ has probability $q$), the two branches of $\alpha$ are **conditionally exclusive** given $\beta$'s state:
+After a **single-blocker** pass-through over square $m$ with blocker probability $q$, the two resulting branches of $\alpha$ are conditionally exclusive:
 
-$$O_\beta = 1\ (\beta \text{ is at } m) \implies \text{remove branch } (d,\ p_\alpha(1-q))\ \text{from }\alpha$$
+$$O_\beta = 1\ (\beta \text{ is at } m) \implies \text{remove pass branch at destination}$$
 
-$$O_\beta = 0\ (\beta \text{ is not at } m) \implies \text{remove branch } (o,\ p_\alpha \cdot q)\ \text{from }\alpha$$
+$$O_\beta = 0\ (\beta \text{ is not at } m) \implies \text{remove blocked branch at source}$$
 
-In both cases, global normalisation of $\alpha$ follows.
+For **multi-blocker** pass-through, the engine registers only present-state dependencies for each blocker:
+
+$$O_{\beta_k}=1 \implies \text{remove pass branch at destination}$$
+
+while $O_{\beta_k}=0$ does not by itself prove the path was clear (other blockers may still block).
+
+Whenever one of these removals occurs, global normalisation of the affected piece follows.
 
 **Entanglement chains.** Pieces can be entangled with multiple other pieces simultaneously. Observing one piece anywhere in the chain can cascade through all entangled pieces, causing large-scale board-state changes in a single step.
 
@@ -341,9 +354,9 @@ Kings obey all general rules with the following specific constraints:
 
 $$\frac{p}{2} \geq \frac{1}{4} = 25\% \implies p \geq \frac{1}{2}$$
 
-A king branch may only be split if its probability is at least 50%. This means a king can exist in at most **two branches simultaneously** before the minimum is reached.
+A king branch may only be split if its probability is at least 50%. In practice, this allows at most one additional split from a 50% branch (e.g., $0.5 \to 0.25 + 0.25$), so a king can temporarily have three branches such as $0.5, 0.25, 0.25$.
 
-**No merging.** Kings may **not** perform merge moves. A king in superposition cannot recombine its branches voluntarily.
+**Merging.** Kings may perform merge moves when the same merge legality rules are satisfied (both selected king branches must legally reach the merge target and all required paths must be clear).
 
 **Win condition.** The game ends when all branches of a player's king are eliminated:
 
@@ -367,18 +380,24 @@ Pawns obey standard chess movement rules with the following additions:
 
 ### Castling
 
-Castling follows classical chess rules with the following adaptations:
+Castling follows classical chess movement geometry with quantum constraints:
 
-- A king may castle as long as it has not previously made any move, regardless of whether it is currently under attack (since check does not apply).
-- Castling may constitute one branch of a **split move**, provided neither destination square is occupied and the two resulting branches do not conflict.
+- There is no check/checkmate restriction on castling legality.
+- Classical castling requires unmoved king and rook, clear path, empty king and rook destinations, and fully classical source branches for king and rook ($p=1$ at their source squares).
+- Castling can appear inside a king split, but the current implementation only supports split-castling from a fully classical king source branch ($p=1$), with involved rook source branch(es) also classical ($p=1$).
 
-When castling is one branch of a king split from $(e1, p)$:
+If castling is one branch of a split from king source probability $p$:
 
-$$\mathcal{S}'(\text{king}) = \left\{\Bigl(g1,\ \tfrac{p}{2}\Bigr),\ \Bigl(c_2,\ \tfrac{p}{2}\Bigr)\right\}$$
+$$\mathcal{S}'(\text{king})=\left\{\left(t_{\text{castle}},\frac{p}{2}\right),\left(t_{\text{other}},\frac{p}{2}\right)\right\}$$
 
-$$\mathcal{S}'(\text{rook}) = \left\{\Bigl(f1,\ \tfrac{p}{2}\Bigr),\ \Bigl(h1,\ \tfrac{p}{2}\Bigr)\right\} \quad \text{(castled copy at } f1 \text{; stationary copy at } h1 \text{)}$$
+$$\mathcal{S}'(\text{rook})=\left\{\left(r_{\text{source}},\frac{p}{2}\right),\left(r_{\text{castle}},\frac{p}{2}\right)\right\}$$
 
-The king and the involved rook both enter superposition as a result.
+Implementation constraints for split-castling:
+
+- The non-castling king destination must be a legal one-step king move.
+- The non-castling destination cannot overlap the rook castling destination.
+- For one-sided split-castling, the second king branch cannot continue along the same castling line toward the rook.
+- Dual split-castling is allowed only on opposite sides (queen-side + king-side) and requires two distinct rooks.
 
 ---
 
@@ -386,7 +405,7 @@ The king and the involved rook both enter superposition as a result.
 
 En passant is legal and follows classical chess rules. The dual-observation procedure from [Pawn Captures](#pawn-captures) applies identically.
 
-Let $p_A = P(\text{capturing pawn} \in s_A)$ and $p_D = P(\text{target pawn} \in s_D)$ (the square the target pawn passed through). Observations proceed:
+Let $p_A = P(\text{capturing pawn} \in s_A)$ and $p_D = P(\text{target pawn} \in s_D)$ (the defender pawn's capture square tracked by en-passant metadata). Observations proceed:
 
 $$O_A \sim \text{Bernoulli}(p_A), \qquad O_D \sim \text{Bernoulli}(p_D) \text{ (only if } O_A = 1\text{)}$$
 
@@ -404,16 +423,16 @@ $$P(\text{en passant succeeds}) = p_A \cdot p_D$$
 
 When a pawn branch $(s, p) \in \mathcal{S}(\text{pawn})$ reaches the back rank, it is **automatically promoted to a queen**. No piece selection is available in the current implementation.
 
-Promotion creates a **new, independent piece** — the queen — with initial state derived from the promoting branch:
+Promotion creates a **new, independent piece** — the queen — with state inherited from the pawn's full current branch distribution at promotion time:
 
-$$\mathcal{S}(\text{queen}_{\text{new}}) = \{(s,\ p)\} \cup \text{(remaining superposed branches of the original pawn)}$$
+$$\mathcal{S}(\text{queen}_{\text{new}}) = \mathcal{S}(\text{pawn at promotion time})$$
 
-All entanglement links the pawn held are **transferred** to the new queen:
+All entanglement links held by the pawn are **transferred** to the new queen:
 
 $$\mathcal{E}[\text{queen}_{\text{new}}] \leftarrow \mathcal{E}[\text{pawn}]$$
 
 **Consequences:**
 
 - If a future observation on an entangled piece would have removed the pawn, the promoted **queen is removed instead**.
-- The promoted queen is a **distinct piece** from any other queen and from its pawn origin. It **cannot merge** with any remaining pawn branches of the same original pawn — those are a different piece type.
-- The original pawn ceases to exist as a pawn; any remaining branches it had are now branches of the promoted queen.
+- The promoted queen is a **distinct piece identity** from every other queen on the board.
+- The original pawn identity is removed; all of its remaining branches are now branches of the promoted queen.
