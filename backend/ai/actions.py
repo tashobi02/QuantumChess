@@ -1,0 +1,162 @@
+"""Engine-backed legal action enumeration for quantum controllers."""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from backend.ai.models import ActionKind, BotAction
+from backend.quantum import QuantumChessEngine, RandomBernoulliSampler
+from backend.quantum.constants import EPSILON
+from backend.state import Color, Position
+
+
+def _position_key(position: Optional[Position]) -> tuple[int, int]:
+    if position is None:
+        return (-1, -1)
+    return (position.row, position.col)
+
+
+def action_sort_key(action: BotAction) -> tuple[str, str, int, int, int, int, int, int]:
+    """Stable sort key used to keep controller decisions deterministic."""
+    return (
+        action.piece_id,
+        action.action_kind.value,
+        action.source.row,
+        action.source.col,
+        action.target.row,
+        action.target.col,
+        *_position_key(action.secondary),
+    )
+
+
+def _probe_engine_for_color(engine: QuantumChessEngine, color: Color) -> QuantumChessEngine:
+    if engine.board.turn == color:
+        return engine
+    probe = QuantumChessEngine(
+        board=engine.board.copy(),
+        sampler=RandomBernoulliSampler(seed=0),
+    )
+    probe.board.turn = color
+    return probe
+
+
+def enumerate_legal_actions(
+    engine: QuantumChessEngine,
+    *,
+    color: Optional[Color] = None,
+) -> list[BotAction]:
+    """Enumerate every currently legal regular, split, and merge action."""
+    target_color = color or engine.board.turn
+    probe_engine = _probe_engine_for_color(engine, target_color)
+    actions: list[BotAction] = []
+    split_keys: set[tuple[str, str, str]] = set()
+    merge_keys: set[tuple[str, str, str, str]] = set()
+
+    for piece in probe_engine.board.pieces.values():
+        if piece.color != target_color or piece.is_eliminated():
+            continue
+
+        for source, probability in piece.branches.items():
+            if probability <= EPSILON:
+                continue
+
+            regular_targets = probe_engine.legal_regular_targets(piece.piece_id, source)
+            for target in regular_targets["moves"]:
+                actions.append(
+                    BotAction(
+                        action_kind=ActionKind.REGULAR,
+                        piece_id=piece.piece_id,
+                        source=source,
+                        target=target,
+                        is_capture=False,
+                    )
+                )
+            for target in regular_targets["captures"]:
+                actions.append(
+                    BotAction(
+                        action_kind=ActionKind.REGULAR,
+                        piece_id=piece.piece_id,
+                        source=source,
+                        target=target,
+                        is_capture=True,
+                    )
+                )
+
+            first_targets = probe_engine.legal_split_targets(piece.piece_id, source)
+            for first_target in first_targets:
+                second_targets = probe_engine.legal_split_second_targets(
+                    piece.piece_id,
+                    source,
+                    first_target,
+                )
+                for second_target in second_targets:
+                    pair = sorted(
+                        [first_target.to_algebraic(), second_target.to_algebraic()]
+                    )
+                    dedupe_key = (piece.piece_id, source.to_algebraic(), "|".join(pair))
+                    if dedupe_key in split_keys:
+                        continue
+                    split_keys.add(dedupe_key)
+                    actions.append(
+                        BotAction(
+                            action_kind=ActionKind.SPLIT,
+                            piece_id=piece.piece_id,
+                            source=source,
+                            target=first_target,
+                            secondary=second_target,
+                        )
+                    )
+
+            second_sources = probe_engine.legal_merge_second_sources(piece.piece_id, source)
+            for second_source in second_sources:
+                ordered_sources = sorted(
+                    [source.to_algebraic(), second_source.to_algebraic()]
+                )
+                merge_targets = probe_engine.legal_merge_targets(
+                    piece.piece_id,
+                    source,
+                    second_source,
+                )
+                for target in merge_targets:
+                    dedupe_key = (
+                        piece.piece_id,
+                        ordered_sources[0],
+                        ordered_sources[1],
+                        target.to_algebraic(),
+                    )
+                    if dedupe_key in merge_keys:
+                        continue
+                    merge_keys.add(dedupe_key)
+                    actions.append(
+                        BotAction(
+                            action_kind=ActionKind.MERGE,
+                            piece_id=piece.piece_id,
+                            source=source,
+                            target=target,
+                            secondary=second_source,
+                        )
+                    )
+
+    actions.sort(key=action_sort_key)
+    return actions
+
+
+def apply_action(engine: QuantumChessEngine, action: BotAction):
+    """Apply one enumerated action through the engine's public APIs."""
+    if action.action_kind == ActionKind.REGULAR:
+        return engine.apply_regular_action(action.piece_id, action.source, action.target)
+    if action.action_kind == ActionKind.SPLIT and action.secondary is not None:
+        return engine.split_move(
+            action.piece_id,
+            action.source,
+            action.target,
+            action.secondary,
+        )
+    if action.action_kind == ActionKind.MERGE and action.secondary is not None:
+        return engine.merge_move(
+            action.piece_id,
+            action.source,
+            action.secondary,
+            action.target,
+        )
+    raise ValueError(f"Incomplete action payload: {action}")

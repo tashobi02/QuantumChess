@@ -3,6 +3,15 @@ from typing import Optional
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from backend.ai import (
+	ActionKind,
+	BotAction,
+	CONTROLLER_ORDER,
+	MatchConfig,
+	SimulationRunner,
+	apply_action as apply_ai_action,
+	controller_label,
+)
 from backend.state import PieceType, Color, Position
 from backend.quantum.constants import EPSILON as QUANTUM_EPSILON
 from backend.engine import ChessEngine
@@ -714,6 +723,208 @@ class SettingsScreen:
 
 		self.sound_button.rect.x = center_x - 140
 		self.sound_button.rect.y = self.content_rect.bottom - 76
+
+
+class GameSetupScreen:
+	"""Pre-game configuration for human and bot quantum matches."""
+
+	def __init__(self, screen: pygame.Surface, settings: AppSettings):
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+		self.settings = settings
+
+		self.title_font = load_font(44)
+		self.label_font = load_font(22)
+		self.value_font = load_font(18)
+		self.meta_font = load_font(15)
+
+		self.controller_options = list(CONTROLLER_ORDER)
+		self.delay_options = [0, 250, 800]
+		self.white_index = 0
+		self.black_index = 1
+		self.delay_index = 1
+		self.seed_mode = "auto"
+		self.seed_text = ""
+		self.seed_input_active = False
+		self.status_message = "Choose each side, optional seed mode, and bot delay."
+		self.status_color = UI_TEXT_MUTED
+		self.content_rect = pygame.Rect(0, 0, 0, 0)
+		self.seed_input_rect = pygame.Rect(0, 0, 0, 0)
+
+		self.back_button = Button(0, 0, 160, 50, "Back", load_font(18))
+		self.start_button = Button(0, 0, 180, 54, "Start Match", load_font(18))
+		self.white_button = Button(0, 0, 320, 54, "", load_font(18))
+		self.black_button = Button(0, 0, 320, 54, "", load_font(18))
+		self.seed_mode_button = Button(0, 0, 320, 54, "", load_font(18))
+		self.delay_button = Button(0, 0, 320, 54, "", load_font(18))
+
+		self._refresh_labels()
+		self.resize(screen)
+
+	def _refresh_labels(self) -> None:
+		self.white_button.text = f"White: {controller_label(self.controller_options[self.white_index])}"
+		self.black_button.text = f"Black: {controller_label(self.controller_options[self.black_index])}"
+		self.seed_mode_button.text = f"Seed Mode: {self.seed_mode.capitalize()}"
+		self.delay_button.text = f"Bot Delay: {self.delay_options[self.delay_index]} ms"
+
+	def _seed_value(self) -> Optional[int]:
+		if self.seed_mode != "manual":
+			return None
+		if not self.seed_text:
+			return None
+		return int(self.seed_text)
+
+	def _build_match_config(self) -> Optional[MatchConfig]:
+		if self.seed_mode == "manual" and not self.seed_text:
+			self.status_message = "Enter a numeric seed or switch seed mode back to Auto."
+			self.status_color = (255, 150, 150)
+			return None
+
+		return MatchConfig(
+			white_controller_key=self.controller_options[self.white_index],
+			black_controller_key=self.controller_options[self.black_index],
+			white_name="Player 1",
+			black_name="Player 2",
+			seed=self._seed_value(),
+			bot_delay_ms=self.delay_options[self.delay_index],
+		)
+
+	def handle_events(self, events: list[pygame.event.Event]):
+		mouse_pos = pygame.mouse.get_pos()
+		mouse_pressed = pygame.mouse.get_pressed()
+
+		for button in [
+			self.back_button,
+			self.start_button,
+			self.white_button,
+			self.black_button,
+			self.seed_mode_button,
+			self.delay_button,
+		]:
+			button.update(mouse_pos)
+
+		for event in events:
+			if event.type == pygame.KEYDOWN:
+				if event.key == pygame.K_ESCAPE:
+					return "menu"
+				if self.seed_input_active and self.seed_mode == "manual":
+					if event.key == pygame.K_RETURN:
+						config = self._build_match_config()
+						if config is not None:
+							return config
+					elif event.key == pygame.K_BACKSPACE:
+						self.seed_text = self.seed_text[:-1]
+					elif event.unicode.isdigit():
+						self.seed_text += event.unicode
+
+			elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+				if self.back_button.is_clicked(mouse_pos, mouse_pressed):
+					return "menu"
+				if self.start_button.is_clicked(mouse_pos, mouse_pressed):
+					config = self._build_match_config()
+					if config is not None:
+						return config
+				elif self.white_button.is_clicked(mouse_pos, mouse_pressed):
+					self.white_index = (self.white_index + 1) % len(self.controller_options)
+					self._refresh_labels()
+				elif self.black_button.is_clicked(mouse_pos, mouse_pressed):
+					self.black_index = (self.black_index + 1) % len(self.controller_options)
+					self._refresh_labels()
+				elif self.seed_mode_button.is_clicked(mouse_pos, mouse_pressed):
+					self.seed_mode = "manual" if self.seed_mode == "auto" else "auto"
+					self.seed_input_active = self.seed_mode == "manual"
+					if self.seed_mode == "auto":
+						self.seed_text = ""
+					self._refresh_labels()
+				elif self.delay_button.is_clicked(mouse_pos, mouse_pressed):
+					self.delay_index = (self.delay_index + 1) % len(self.delay_options)
+					self._refresh_labels()
+				else:
+					self.seed_input_active = self.seed_mode == "manual" and self.seed_input_rect.collidepoint(mouse_pos)
+
+		return None
+
+	def draw(self) -> None:
+		draw_app_background(self.screen)
+		draw_panel(self.screen, self.content_rect, fill_color=(42, 53, 68), border_color=(106, 121, 141), radius=16)
+
+		title = self.title_font.render("Match Setup", True, UI_TEXT_PRIMARY)
+		self.screen.blit(title, title.get_rect(center=(self.screen_width // 2, self.content_rect.y - 34)))
+		subtitle = self.meta_font.render("Configure human-vs-bot or bot-vs-bot quantum play", True, UI_TEXT_MUTED)
+		self.screen.blit(subtitle, subtitle.get_rect(center=(self.screen_width // 2, self.content_rect.y - 10)))
+
+		for index, (label, button) in enumerate([
+			("White Side", self.white_button),
+			("Black Side", self.black_button),
+			("Seed Mode", self.seed_mode_button),
+			("Bot Delay", self.delay_button),
+		]):
+			label_surface = self.label_font.render(label, True, (177, 198, 224))
+			label_rect = label_surface.get_rect(x=self.content_rect.x + 50, y=self.content_rect.y + 52 + index * 88)
+			self.screen.blit(label_surface, label_rect)
+			button.draw(self.screen)
+
+		if self.seed_mode == "manual":
+			label_surface = self.label_font.render("Manual Seed", True, (177, 198, 224))
+			self.screen.blit(label_surface, (self.content_rect.x + 50, self.content_rect.y + 404))
+			draw_panel(
+				self.screen,
+				self.seed_input_rect,
+				fill_color=(52, 63, 80),
+				border_color=(146, 168, 196) if self.seed_input_active else (104, 121, 145),
+				radius=10,
+			)
+			seed_display = self.seed_text if self.seed_text else "Type digits..."
+			seed_color = UI_TEXT_PRIMARY if self.seed_text else UI_TEXT_MUTED
+			seed_surface = self.value_font.render(seed_display, True, seed_color)
+			self.screen.blit(seed_surface, seed_surface.get_rect(midleft=(self.seed_input_rect.x + 16, self.seed_input_rect.centery)))
+
+		for button in [self.back_button, self.start_button]:
+			button.draw(self.screen)
+
+		status_lines = [self.status_message]
+		line_y = self.content_rect.bottom - 86
+		for line in status_lines:
+			status_surface = self.meta_font.render(line, True, self.status_color)
+			self.screen.blit(status_surface, status_surface.get_rect(centerx=self.content_rect.centerx, y=line_y))
+			line_y += self.meta_font.get_linesize()
+
+	def resize(self, screen: pygame.Surface) -> None:
+		self.screen = screen
+		self.screen_width = screen.get_width()
+		self.screen_height = screen.get_height()
+
+		content_width = min(760, self.screen_width - 120)
+		content_height = min(610, self.screen_height - 180)
+		content_height = max(520, content_height)
+		self.content_rect = pygame.Rect(
+			(self.screen_width - content_width) // 2,
+			max(120, self.screen_height // 2 - content_height // 2 + 30),
+			content_width,
+			content_height,
+		)
+
+		self.back_button.rect.x = 34
+		self.back_button.rect.y = 26
+		self.start_button.rect.centerx = self.content_rect.centerx
+		self.start_button.rect.y = self.content_rect.bottom - 130
+
+		for index, button in enumerate([
+			self.white_button,
+			self.black_button,
+			self.seed_mode_button,
+			self.delay_button,
+		]):
+			button.rect.x = self.content_rect.right - button.rect.width - 48
+			button.rect.y = self.content_rect.y + 42 + index * 88
+
+		self.seed_input_rect = pygame.Rect(
+			self.content_rect.right - 320 - 48,
+			self.content_rect.y + 398,
+			320,
+			50,
+		)
 
 
 class PastRecordsScreen:
@@ -2051,15 +2262,29 @@ class GameScreen:
 class QuantumGameScreen:
 	"""Main gameplay screen driven by the quantum rules engine."""
 
-	def __init__(self, screen: pygame.Surface, settings: Optional[AppSettings] = None):
+	def __init__(
+		self,
+		screen: pygame.Surface,
+		settings: Optional[AppSettings] = None,
+		match_config: Optional[MatchConfig] = None,
+	):
 		from backend.quantum import QuantumChessEngine
 
 		self.screen = screen
 		self.screen_width = screen.get_width()
 		self.screen_height = screen.get_height()
 		self.settings = settings or AppSettings()
+		self.match_config = match_config or MatchConfig()
+		self.runner: Optional[SimulationRunner] = None
+		self.db = None
 
-		self.engine = QuantumChessEngine()
+		if self.match_config.mode == "human_vs_human":
+			self.engine = QuantumChessEngine()
+		else:
+			self.runner = SimulationRunner(self.match_config)
+			self.engine = self.runner.engine
+			self.db = get_database()
+
 		self.assets = get_asset_loader()
 		self.assets.load_board(self.settings.board_name)
 		self.assets.load_pieces(self.settings.piece_set)
@@ -2096,11 +2321,117 @@ class QuantumGameScreen:
 		self.split_first_target: Optional[Position] = None
 		self.merge_second_source: Optional[Position] = None
 
+		self.match_recorded = False
+		self.match_id: Optional[int] = None
+		self.next_bot_turn_at_ms = pygame.time.get_ticks() + self.match_config.bot_delay_ms
+
 		self.status_message = "Choose a move mode, then select a piece branch."
 		self.status_color = UI_TEXT_PRIMARY
 		self.event_lines: list[str] = []
+		if self._active_side_is_bot():
+			self.status_message = f"{self._player_label(self.engine.board.turn)} is thinking..."
+			self.status_color = (204, 220, 255)
 
 		self.resize(screen)
+
+	def _game_over(self) -> bool:
+		return self.runner.match_finished if self.runner else self.engine.board.winner is not None
+
+	def _active_side_is_bot(self) -> bool:
+		return bool(
+			self.runner
+			and self.runner.current_controller.agent_identity.kind == "bot"
+			and not self.runner.match_finished
+		)
+
+	def _allow_undo(self) -> bool:
+		return self.runner is None and self.engine.can_undo()
+
+	def _player_label(self, color: Color) -> str:
+		if self.runner:
+			summary = self.runner.summary_for(color)
+			return f"{summary.agent.name} ({color.value.capitalize()})"
+		if color == Color.WHITE:
+			return "Player 1 (White)"
+		return "Player 2 (Black)"
+
+	def _match_result(self):
+		return self.runner.result if self.runner else None
+
+	def _schedule_next_bot_turn(self, *, immediate: bool = False) -> None:
+		delay = 0 if immediate else self.match_config.bot_delay_ms
+		self.next_bot_turn_at_ms = pygame.time.get_ticks() + delay
+
+	def _set_result_feedback(self) -> None:
+		result = self._match_result()
+		if result is None:
+			return
+		if result.winner is None:
+			self.status_message = f"Draw: {result.result_type.replace('_', ' ')}."
+			self.status_color = (214, 214, 180)
+		else:
+			self.status_message = (
+				f"{self._player_label(result.winner)} won by "
+				f"{result.result_type.replace('_', ' ')}."
+			)
+			self.status_color = (255, 215, 110)
+
+	def _persist_runner_result_if_needed(self, *, aborted: bool = False) -> None:
+		if self.runner is None or self.match_recorded:
+			return
+		if aborted and not self.runner.match_finished:
+			if not self.engine.board.move_log:
+				return
+			result = self.runner.finalize_aborted()
+		else:
+			result = self.runner.result
+			if result is None:
+				return
+		self.match_id = self.db.record_quantum_match(result)
+		result.match_id = self.match_id
+		self.match_recorded = True
+		self._set_result_feedback()
+
+	def finalize_before_exit(self) -> None:
+		"""Persist unfinished tracked matches as aborted when leaving the screen."""
+		self._persist_runner_result_if_needed(aborted=True)
+
+	def _maybe_finalize_runner_state(self) -> None:
+		if self.runner is None:
+			return
+		self.runner.refresh_state()
+		if self.runner.match_finished:
+			self._persist_runner_result_if_needed()
+
+	def _commit_action(self, action: BotAction, *, decision=None):
+		outcome = self.runner.apply_action(action, decision=decision) if self.runner else apply_ai_action(self.engine, action)
+		if hasattr(outcome, "success"):
+			self._set_outcome_feedback(outcome)
+			if outcome.success:
+				self._clear_selection()
+				self.assets.play_sound("capture" if outcome.capture_succeeded else "move")
+				if self.runner:
+					self._persist_runner_result_if_needed()
+					if not self._game_over() and self._active_side_is_bot():
+						self._schedule_next_bot_turn()
+			return outcome
+
+		self._persist_runner_result_if_needed()
+		return outcome
+
+	def _perform_bot_turn(self) -> None:
+		if not self.runner or not self._active_side_is_bot() or self._game_over():
+			return
+		legal_actions = self.runner.available_actions()
+		if not legal_actions:
+			self._maybe_finalize_runner_state()
+			return
+		decision = self.runner.current_controller.choose_action(self.engine, legal_actions)
+		self._commit_action(decision.action, decision=decision)
+		if not self._game_over() and self._active_side_is_bot():
+			self.status_message = f"{self._player_label(self.engine.board.turn)} is thinking..."
+			self.status_color = (204, 220, 255)
+			self._schedule_next_bot_turn()
 
 	def _clear_selection(self) -> None:
 		self.selected_piece_id = None
@@ -2162,11 +2493,15 @@ class QuantumGameScreen:
 			self.status_color = UI_TEXT_PRIMARY
 			return
 
-		outcome = self.engine.apply_regular_action(self.selected_piece_id, self.selected_source, square)
-		self._set_outcome_feedback(outcome)
-		if outcome.success:
-			self._clear_selection()
-			self.assets.play_sound("capture" if outcome.capture_succeeded else "move")
+		regular = self.engine.legal_regular_targets(self.selected_piece_id, self.selected_source)
+		action = BotAction(
+			action_kind=ActionKind.REGULAR,
+			piece_id=self.selected_piece_id,
+			source=self.selected_source,
+			target=square,
+			is_capture=square in regular["captures"],
+		)
+		self._commit_action(action)
 
 	def _handle_split_click(self, square: Position) -> None:
 		if self.selected_piece_id is None or self.selected_source is None:
@@ -2237,16 +2572,14 @@ class QuantumGameScreen:
 			self.status_color = (255, 135, 135)
 			return
 
-		outcome = self.engine.split_move(
-			self.selected_piece_id,
-			self.selected_source,
-			self.split_first_target,
-			square,
+		action = BotAction(
+			action_kind=ActionKind.SPLIT,
+			piece_id=self.selected_piece_id,
+			source=self.selected_source,
+			target=self.split_first_target,
+			secondary=square,
 		)
-		self._set_outcome_feedback(outcome)
-		if outcome.success:
-			self._clear_selection()
-			self.assets.play_sound("move")
+		self._commit_action(action)
 
 	def _handle_merge_click(self, square: Position) -> None:
 		if self.selected_piece_id is None or self.selected_source is None:
@@ -2297,19 +2630,21 @@ class QuantumGameScreen:
 			self.status_color = (255, 135, 135)
 			return
 
-		outcome = self.engine.merge_move(
-			self.selected_piece_id,
-			self.selected_source,
-			self.merge_second_source,
-			square,
+		action = BotAction(
+			action_kind=ActionKind.MERGE,
+			piece_id=self.selected_piece_id,
+			source=self.selected_source,
+			target=square,
+			secondary=self.merge_second_source,
 		)
-		self._set_outcome_feedback(outcome)
-		if outcome.success:
-			self._clear_selection()
-			self.assets.play_sound("move")
+		self._commit_action(action)
 
 	def _handle_board_click(self, square: Position) -> None:
-		if self.engine.board.winner is not None:
+		if self._game_over():
+			return
+		if self._active_side_is_bot():
+			self.status_message = f"{self._player_label(self.engine.board.turn)} is thinking..."
+			self.status_color = (204, 220, 255)
 			return
 		if self.mode == "regular":
 			self._handle_regular_click(square)
@@ -2319,14 +2654,16 @@ class QuantumGameScreen:
 			self._handle_merge_click(square)
 
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
+		self._maybe_finalize_runner_state()
 		mouse_pos = pygame.mouse.get_pos()
-		game_over = self.engine.board.winner is not None
+		game_over = self._game_over()
+		bot_turn = self._active_side_is_bot()
 
 		for button in self.mode_buttons.values():
-			button.disabled = game_over
+			button.disabled = game_over or bot_turn
 			button.update(mouse_pos)
 		self.undo_button.update(mouse_pos)
-		self.undo_button.disabled = game_over or not self.engine.can_undo()
+		self.undo_button.disabled = game_over or bot_turn or not self._allow_undo()
 
 		for event in events:
 			if event.type == pygame.KEYDOWN:
@@ -2336,7 +2673,7 @@ class QuantumGameScreen:
 					if event.key in (pygame.K_RETURN, pygame.K_n):
 						return "new_game"
 					continue
-				if event.key in (pygame.K_u, pygame.K_z) and self.engine.can_undo():
+				if event.key in (pygame.K_u, pygame.K_z) and self._allow_undo():
 					self.engine.undo_move()
 					self._clear_selection()
 					self.status_message = "Undid last move."
@@ -2357,7 +2694,7 @@ class QuantumGameScreen:
 						self._set_mode(mode_name)
 						return None
 
-				if self.undo_button.rect.collidepoint(event.pos) and self.engine.can_undo():
+				if self.undo_button.rect.collidepoint(event.pos) and self._allow_undo():
 					self.engine.undo_move()
 					self._clear_selection()
 					self.status_message = "Undid last move."
@@ -2372,13 +2709,22 @@ class QuantumGameScreen:
 					row = board_y // self.square_size
 					self._handle_board_click(Position(row, col))
 
+		if not game_over and bot_turn and pygame.time.get_ticks() >= self.next_bot_turn_at_ms:
+			self._perform_bot_turn()
+
 		return None
 
 	def _draw_header(self) -> None:
 		title_surface = self.title_font.render("QUANTUM CHESS", True, UI_TEXT_PRIMARY)
 		self.screen.blit(title_surface, title_surface.get_rect(centerx=self.screen_width // 2, top=16))
 
-		subtitle = "Quantum Rules • 1:Regular  2:Split  3:Merge"
+		if self.runner:
+			subtitle = (
+				f"{self._player_label(Color.WHITE)} vs {self._player_label(Color.BLACK)}"
+				" • 1:Regular  2:Split  3:Merge"
+			)
+		else:
+			subtitle = "Quantum Rules • 1:Regular  2:Split  3:Merge"
 		subtitle_surface = self.small_font.render(subtitle, True, UI_TEXT_MUTED)
 		self.screen.blit(subtitle_surface, subtitle_surface.get_rect(centerx=self.screen_width // 2, top=50))
 
@@ -2591,6 +2937,8 @@ class QuantumGameScreen:
 
 	def _legal_source_squares_for_mode(self) -> set[Position]:
 		"""Return source squares that have at least one legal action for the active mode."""
+		if self._active_side_is_bot() or self._game_over():
+			return set()
 		legal_sources: set[Position] = set()
 		for piece in self.engine.board.pieces.values():
 			if piece.color != self.engine.board.turn or piece.is_eliminated():
@@ -2661,6 +3009,8 @@ class QuantumGameScreen:
 					self._draw_probability_badge(x, y, probability)
 
 	def _draw_mode_highlights(self) -> None:
+		if self._active_side_is_bot() or self._game_over():
+			return
 		if self.selected_source:
 			self._highlight_square(self.selected_source, (255, 233, 121, 110))
 
@@ -2738,7 +3088,7 @@ class QuantumGameScreen:
 			selected_value = f"{self.selected_piece_id}@{self.selected_source.to_algebraic()}"
 
 		rows: list[tuple[str, str, tuple[int, int, int]]] = [
-			("Turn", self.engine.board.turn.value.capitalize(), UI_TEXT_PRIMARY),
+			("Turn", self._player_label(self.engine.board.turn), UI_TEXT_PRIMARY),
 			("Mode", self.mode.capitalize(), UI_TEXT_MUTED),
 			("Move", str(self.engine.board.move_number), UI_TEXT_MUTED),
 			("Kings", f"W {white_king_probability:.3f} | B {black_king_probability:.3f}", (194, 208, 229)),
@@ -2772,11 +3122,18 @@ class QuantumGameScreen:
 			(panel_rect.right - 12, separator_y),
 			1,
 		)
-		hint_message = self._clip_text_to_width(
-			"1/2/3 Mode  •  U/Z Undo  •  Esc Menu",
-			self.tiny_font,
-			panel_rect.width - 28,
-		)
+		if self._active_side_is_bot():
+			hint_message = self._clip_text_to_width(
+				"Bot turn in progress  •  Esc Menu",
+				self.tiny_font,
+				panel_rect.width - 28,
+			)
+		else:
+			hint_message = self._clip_text_to_width(
+				"1/2/3 Mode  •  U/Z Undo  •  Esc Menu",
+				self.tiny_font,
+				panel_rect.width - 28,
+			)
 		hint_text = self.tiny_font.render(hint_message, True, (168, 189, 214))
 		self.screen.blit(hint_text, (panel_rect.x + 14, separator_y + 10))
 
@@ -2871,6 +3228,14 @@ class QuantumGameScreen:
 
 	def _winner_popup_message(self) -> Optional[str]:
 		"""Return centered winner text once the game has ended."""
+		result = self._match_result()
+		if result is not None:
+			if result.winner is None:
+				return f"Draw by {result.result_type.replace('_', ' ')}"
+			return (
+				f"{self._player_label(result.winner)} won by "
+				f"{result.result_type.replace('_', ' ')}"
+			)
 		if self.engine.board.winner == Color.WHITE:
 			return "Player 1 (White) won"
 		if self.engine.board.winner == Color.BLACK:
@@ -2887,8 +3252,8 @@ class QuantumGameScreen:
 		overlay.fill((8, 12, 20, 170))
 		self.screen.blit(overlay, (0, 0))
 
-		dialog_width = min(520, self.screen_width - 56)
-		dialog_height = 190
+		dialog_width = min(620, self.screen_width - 56)
+		dialog_height = 320 if self._match_result() is not None else 190
 		dialog_rect = pygame.Rect(
 			(self.screen_width - dialog_width) // 2,
 			(self.screen_height - dialog_height) // 2,
@@ -2909,12 +3274,52 @@ class QuantumGameScreen:
 			title_surface.get_rect(centerx=dialog_rect.centerx, top=dialog_rect.y + 22),
 		)
 
-		winner_color = (244, 221, 164) if self.engine.board.winner == Color.WHITE else (198, 208, 224)
+		result = self._match_result()
+		if result is not None and result.winner is None:
+			winner_color = (224, 216, 176)
+		elif result is not None and result.winner == Color.WHITE:
+			winner_color = (244, 221, 164)
+		elif result is not None and result.winner == Color.BLACK:
+			winner_color = (198, 208, 224)
+		else:
+			winner_color = (244, 221, 164) if self.engine.board.winner == Color.WHITE else (198, 208, 224)
 		message_surface = self.font.render(message, True, winner_color)
 		self.screen.blit(
 			message_surface,
-			message_surface.get_rect(center=dialog_rect.center),
+			message_surface.get_rect(centerx=dialog_rect.centerx, top=dialog_rect.y + 78),
 		)
+
+		if result is not None:
+			lines = [
+				f"Seed {result.seed} • {result.mode} • {result.full_moves} full moves",
+				(
+					f"White {result.white_summary.agent.name}: "
+					f"{result.white_summary.actions_total} actions, "
+					f"{result.white_summary.capture_successes}/{result.white_summary.capture_attempts} captures, "
+					f"{result.white_summary.average_decision_time_ms:.2f} ms avg"
+				),
+				(
+					f"Black {result.black_summary.agent.name}: "
+					f"{result.black_summary.actions_total} actions, "
+					f"{result.black_summary.capture_successes}/{result.black_summary.capture_attempts} captures, "
+					f"{result.black_summary.average_decision_time_ms:.2f} ms avg"
+				),
+				(
+					f"Avg legal actions W/B: {result.white_summary.average_legal_actions:.2f} / "
+					f"{result.black_summary.average_legal_actions:.2f}"
+				),
+				(
+					f"Avg live branches W/B: {result.white_summary.average_live_branches:.2f} / "
+					f"{result.black_summary.average_live_branches:.2f}"
+				),
+			]
+			line_y = dialog_rect.y + 124
+			max_width = dialog_rect.width - 40
+			for line in lines:
+				for wrapped_line in self._wrap_text(line, self.tiny_font, max_width, max_lines=2):
+					line_surface = self.tiny_font.render(wrapped_line, True, (198, 211, 230))
+					self.screen.blit(line_surface, line_surface.get_rect(centerx=dialog_rect.centerx, y=line_y))
+					line_y += self.tiny_font.get_linesize() + 4
 
 		hint_surface = self.tiny_font.render("N/Enter: New Game  •  Esc: Menu", True, (174, 190, 213))
 		self.screen.blit(
@@ -3052,6 +3457,7 @@ def run_pygame_app() -> None:
 	current_screen = 'menu'
 	menu = MainMenu(screen)
 	settings_screen = None
+	setup_screen = None
 	game = None
 	past_records_screen = None
 	replay_screen = None
@@ -3061,6 +3467,8 @@ def run_pygame_app() -> None:
 		nonlocal screen
 		if current_screen == 'menu' and menu:
 			menu.resize(screen)
+		elif current_screen == 'setup' and setup_screen:
+			setup_screen.resize(screen)
 		elif current_screen == 'settings' and settings_screen:
 			settings_screen.resize(screen)
 		elif current_screen == 'game' and game:
@@ -3084,6 +3492,8 @@ def run_pygame_app() -> None:
 		
 		for event in events:
 			if event.type == pygame.QUIT:
+				if current_screen == 'game' and game:
+					game.finalize_before_exit()
 				running = False
 			elif event.type == pygame.KEYDOWN:
 				# F11 to toggle fullscreen
@@ -3118,8 +3528,8 @@ def run_pygame_app() -> None:
 		if current_screen == 'menu':
 			action = menu.handle_events(events)
 			if action == 'new_game':
-				current_screen = 'game'
-				game = QuantumGameScreen(screen, app_settings)  # Create new quantum game
+				current_screen = 'setup'
+				setup_screen = GameSetupScreen(screen, app_settings)
 			elif action == 'past_records':
 				current_screen = 'past_records'
 				past_records_screen = PastRecordsScreen(screen)
@@ -3129,6 +3539,19 @@ def run_pygame_app() -> None:
 			elif action == 'quit':
 				running = False
 			menu.draw()
+
+		elif current_screen == 'setup':
+			if setup_screen:
+				action = setup_screen.handle_events(events)
+				if action == 'menu':
+					current_screen = 'menu'
+					setup_screen = None
+				elif isinstance(action, MatchConfig):
+					current_screen = 'game'
+					game = QuantumGameScreen(screen, app_settings, action)
+					setup_screen = None
+				if setup_screen:
+					setup_screen.draw()
 
 		elif current_screen == 'settings':
 			if settings_screen:
@@ -3169,10 +3592,13 @@ def run_pygame_app() -> None:
 			if game:
 				action = game.handle_events(events)
 				if action == 'menu':
+					game.finalize_before_exit()
 					current_screen = 'menu'
 					game = None  # Clear game state
 				elif action == 'new_game':
-					game = QuantumGameScreen(screen, app_settings)  # Start a new quantum game
+					current_screen = 'setup'
+					setup_screen = GameSetupScreen(screen, app_settings)
+					game = None
 				
 				if game:  # Only draw if game still exists
 					game.draw()

@@ -171,6 +171,10 @@ def show_database_stats():
 	print(f"Saved Games: {stats['saved_games']}")
 	print(f"Players: {stats['players']}")
 	print(f"Total Moves Recorded: {stats['total_moves']}")
+	if 'quantum_matches' in stats:
+		print(f"Quantum Matches: {stats['quantum_matches']}")
+	if 'quantum_bots' in stats:
+		print(f"Tracked Bots: {stats['quantum_bots']}")
 	print()
 
 
@@ -200,6 +204,84 @@ def show_saved_games():
 		print(f"  {desc}")
 		print(f"  Last updated: {updated}")
 		print()
+
+
+def show_bot_stats(agent_name: str = None):
+	"""Display derived quantum bot statistics."""
+	db = get_database()
+	bots = db.get_quantum_bot_stats(agent_name)
+
+	if agent_name:
+		print_section_header(f"BOT STATS FOR {agent_name.upper()}")
+	else:
+		print_section_header("QUANTUM BOT STATISTICS")
+
+	if not bots:
+		print(f"No bot statistics found{' for ' + agent_name if agent_name else ''}.\n")
+		return
+
+	for stats in bots:
+		matches = stats['matches_played']
+		wins = stats['matches_won']
+		losses = stats['matches_lost']
+		draws = stats['matches_drawn']
+		win_rate = (wins / matches * 100.0) if matches else 0.0
+		capture_rate = (
+			stats['capture_successes'] / stats['capture_attempts'] * 100.0
+			if stats['capture_attempts']
+			else 0.0
+		)
+
+		print(f"{stats['agent_name']} ({stats['strategy_name']} {stats['version']})")
+		print(f"  Matches: {matches} | Won: {wins} | Lost: {losses} | Drawn: {draws}")
+		print(f"  Win Rate: {win_rate:.1f}% | Avg Full Moves: {stats['average_full_moves']:.2f}")
+		print(f"  Actions: {stats['actions_total']} | Promotions: {stats['promotions']}")
+		print(
+			f"  Capture Success: {stats['capture_successes']}/{stats['capture_attempts']} "
+			f"({capture_rate:.1f}%)"
+		)
+		print(
+			f"  Avg Legal Actions: {stats['average_legal_actions']:.2f} | "
+			f"Avg Live Branches: {stats['average_live_branches']:.2f}"
+		)
+		print(
+			f"  Avg Material: {stats['average_expected_material']:.2f} | "
+			f"Avg King Existence: {stats['average_king_existence']:.2f}"
+		)
+		print(
+			f"  Avg Decision Time: {stats['average_decision_time_ms']:.2f} ms | "
+			f"Material Swing: {stats['average_expected_material_swing']:.2f}"
+		)
+		print(
+			f"  King Probability Swing: {stats['average_king_probability_swing']:.2f}"
+		)
+		print()
+
+
+def show_bot_leaderboard(limit: int = 10):
+	"""Display the top quantum bots by wins."""
+	db = get_database()
+	bots = db.get_quantum_bot_leaderboard(limit)
+
+	print_section_header(f"TOP {limit} QUANTUM BOTS")
+
+	if not bots:
+		print("No bot statistics found.\n")
+		return
+
+	print(f"{'Rank':<6} {'Bot':<24} {'Wins':<8} {'Matches':<9} {'Win Rate':<10}")
+	print("-" * 70)
+
+	for index, stats in enumerate(bots, 1):
+		matches = stats['matches_played']
+		win_rate = (stats['matches_won'] / matches * 100.0) if matches else 0.0
+		bot_name = f"{stats['agent_name']} ({stats['strategy_name']})".strip()
+		print(
+			f"{index:<6} {bot_name:<24} {stats['matches_won']:<8} "
+			f"{matches:<9} {win_rate:>6.1f}%"
+		)
+
+	print()
 
 
 def print_usage():

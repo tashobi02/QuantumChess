@@ -42,6 +42,32 @@ def run_all_tests():
 		import traceback
 		traceback.print_exc()
 		all_passed = False
+
+	# Run AI simulation tests
+	print("\n🤖 Running AI Simulation Tests...")
+	print("-" * 70)
+	try:
+		from tests.test_ai_simulation import run_all_tests as run_ai_tests
+		if not run_ai_tests():
+			all_passed = False
+	except Exception as e:
+		print(f"❌ AI simulation tests failed: {e}")
+		import traceback
+		traceback.print_exc()
+		all_passed = False
+
+	# Run quantum database tests
+	print("\n🗃️ Running Quantum Database Tests...")
+	print("-" * 70)
+	try:
+		from tests.test_quantum_database import run_all_tests as run_quantum_db_tests
+		if not run_quantum_db_tests():
+			all_passed = False
+	except Exception as e:
+		print(f"❌ Quantum database tests failed: {e}")
+		import traceback
+		traceback.print_exc()
+		all_passed = False
 	
 	# Final summary
 	print("\n" + "="*70)
@@ -58,7 +84,7 @@ def run_specific_test(test_name: str):
 	"""Run a specific test module.
 	
 	Args:
-		test_name: Name of test module ('database', 'assets')
+		test_name: Name of test module ('database', 'assets', 'ai', 'quantumdb')
 	"""
 	test_name = test_name.lower()
 	
@@ -74,10 +100,22 @@ def run_specific_test(test_name: str):
 		from tests.test_assets import test_assets
 		test_assets()
 		return True
+
+	elif test_name == 'ai':
+		print("\n🤖 Running AI Simulation Tests...")
+		print("-" * 70)
+		from tests.test_ai_simulation import run_all_tests
+		return run_all_tests()
+
+	elif test_name in {'quantumdb', 'quantum_database', 'qdb'}:
+		print("\n🗃️ Running Quantum Database Tests...")
+		print("-" * 70)
+		from tests.test_quantum_database import run_all_tests
+		return run_all_tests()
 	
 	else:
 		print(f"Unknown test module: {test_name}")
-		print("Available tests: database, assets")
+		print("Available tests: database, assets, ai, quantumdb")
 		return False
 
 
@@ -88,9 +126,13 @@ def print_usage():
 	print("  python -m tests.run_tests              # Run all tests")
 	print("  python -m tests.run_tests database     # Run database tests")
 	print("  python -m tests.run_tests assets       # Run asset tests")
+	print("  python -m tests.run_tests ai           # Run AI simulation tests")
+	print("  python -m tests.run_tests quantumdb    # Run quantum database tests")
 	print("\nOr run individual test files:")
 	print("  python -m tests.test_database")
 	print("  python -m tests.test_assets")
+	print("  python -m tests.test_ai_simulation")
+	print("  python -m tests.test_quantum_database")
 	print()
 
 
