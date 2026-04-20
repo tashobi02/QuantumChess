@@ -707,7 +707,11 @@ class QuantumChessEngine:
                 )
                 promoted_piece_id = None
             else:
-                self._apply_branch_relocation(attacker, source, target, events)
+                try:
+                    self._apply_branch_relocation(attacker, source, target, events)
+                except QuantumRuleError as exc:
+                    self.undo_move()
+                    return MoveOutcome(False, str(exc))
                 promoted_piece_id = self._auto_promote_if_needed(attacker.piece_id, events)
 
             self._complete_turn(
@@ -732,7 +736,11 @@ class QuantumChessEngine:
             "defender branch removed by successful capture",
             events,
         )
-        self._apply_branch_relocation(attacker, source, target, events)
+        try:
+            self._apply_branch_relocation(attacker, source, target, events)
+        except QuantumRuleError as exc:
+            self.undo_move()
+            return MoveOutcome(False, str(exc))
         promoted_piece_id = self._auto_promote_if_needed(attacker.piece_id, events)
 
         self._complete_turn(

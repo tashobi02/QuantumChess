@@ -5,7 +5,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from backend.ai import MatchConfig, SimulationRunner, build_controller, enumerate_legal_actions
+from backend.ai import (
+	MatchConfig,
+	SimulationRunner,
+	automated_controller_keys,
+	build_controller,
+	enumerate_legal_actions,
+)
 from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
 from backend.state import Color, PieceType, Position
@@ -227,6 +233,45 @@ def test_heuristic_bot_prefers_promotion() -> None:
 	assert decision.action.target == Position.from_algebraic("a8")
 
 
+def test_automated_controller_catalog_includes_heuristic_v2() -> None:
+	keys = automated_controller_keys()
+	assert "heuristic_v2" in keys
+
+
+def test_heuristic_v2_prefers_promotion() -> None:
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk")
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "a7", piece_id="wp")
+	engine = QuantumChessEngine(board)
+	controller = build_controller("heuristic_v2", Color.WHITE, seed=5, move_time_limit_ms=200)
+	actions = enumerate_legal_actions(engine)
+
+	decision = controller.choose_action(engine, actions)
+	assert decision.action.piece_id == "wp"
+	assert decision.action.target == Position.from_algebraic("a8")
+
+
+def test_automated_controller_catalog_includes_mcts_v1() -> None:
+	keys = automated_controller_keys()
+	assert "mcts_v1" in keys
+
+
+def test_mcts_v1_prefers_promotion() -> None:
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk")
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "a7", piece_id="wp")
+	engine = QuantumChessEngine(board)
+	controller = build_controller("mcts_v1", Color.WHITE, seed=5, move_time_limit_ms=280)
+	actions = enumerate_legal_actions(engine)
+
+	decision = controller.choose_action(engine, actions)
+	assert decision.action.piece_id == "wp"
+	assert decision.action.target == Position.from_algebraic("a8")
+	assert decision.diagnostics.get("progressive_widening") is True
+
+
 def run_all_tests():
 	"""Run the AI simulation tests."""
 	test_enumerator_includes_castling_split_castling_and_merge()
@@ -235,6 +280,10 @@ def run_all_tests():
 	test_simulation_runner_detects_no_legal_actions()
 	test_illegal_bot_actions_are_converted_into_losses()
 	test_heuristic_bot_prefers_promotion()
+	test_automated_controller_catalog_includes_heuristic_v2()
+	test_heuristic_v2_prefers_promotion()
+	test_automated_controller_catalog_includes_mcts_v1()
+	test_mcts_v1_prefers_promotion()
 	return True
 
 
