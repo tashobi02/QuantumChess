@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Optional
 
 from backend.ai.models import ActionKind, BotAction
@@ -44,6 +45,8 @@ def enumerate_legal_actions(
     engine: QuantumChessEngine,
     *,
     color: Optional[Color] = None,
+    deadline_at_monotonic: Optional[float] = None,
+    max_actions: Optional[int] = None,
 ) -> list[BotAction]:
     """Enumerate every currently legal regular, split, and merge action."""
     target_color = color or engine.board.turn
@@ -52,16 +55,29 @@ def enumerate_legal_actions(
     split_keys: set[tuple[str, str, str]] = set()
     merge_keys: set[tuple[str, str, str, str]] = set()
 
+    def _stop_requested() -> bool:
+        if max_actions is not None and len(actions) >= max_actions:
+            return True
+        if deadline_at_monotonic is not None and time.perf_counter() >= deadline_at_monotonic:
+            return True
+        return False
+
     for piece in probe_engine.board.pieces.values():
+        if _stop_requested():
+            break
         if piece.color != target_color or piece.is_eliminated():
             continue
 
         for source, probability in piece.branches.items():
+            if _stop_requested():
+                break
             if probability <= EPSILON:
                 continue
 
             regular_targets = probe_engine.legal_regular_targets(piece.piece_id, source)
             for target in regular_targets["moves"]:
+                if _stop_requested():
+                    break
                 actions.append(
                     BotAction(
                         action_kind=ActionKind.REGULAR,
@@ -72,6 +88,8 @@ def enumerate_legal_actions(
                     )
                 )
             for target in regular_targets["captures"]:
+                if _stop_requested():
+                    break
                 actions.append(
                     BotAction(
                         action_kind=ActionKind.REGULAR,
@@ -84,12 +102,16 @@ def enumerate_legal_actions(
 
             first_targets = probe_engine.legal_split_targets(piece.piece_id, source)
             for first_target in first_targets:
+                if _stop_requested():
+                    break
                 second_targets = probe_engine.legal_split_second_targets(
                     piece.piece_id,
                     source,
                     first_target,
                 )
                 for second_target in second_targets:
+                    if _stop_requested():
+                        break
                     pair = sorted(
                         [first_target.to_algebraic(), second_target.to_algebraic()]
                     )
@@ -109,6 +131,8 @@ def enumerate_legal_actions(
 
             second_sources = probe_engine.legal_merge_second_sources(piece.piece_id, source)
             for second_source in second_sources:
+                if _stop_requested():
+                    break
                 ordered_sources = sorted(
                     [source.to_algebraic(), second_source.to_algebraic()]
                 )
@@ -118,6 +142,8 @@ def enumerate_legal_actions(
                     second_source,
                 )
                 for target in merge_targets:
+                    if _stop_requested():
+                        break
                     dedupe_key = (
                         piece.piece_id,
                         ordered_sources[0],
@@ -137,7 +163,12 @@ def enumerate_legal_actions(
                         )
                     )
 
+            if _stop_requested():
+                break
+
     actions.sort(key=action_sort_key)
+    if max_actions is not None and len(actions) > max_actions:
+        return actions[:max_actions]
     return actions
 
 

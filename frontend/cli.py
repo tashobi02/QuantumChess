@@ -33,6 +33,12 @@ def _build_parser() -> argparse.ArgumentParser:
 	botmatch_parser.add_argument("--black", choices=automated_controller_keys(), default="random_v1", help="Black bot")
 	botmatch_parser.add_argument("--seed", type=int, default=None, help="Optional deterministic seed")
 	botmatch_parser.add_argument("--max-full-moves", type=int, default=200, help="Maximum completed full moves")
+	botmatch_parser.add_argument(
+		"--move-time-limit-ms",
+		type=int,
+		default=None,
+		help="Maximum think time per move in milliseconds (generation + decision)",
+	)
 
 	simulate_parser = subparsers.add_parser("simulate", help="Run and store one or more quantum bot-vs-bot matches")
 	simulate_parser.add_argument("--white", choices=automated_controller_keys(), default="heuristic_v1", help="White bot")
@@ -40,6 +46,12 @@ def _build_parser() -> argparse.ArgumentParser:
 	simulate_parser.add_argument("--games", type=int, default=1, help="Number of matches to run")
 	simulate_parser.add_argument("--seed", type=int, default=None, help="Optional deterministic batch seed")
 	simulate_parser.add_argument("--max-full-moves", type=int, default=200, help="Maximum completed full moves")
+	simulate_parser.add_argument(
+		"--move-time-limit-ms",
+		type=int,
+		default=None,
+		help="Maximum think time per move in milliseconds (generation + decision)",
+	)
 
 	botstats_parser = subparsers.add_parser("botstats", help="Show stored quantum bot statistics")
 	botstats_parser.add_argument("bot", nargs="?", default=None, help="Specific bot name (optional)")
@@ -130,13 +142,20 @@ def _print_batch_report(results: list) -> None:
 	print()
 
 
-def _run_quantum_match(white: str, black: str, seed: Optional[int], max_full_moves: int):
+def _run_quantum_match(
+	white: str,
+	black: str,
+	seed: Optional[int],
+	max_full_moves: int,
+	move_time_limit_ms: Optional[int],
+):
 	"""Run, persist, and return one bot-vs-bot match."""
 	config = MatchConfig(
 		white_controller_key=white,
 		black_controller_key=black,
 		seed=seed,
 		max_full_moves=max_full_moves,
+		move_time_limit_ms=move_time_limit_ms,
 		notes="CLI simulation",
 	)
 	runner = SimulationRunner(config)
@@ -163,7 +182,13 @@ def run_cli(argv: Optional[list[str]] = None) -> None:
 	elif args.command == "leaderboard":
 		db_viewer.show_leaderboard(args.limit)
 	elif args.command == "botmatch":
-		result = _run_quantum_match(args.white, args.black, args.seed, args.max_full_moves)
+		result = _run_quantum_match(
+			args.white,
+			args.black,
+			args.seed,
+			args.max_full_moves,
+			args.move_time_limit_ms,
+		)
 		_print_single_match_report(result)
 	elif args.command == "simulate":
 		total_games = max(1, args.games)
@@ -171,7 +196,15 @@ def run_cli(argv: Optional[list[str]] = None) -> None:
 		results = []
 		for _ in range(total_games):
 			match_seed = args.seed if total_games == 1 else seed_source.randrange(2**32)
-			results.append(_run_quantum_match(args.white, args.black, match_seed, args.max_full_moves))
+			results.append(
+				_run_quantum_match(
+					args.white,
+					args.black,
+					match_seed,
+					args.max_full_moves,
+					args.move_time_limit_ms,
+				)
+			)
 		if total_games == 1:
 			_print_single_match_report(results[0])
 		else:

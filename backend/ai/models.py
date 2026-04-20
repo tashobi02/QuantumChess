@@ -89,7 +89,13 @@ class Controller(Protocol):
     color: Color
     agent_identity: AgentIdentity
 
-    def choose_action(self, engine: Any, legal_actions: list[BotAction]) -> BotDecision:
+    def choose_action(
+        self,
+        engine: Any,
+        legal_actions: list[BotAction],
+        *,
+        deadline_at_monotonic: Optional[float] = None,
+    ) -> BotDecision:
         """Pick one action from the supplied legal action list."""
 
 
@@ -104,6 +110,7 @@ class MatchConfig:
     seed: Optional[int] = None
     max_full_moves: int = 200
     bot_delay_ms: int = 250
+    move_time_limit_ms: Optional[int] = None
     notes: Optional[str] = None
 
     @property

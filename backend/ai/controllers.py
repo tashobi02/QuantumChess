@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from backend.ai.actions import apply_action, enumerate_legal_actions
+from backend.ai.actions import apply_action
 from backend.ai.evaluation import (
     expected_capture_value,
     live_branch_count,
@@ -36,7 +36,13 @@ class HumanController:
     color: Color
     agent_identity: AgentIdentity
 
-    def choose_action(self, engine: QuantumChessEngine, legal_actions: list[BotAction]) -> BotDecision:
+    def choose_action(
+        self,
+        engine: QuantumChessEngine,
+        legal_actions: list[BotAction],
+        *,
+        deadline_at_monotonic: Optional[float] = None,
+    ) -> BotDecision:
         raise RuntimeError("Human controllers do not choose actions automatically.")
 
 
@@ -47,11 +53,18 @@ class RandomBotController:
     color: Color
     agent_identity: AgentIdentity
     seed: Optional[int] = None
+    max_move_time_ms: Optional[int] = None
 
     def __post_init__(self) -> None:
         self._rng = random.Random(self.seed)
 
-    def choose_action(self, engine: QuantumChessEngine, legal_actions: list[BotAction]) -> BotDecision:
+    def choose_action(
+        self,
+        engine: QuantumChessEngine,
+        legal_actions: list[BotAction],
+        *,
+        deadline_at_monotonic: Optional[float] = None,
+    ) -> BotDecision:
         start = time.perf_counter()
         action = self._rng.choice(list(legal_actions))
         return BotDecision(
@@ -69,15 +82,29 @@ class HeuristicBotController:
     color: Color
     agent_identity: AgentIdentity
     seed: Optional[int] = None
+    max_move_time_ms: Optional[int] = None
 
     def __post_init__(self) -> None:
         self._rng = random.Random(self.seed)
 
-    def choose_action(self, engine: QuantumChessEngine, legal_actions: list[BotAction]) -> BotDecision:
+    def choose_action(
+        self,
+        engine: QuantumChessEngine,
+        legal_actions: list[BotAction],
+        *,
+        deadline_at_monotonic: Optional[float] = None,
+    ) -> BotDecision:
         start = time.perf_counter()
+        deadline = deadline_at_monotonic
+        if deadline is None and self.max_move_time_ms is not None and self.max_move_time_ms > 0:
+            deadline = start + (self.max_move_time_ms / 1000.0)
+
         scored_actions: list[tuple[float, BotAction]] = []
 
         for action in legal_actions:
+            if deadline is not None and time.perf_counter() >= deadline and scored_actions:
+                break
+
             eval_seed = self._rng.randrange(2**32)
             probe_engine = QuantumChessEngine(
                 board=engine.board.copy(),
@@ -92,11 +119,23 @@ class HeuristicBotController:
             if outcome.promoted_piece_id:
                 score += 9.0
             score -= 0.5 * live_branch_count(probe_engine.board, self.color)
-            score += self._rng.uniform(-0.25, 0.25)
             scored_actions.append((score, action))
 
+            if deadline is not None and time.perf_counter() >= deadline and scored_actions:
+                break
+
         if not scored_actions:
-            raise RuntimeError("Heuristic bot could not score any legal actions.")
+            chosen_action = legal_actions[0]
+            return BotDecision(
+                action=chosen_action,
+                chosen_score=None,
+                candidate_count=len(legal_actions),
+                decision_time_ms=(time.perf_counter() - start) * 1000.0,
+                diagnostics={
+                    "timeout_fallback": True,
+                    "opponent": opponent_color(self.color).value,
+                },
+            )
 
         scored_actions.sort(key=lambda item: (item[0], item[1].short_label()))
         chosen_score, chosen_action = scored_actions[-1]
@@ -107,6 +146,7 @@ class HeuristicBotController:
             decision_time_ms=(time.perf_counter() - start) * 1000.0,
             diagnostics={
                 "top_score": chosen_score,
+                "evaluated_candidates": len(scored_actions),
                 "opponent": opponent_color(self.color).value,
             },
         )
@@ -143,6 +183,7 @@ def build_controller(
     color: Color,
     *,
     seed: Optional[int] = None,
+    move_time_limit_ms: Optional[int] = None,
     human_name: Optional[str] = None,
 ) -> Controller:
     """Instantiate a controller from the shared catalog."""
@@ -161,12 +202,25 @@ def build_controller(
         kind="bot",
         strategy_name=definition.strategy_name,
         version=definition.version,
-        config_json={"seeded": seed is not None},
+        config_json={
+            "seeded": seed is not None,
+            "move_time_limit_ms": move_time_limit_ms,
+        },
     )
     if key == "random_v1":
-        return RandomBotController(color=color, agent_identity=agent_identity, seed=seed)
+        return RandomBotController(
+            color=color,
+            agent_identity=agent_identity,
+            seed=seed,
+            max_move_time_ms=move_time_limit_ms,
+        )
     if key == "heuristic_v1":
-        return HeuristicBotController(color=color, agent_identity=agent_identity, seed=seed)
+        return HeuristicBotController(
+            color=color,
+            agent_identity=agent_identity,
+            seed=seed,
+            max_move_time_ms=move_time_limit_ms,
+        )
     raise KeyError(f"Unknown controller key: {key}")
 
 

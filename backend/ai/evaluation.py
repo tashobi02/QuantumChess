@@ -21,6 +21,17 @@ PIECE_VALUES: dict[PieceType, float] = {
     PieceType.KING: 100.0,
 }
 
+# Central squares are weighted to reward stable control of key board zones.
+_CORE_CENTER = {
+    "d4", "e4", "d5", "e5",
+}
+_INNER_RING_CENTER = {
+    "c3", "d3", "e3", "f3",
+    "c4", "f4",
+    "c5", "f5",
+    "c6", "d6", "e6", "f6",
+}
+
 
 def opponent_color(color: Color) -> Color:
     """Return the opposing side."""
@@ -83,6 +94,42 @@ def expected_capture_value(engine: QuantumChessEngine, action: BotAction, color:
     return sum(values)
 
 
+def center_control_score(board: QuantumBoard, color: Color) -> float:
+    """Return weighted center control based on branch probabilities."""
+    score = 0.0
+    for piece in board.pieces.values():
+        if piece.color != color or piece.is_eliminated():
+            continue
+        for square, probability in piece.branches.items():
+            algebraic = square.to_algebraic()
+            if algebraic in _CORE_CENTER:
+                score += 1.0 * probability
+            elif algebraic in _INNER_RING_CENTER:
+                score += 0.5 * probability
+    return score
+
+
+def king_threat_pressure(engine: QuantumChessEngine, attacker_color: Color) -> float:
+    """Estimate pressure on opponent king squares from immediately legal captures."""
+    opponent = opponent_color(attacker_color)
+    pressure = 0.0
+    for action in enumerate_legal_actions(engine, color=attacker_color):
+        if not action.is_capture:
+            continue
+        target_square = action.target
+        if (
+            engine.board.en_passant.target_square == action.target
+            and engine.board.en_passant.capture_square is not None
+        ):
+            target_square = engine.board.en_passant.capture_square
+        pressure += sum(
+            probability
+            for piece, probability in engine.board.pieces_at(target_square)
+            if piece.color == opponent and piece.piece_type == PieceType.KING
+        )
+    return pressure
+
+
 def score_position(engine: QuantumChessEngine, color: Color) -> float:
     """Score a board from one side's perspective using the agreed v1 heuristic."""
     opponent = opponent_color(color)
@@ -95,8 +142,18 @@ def score_position(engine: QuantumChessEngine, color: Color) -> float:
     king_delta = king_existence_probability(engine.board, color) - king_existence_probability(engine.board, opponent)
     material_delta = expected_material(engine.board, color) - expected_material(engine.board, opponent)
     mobility_delta = mobility(engine, color) - mobility(engine, opponent)
+    center_delta = center_control_score(engine.board, color) - center_control_score(engine.board, opponent)
+    threat_delta = king_threat_pressure(engine, color) - king_threat_pressure(engine, opponent)
+    branch_delta = live_branch_count(engine.board, color) - live_branch_count(engine.board, opponent)
 
-    return (60.0 * king_delta) + (10.0 * material_delta) + (0.25 * mobility_delta)
+    return (
+        (60.0 * king_delta)
+        + (10.0 * material_delta)
+        + (0.25 * mobility_delta)
+        + (2.0 * center_delta)
+        + (18.0 * threat_delta)
+        - (0.1 * branch_delta)
+    )
 
 
 def repetition_key(board: QuantumBoard) -> str:

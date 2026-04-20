@@ -52,12 +52,14 @@ class SimulationRunner:
             self.config.white_controller_key,
             Color.WHITE,
             seed=self._white_seed,
+            move_time_limit_ms=self.config.move_time_limit_ms,
             human_name=self.config.white_name,
         )
         self.black_controller = build_controller(
             self.config.black_controller_key,
             Color.BLACK,
             seed=self._black_seed,
+            move_time_limit_ms=self.config.move_time_limit_ms,
             human_name=self.config.black_name,
         )
         self.white_summary = SideMetricsSummary(
@@ -75,6 +77,7 @@ class SimulationRunner:
         self._result_persisted = False
         self._started_at = time.perf_counter()
         self._repetition_counts: dict[str, int] = defaultdict(int)
+        self._pending_legal_actions: Optional[list[BotAction]] = None
         self._observe_position()
 
     @property
@@ -109,9 +112,77 @@ class SimulationRunner:
         self._repetition_counts[key] += 1
         return self._repetition_counts[key]
 
-    def available_actions(self) -> list[BotAction]:
+    def available_actions(
+        self,
+        *,
+        deadline_at_monotonic: Optional[float] = None,
+        max_actions: Optional[int] = None,
+    ) -> list[BotAction]:
         """Return all legal actions for the side to move."""
-        return enumerate_legal_actions(self.engine)
+        return enumerate_legal_actions(
+            self.engine,
+            deadline_at_monotonic=deadline_at_monotonic,
+            max_actions=max_actions,
+        )
+
+    def _turn_deadline(self) -> Optional[float]:
+        limit_ms = self.config.move_time_limit_ms
+        if limit_ms is None or limit_ms <= 0:
+            return None
+        return time.perf_counter() + (limit_ms / 1000.0)
+
+    def _invoke_controller_with_deadline(
+        self,
+        controller,
+        legal_actions: list[BotAction],
+        deadline: Optional[float],
+    ) -> BotDecision:
+        try:
+            return controller.choose_action(
+                self.engine,
+                legal_actions,
+                deadline_at_monotonic=deadline,
+            )
+        except TypeError:
+            # Backward compatibility for custom controllers that implement
+            # the older choose_action(engine, legal_actions) signature.
+            return controller.choose_action(self.engine, legal_actions)
+
+    def choose_action_for_current_turn(self) -> Optional[BotDecision]:
+        """Choose one action for the active bot using the configured move-time budget."""
+        if self.match_finished:
+            return None
+
+        current_color = self.engine.board.turn
+        controller = self.controller_for(current_color)
+        if controller.agent_identity.kind != "bot":
+            raise RuntimeError("Active side is not automated.")
+
+        deadline = self._turn_deadline()
+        legal_actions = self.available_actions(deadline_at_monotonic=deadline)
+        if not legal_actions:
+            # If a deadline cut generation too early, try a tiny fallback probe.
+            if deadline is not None:
+                legal_actions = self.available_actions(max_actions=1)
+            if not legal_actions:
+                self._finalize_draw("no_legal_action")
+                return None
+
+        self._pending_legal_actions = legal_actions
+        decision = self._invoke_controller_with_deadline(controller, legal_actions, deadline)
+        if decision.action not in legal_actions:
+            self._pending_legal_actions = None
+            self._finalize_illegal_action(current_color)
+            return None
+        return decision
+
+    def apply_chosen_decision(self, decision: BotDecision):
+        """Apply a previously selected bot decision using cached legal actions."""
+        return self.apply_action(
+            decision.action,
+            decision=decision,
+            precomputed_legal_actions=self._pending_legal_actions,
+        )
 
     def controller_for(self, color: Color):
         """Return the side controller by color."""
@@ -122,13 +193,15 @@ class SimulationRunner:
         action: BotAction,
         *,
         decision: Optional[BotDecision] = None,
+        precomputed_legal_actions: Optional[list[BotAction]] = None,
     ):
         """Apply one legal action and update analytics state."""
         if self.match_finished:
             return self.result
 
         current_color = self.engine.board.turn
-        legal_actions = self.available_actions()
+        legal_actions = precomputed_legal_actions if precomputed_legal_actions is not None else self.available_actions()
+        self._pending_legal_actions = None
         if not legal_actions:
             self._finalize_draw("no_legal_action")
             return self.result
@@ -198,17 +271,11 @@ class SimulationRunner:
         if controller.agent_identity.kind != "bot":
             raise RuntimeError("step() is only valid when the active side is automated.")
 
-        legal_actions = self.available_actions()
-        if not legal_actions:
-            self._finalize_draw("no_legal_action")
+        decision = self.choose_action_for_current_turn()
+        if decision is None:
             return self.result
 
-        decision = controller.choose_action(self.engine, legal_actions)
-        if decision.action not in legal_actions:
-            self._finalize_illegal_action(current_color)
-            return self.result
-
-        self.apply_action(decision.action, decision=decision)
+        self.apply_chosen_decision(decision)
         return self.result if self.result is not None else self.build_result("in_progress")
 
     def run(self) -> MatchResult:
