@@ -745,9 +745,9 @@ class GameSetupScreen:
 		self.delay_options = [0, 250, 800]
 		self.move_time_limit_options: list[Optional[int]] = [None, 120, 250, 500, 900, 1500]
 		self.white_index = 0
-		self.black_index = 1
-		self.delay_index = 1
-		self.move_time_limit_index = 3
+		self.black_index = 1 if len(self.controller_options) > 1 else 0
+		self.delay_index = 0
+		self.move_time_limit_index = 2
 		self.seed_mode = "auto"
 		self.seed_text = ""
 		self.seed_input_active = False
@@ -3707,6 +3707,11 @@ def run_pygame_app() -> None:
 					current_screen = 'menu'
 					setup_screen = None
 				elif isinstance(action, MatchConfig):
+					if (
+						action.white_controller_key == "simple_minimax_v1"
+						or action.black_controller_key == "simple_minimax_v1"
+					):
+						print("SimpleMinimaxBot activated")
 					current_screen = 'game'
 					game = QuantumGameScreen(screen, app_settings, action)
 					setup_screen = None

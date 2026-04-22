@@ -707,12 +707,22 @@ class QuantumChessEngine:
                 )
                 promoted_piece_id = None
             else:
-                try:
-                    self._apply_branch_relocation(attacker, source, target, events)
-                except QuantumRuleError as exc:
-                    self.undo_move()
-                    return MoveOutcome(False, str(exc))
-                promoted_piece_id = self._auto_promote_if_needed(attacker.piece_id, events)
+                attacker_after_observation = self.board.get_piece(attacker.piece_id)
+                if (
+                    attacker_after_observation is None
+                    or attacker_after_observation.probability_at(source) <= EPSILON
+                ):
+                    events.append(
+                        "Attacker branch collapsed before relocation; capture resolves without movement."
+                    )
+                    promoted_piece_id = None
+                else:
+                    try:
+                        self._apply_branch_relocation(attacker_after_observation, source, target, events)
+                    except QuantumRuleError as exc:
+                        self.undo_move()
+                        return MoveOutcome(False, str(exc))
+                    promoted_piece_id = self._auto_promote_if_needed(attacker_after_observation.piece_id, events)
 
             self._complete_turn(
                 notation=f"X:{source.to_algebraic()}x{target.to_algebraic()}",
@@ -736,12 +746,22 @@ class QuantumChessEngine:
             "defender branch removed by successful capture",
             events,
         )
-        try:
-            self._apply_branch_relocation(attacker, source, target, events)
-        except QuantumRuleError as exc:
-            self.undo_move()
-            return MoveOutcome(False, str(exc))
-        promoted_piece_id = self._auto_promote_if_needed(attacker.piece_id, events)
+        attacker_after_capture = self.board.get_piece(attacker.piece_id)
+        if (
+            attacker_after_capture is None
+            or attacker_after_capture.probability_at(source) <= EPSILON
+        ):
+            events.append(
+                "Attacker branch collapsed before relocation after successful capture."
+            )
+            promoted_piece_id = None
+        else:
+            try:
+                self._apply_branch_relocation(attacker_after_capture, source, target, events)
+            except QuantumRuleError as exc:
+                self.undo_move()
+                return MoveOutcome(False, str(exc))
+            promoted_piece_id = self._auto_promote_if_needed(attacker_after_capture.piece_id, events)
 
         self._complete_turn(
             notation=f"X:{source.to_algebraic()}x{target.to_algebraic()}",

@@ -159,14 +159,10 @@ class SimulationRunner:
             raise RuntimeError("Active side is not automated.")
 
         deadline = self._turn_deadline()
-        legal_actions = self.available_actions(deadline_at_monotonic=deadline)
+        legal_actions = self.available_actions()
         if not legal_actions:
-            # If a deadline cut generation too early, try a tiny fallback probe.
-            if deadline is not None:
-                legal_actions = self.available_actions(max_actions=1)
-            if not legal_actions:
-                self._finalize_draw("no_legal_action")
-                return None
+            self._finalize_draw("no_legal_action")
+            return None
 
         self._pending_legal_actions = legal_actions
         decision = self._invoke_controller_with_deadline(controller, legal_actions, deadline)

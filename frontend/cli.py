@@ -29,27 +29,27 @@ def _build_parser() -> argparse.ArgumentParser:
 	leaderboard_parser.add_argument("limit", nargs="?", type=int, default=10, help="Number of players to show")
 
 	botmatch_parser = subparsers.add_parser("botmatch", help="Run and store one quantum bot-vs-bot match")
-	botmatch_parser.add_argument("--white", choices=automated_controller_keys(), default="heuristic_v1", help="White bot")
-	botmatch_parser.add_argument("--black", choices=automated_controller_keys(), default="random_v1", help="Black bot")
+	botmatch_parser.add_argument("--white", choices=automated_controller_keys(), default="heuristic_v2", help="White bot")
+	botmatch_parser.add_argument("--black", choices=automated_controller_keys(), default="heuristic_v2", help="Black bot")
 	botmatch_parser.add_argument("--seed", type=int, default=None, help="Optional deterministic seed")
 	botmatch_parser.add_argument("--max-full-moves", type=int, default=200, help="Maximum completed full moves")
 	botmatch_parser.add_argument(
 		"--move-time-limit-ms",
 		type=int,
-		default=None,
+		default=250,
 		help="Maximum think time per move in milliseconds (generation + decision)",
 	)
 
 	simulate_parser = subparsers.add_parser("simulate", help="Run and store one or more quantum bot-vs-bot matches")
-	simulate_parser.add_argument("--white", choices=automated_controller_keys(), default="heuristic_v1", help="White bot")
-	simulate_parser.add_argument("--black", choices=automated_controller_keys(), default="random_v1", help="Black bot")
+	simulate_parser.add_argument("--white", choices=automated_controller_keys(), default="heuristic_v2", help="White bot")
+	simulate_parser.add_argument("--black", choices=automated_controller_keys(), default="heuristic_v2", help="Black bot")
 	simulate_parser.add_argument("--games", type=int, default=1, help="Number of matches to run")
 	simulate_parser.add_argument("--seed", type=int, default=None, help="Optional deterministic batch seed")
 	simulate_parser.add_argument("--max-full-moves", type=int, default=200, help="Maximum completed full moves")
 	simulate_parser.add_argument(
 		"--move-time-limit-ms",
 		type=int,
-		default=None,
+		default=250,
 		help="Maximum think time per move in milliseconds (generation + decision)",
 	)
 

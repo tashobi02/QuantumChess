@@ -71,6 +71,16 @@ def mobility(engine: QuantumChessEngine, color: Color) -> int:
     return len(enumerate_legal_actions(engine, color=color))
 
 
+def _capture_target_square(engine: QuantumChessEngine, action: BotAction):
+    """Return the defender square for one capture action (supports en passant)."""
+    if (
+        engine.board.en_passant.target_square == action.target
+        and engine.board.en_passant.capture_square is not None
+    ):
+        return engine.board.en_passant.capture_square
+    return action.target
+
+
 def expected_capture_value(engine: QuantumChessEngine, action: BotAction, color: Color) -> float:
     """Expected piece value available on the action's target square."""
     if not action.is_capture:
@@ -79,18 +89,12 @@ def expected_capture_value(engine: QuantumChessEngine, action: BotAction, color:
     opponent = opponent_color(color)
     values: Iterable[float]
 
-    if engine.board.en_passant.target_square == action.target and engine.board.en_passant.capture_square is not None:
-        values = (
-            PIECE_VALUES[piece.piece_type] * probability
-            for piece, probability in engine.board.pieces_at(engine.board.en_passant.capture_square)
-            if piece.color == opponent
-        )
-    else:
-        values = (
-            PIECE_VALUES[piece.piece_type] * probability
-            for piece, probability in engine.board.pieces_at(action.target)
-            if piece.color == opponent
-        )
+    target_square = _capture_target_square(engine, action)
+    values = (
+        PIECE_VALUES[piece.piece_type] * probability
+        for piece, probability in engine.board.pieces_at(target_square)
+        if piece.color == opponent
+    )
     return sum(values)
 
 
@@ -111,23 +115,60 @@ def center_control_score(board: QuantumBoard, color: Color) -> float:
 
 def king_threat_pressure(engine: QuantumChessEngine, attacker_color: Color) -> float:
     """Estimate pressure on opponent king squares from immediately legal captures."""
-    opponent = opponent_color(attacker_color)
+    actions = enumerate_legal_actions(engine, color=attacker_color)
+    return _king_threat_from_actions(
+        engine,
+        actions,
+        defender_color=opponent_color(attacker_color),
+    )
+
+
+def _king_threat_from_actions(
+    engine: QuantumChessEngine,
+    actions: list[BotAction],
+    *,
+    defender_color: Color,
+) -> float:
+    """Estimate king capture pressure from a precomputed legal action list."""
     pressure = 0.0
-    for action in enumerate_legal_actions(engine, color=attacker_color):
+    for action in actions:
         if not action.is_capture:
             continue
-        target_square = action.target
-        if (
-            engine.board.en_passant.target_square == action.target
-            and engine.board.en_passant.capture_square is not None
-        ):
-            target_square = engine.board.en_passant.capture_square
+        target_square = _capture_target_square(engine, action)
         pressure += sum(
             probability
             for piece, probability in engine.board.pieces_at(target_square)
-            if piece.color == opponent and piece.piece_type == PieceType.KING
+            if piece.color == defender_color and piece.piece_type == PieceType.KING
         )
     return pressure
+
+
+def _capture_pressure_from_actions(
+    engine: QuantumChessEngine,
+    actions: list[BotAction],
+    *,
+    defender_color: Color,
+) -> float:
+    """Estimate immediate capture pressure, capped per target square to avoid double-count inflation."""
+    by_target: dict[str, float] = {}
+    for action in actions:
+        if not action.is_capture:
+            continue
+        target_square = _capture_target_square(engine, action)
+        threatened_value = sum(
+            PIECE_VALUES[piece.piece_type] * probability
+            for piece, probability in engine.board.pieces_at(target_square)
+            if piece.color == defender_color
+        )
+        if threatened_value <= 0.0:
+            continue
+
+        key = target_square.to_algebraic()
+        current = by_target.get(key)
+        if current is None or threatened_value > current:
+            by_target[key] = threatened_value
+
+    return sum(by_target.values())
 
 
 def score_position(engine: QuantumChessEngine, color: Color) -> float:
@@ -141,18 +182,35 @@ def score_position(engine: QuantumChessEngine, color: Color) -> float:
 
     king_delta = king_existence_probability(engine.board, color) - king_existence_probability(engine.board, opponent)
     material_delta = expected_material(engine.board, color) - expected_material(engine.board, opponent)
-    mobility_delta = mobility(engine, color) - mobility(engine, opponent)
+    my_actions = enumerate_legal_actions(engine, color=color)
+    opponent_actions = enumerate_legal_actions(engine, color=opponent)
+
+    mobility_delta = len(my_actions) - len(opponent_actions)
     center_delta = center_control_score(engine.board, color) - center_control_score(engine.board, opponent)
-    threat_delta = king_threat_pressure(engine, color) - king_threat_pressure(engine, opponent)
+    threat_delta = _king_threat_from_actions(engine, my_actions, defender_color=opponent) - _king_threat_from_actions(
+        engine,
+        opponent_actions,
+        defender_color=color,
+    )
+    capture_pressure_delta = _capture_pressure_from_actions(
+        engine,
+        my_actions,
+        defender_color=opponent,
+    ) - _capture_pressure_from_actions(
+        engine,
+        opponent_actions,
+        defender_color=color,
+    )
     branch_delta = live_branch_count(engine.board, color) - live_branch_count(engine.board, opponent)
 
     return (
-        (60.0 * king_delta)
+        (70.0 * king_delta)
         + (10.0 * material_delta)
-        + (0.25 * mobility_delta)
-        + (2.0 * center_delta)
-        + (18.0 * threat_delta)
-        - (0.1 * branch_delta)
+        + (0.2 * mobility_delta)
+        + (1.8 * center_delta)
+        + (30.0 * threat_delta)
+        + (2.2 * capture_pressure_delta)
+        - (0.05 * branch_delta)
     )
 
 

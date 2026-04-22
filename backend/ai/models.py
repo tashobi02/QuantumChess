@@ -109,8 +109,8 @@ class MatchConfig:
     black_name: str = "Player 2"
     seed: Optional[int] = None
     max_full_moves: int = 200
-    bot_delay_ms: int = 250
-    move_time_limit_ms: Optional[int] = None
+    bot_delay_ms: int = 0
+    move_time_limit_ms: Optional[int] = 250
     notes: Optional[str] = None
 
     @property
