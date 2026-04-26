@@ -11,6 +11,7 @@ from backend.ai import (
 	SimulationRunner,
 	apply_action as apply_ai_action,
 	controller_label,
+	is_legal_action,
 )
 from backend.state import PieceType, Color, Position
 from backend.quantum.constants import EPSILON as QUANTUM_EPSILON
@@ -21,6 +22,7 @@ from backend.database import get_database
 from frontend.assets import get_asset_loader
 import time
 
+_MOVE_DEBUG = False  # set True to print move/legality traces for validation debugging
 
 FONT_FILE_CANDIDATES = (
 	Path("/home/tashobi_02/.local/share/fonts/JetBrainsMonoNF/JetBrainsMonoNerdFontMono-Regular.ttf"),
@@ -2500,6 +2502,9 @@ class QuantumGameScreen:
 			self._persist_runner_result_if_needed()
 
 	def _commit_action(self, action: BotAction, *, decision=None):
+		if _MOVE_DEBUG:
+			_legal = is_legal_action(self.engine, action)
+			print(f"[MOVE] {action.short_label()} | legal={_legal} | turn={self.engine.board.turn.value}")
 		if self.runner:
 			if decision is not None:
 				outcome = self.runner.apply_chosen_decision(decision)
@@ -2610,6 +2615,10 @@ class QuantumGameScreen:
 			return
 
 		regular = self.engine.legal_regular_targets(self.selected_piece_id, self.selected_source)
+		if square not in regular["moves"] and square not in regular["captures"]:
+			self.status_message = "That square is not a legal destination."
+			self.status_color = (255, 135, 135)
+			return
 		action = BotAction(
 			action_kind=ActionKind.REGULAR,
 			piece_id=self.selected_piece_id,
@@ -2637,6 +2646,18 @@ class QuantumGameScreen:
 			return
 
 		if self.split_first_target is None:
+			# Check valid targets BEFORE checking for pieces.
+			# A quantum piece can have branches on the intended target square;
+			# the old order (piece-check first) would silently reselect that
+			# piece instead of accepting the click as the first split target.
+			first_targets = self._legal_split_first_targets(self.selected_piece_id, self.selected_source)
+			if square in first_targets:
+				self.split_first_target = square
+				self.status_message = "Select second split destination."
+				self.status_color = UI_TEXT_PRIMARY
+				return
+
+			# Square is not a valid first target — allow piece reselection.
 			reselect = self._get_turn_piece_at(square)
 			if reselect is not None:
 				if self._can_split_from_source(reselect.piece_id, square):
@@ -2649,14 +2670,8 @@ class QuantumGameScreen:
 					self.status_color = (255, 135, 135)
 				return
 
-			first_targets = self._legal_split_first_targets(self.selected_piece_id, self.selected_source)
-			if square not in first_targets:
-				self.status_message = "Illegal first split destination."
-				self.status_color = (255, 135, 135)
-				return
-			self.split_first_target = square
-			self.status_message = "Select second split destination."
-			self.status_color = UI_TEXT_PRIMARY
+			self.status_message = "Illegal first split destination."
+			self.status_color = (255, 135, 135)
 			return
 
 		if square == self.split_first_target:
@@ -2665,8 +2680,38 @@ class QuantumGameScreen:
 			self.status_color = UI_TEXT_MUTED
 			return
 
+		# Same fix for the second target: valid-target check before piece check.
+		# The old code had no piece_id exclusion here either, so even clicking
+		# the square occupied by the piece being split would trigger a reselect.
+		second_targets = self.engine.legal_split_second_targets(
+			self.selected_piece_id,
+			self.selected_source,
+			self.split_first_target,
+		)
+		if square in second_targets:
+			# Use the same canonical (alphabetical) order that enumerate_legal_actions
+			# stores in the legal-actions list.  Without this, the user clicking
+			# the two targets in a different order from the engine's iteration order
+			# produces a BotAction that doesn't compare equal to any legal action,
+			# causing SimulationRunner to silently reject the move.
+			_split_pair = sorted(
+				[self.split_first_target, square],
+				key=lambda p: p.to_algebraic(),
+			)
+			action = BotAction(
+				action_kind=ActionKind.SPLIT,
+				piece_id=self.selected_piece_id,
+				source=self.selected_source,
+				target=_split_pair[0],
+				secondary=_split_pair[1],
+			)
+			self._commit_action(action)
+			return
+
+		# Square is not a valid second target — allow piece reselection only for
+		# a different piece (not the one already being split).
 		reselect = self._get_turn_piece_at(square)
-		if reselect is not None:
+		if reselect is not None and reselect.piece_id != self.selected_piece_id:
 			if self._can_split_from_source(reselect.piece_id, square):
 				self.selected_piece_id = reselect.piece_id
 				self.selected_source = square
@@ -2678,24 +2723,8 @@ class QuantumGameScreen:
 				self.status_color = (255, 135, 135)
 			return
 
-		second_targets = self.engine.legal_split_second_targets(
-			self.selected_piece_id,
-			self.selected_source,
-			self.split_first_target,
-		)
-		if square not in second_targets:
-			self.status_message = "Illegal second split destination."
-			self.status_color = (255, 135, 135)
-			return
-
-		action = BotAction(
-			action_kind=ActionKind.SPLIT,
-			piece_id=self.selected_piece_id,
-			source=self.selected_source,
-			target=self.split_first_target,
-			secondary=square,
-		)
-		self._commit_action(action)
+		self.status_message = "Illegal second split destination."
+		self.status_color = (255, 135, 135)
 
 	def _handle_merge_click(self, square: Position) -> None:
 		if self.selected_piece_id is None or self.selected_source is None:

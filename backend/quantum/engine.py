@@ -60,12 +60,27 @@ class QuantumChessEngine:
         *,
         sampler: Optional[BernoulliSampler] = None,
         seed: Optional[int] = None,
+        _record_history: bool = True,
     ) -> None:
         self.board = board if board is not None else QuantumBoard()
         self.sampler = sampler if sampler is not None else RandomBernoulliSampler(seed=seed)
         self.entanglement = EntanglementManager(self.board)
         self._history: List[QuantumBoard] = []
+        self._record_history = _record_history
         self.validate_state()
+
+    def clone_for_simulation(self, sampler: "BernoulliSampler") -> "QuantumChessEngine":
+        """Return a fully isolated deep-copy of this engine for lookahead use.
+
+        The clone owns its own board (deep-copied), its own entanglement manager,
+        and has history recording disabled — probe engines are never undone so
+        tracking history would only waste memory.
+        """
+        return QuantumChessEngine(
+            board=self.board.copy(),
+            sampler=sampler,
+            _record_history=False,
+        )
 
     # ---------------------------------------------------------------------
     # Public query helpers
@@ -1384,8 +1399,9 @@ class QuantumChessEngine:
                 yield Position(row, col)
 
     def _push_history(self) -> None:
-        """Store a snapshot before mutating operations."""
-        self._history.append(self.board.copy())
+        """Store a snapshot before mutating operations (no-op on probe engines)."""
+        if self._record_history:
+            self._history.append(self.board.copy())
 
     def _regular_classical_precheck(
         self,

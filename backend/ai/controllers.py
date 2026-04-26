@@ -109,10 +109,7 @@ class HeuristicBotController:
                 break
 
             eval_seed = self._rng.randrange(2**32)
-            probe_engine = QuantumChessEngine(
-                board=engine.board.copy(),
-                sampler=RandomBernoulliSampler(seed=eval_seed),
-            )
+            probe_engine = engine.clone_for_simulation(RandomBernoulliSampler(seed=eval_seed))
             outcome = apply_action(probe_engine, action)
             if not outcome.success:
                 continue
@@ -260,10 +257,7 @@ class HeuristicV2BotController:
 
     def _score_my_action(self, engine: QuantumChessEngine, action: BotAction) -> Optional[float]:
         eval_seed = self._rng.randrange(2**32)
-        probe_engine = QuantumChessEngine(
-            board=engine.board.copy(),
-            sampler=RandomBernoulliSampler(seed=eval_seed),
-        )
+        probe_engine = engine.clone_for_simulation(RandomBernoulliSampler(seed=eval_seed))
         outcome = apply_action(probe_engine, action)
         if not outcome.success:
             return None
@@ -283,10 +277,7 @@ class HeuristicV2BotController:
         deadline_at_monotonic: Optional[float],
     ) -> tuple[float, int, bool]:
         eval_seed = self._rng.randrange(2**32)
-        root_engine = QuantumChessEngine(
-            board=engine.board.copy(),
-            sampler=RandomBernoulliSampler(seed=eval_seed),
-        )
+        root_engine = engine.clone_for_simulation(RandomBernoulliSampler(seed=eval_seed))
         root_outcome = apply_action(root_engine, action)
         if not root_outcome.success:
             return (-100000.0, 0, True)
@@ -322,10 +313,7 @@ class HeuristicV2BotController:
                 break
 
             reply_seed = self._rng.randrange(2**32)
-            reply_engine = QuantumChessEngine(
-                board=root_engine.board.copy(),
-                sampler=RandomBernoulliSampler(seed=reply_seed),
-            )
+            reply_engine = root_engine.clone_for_simulation(RandomBernoulliSampler(seed=reply_seed))
             reply_outcome = apply_action(reply_engine, reply)
             if not reply_outcome.success:
                 continue
@@ -351,10 +339,7 @@ class HeuristicV2BotController:
         deadline_at_monotonic: Optional[float],
     ) -> tuple[float, int, int, bool]:
         eval_seed = self._rng.randrange(2**32)
-        root_engine = QuantumChessEngine(
-            board=engine.board.copy(),
-            sampler=RandomBernoulliSampler(seed=eval_seed),
-        )
+        root_engine = engine.clone_for_simulation(RandomBernoulliSampler(seed=eval_seed))
         root_outcome = apply_action(root_engine, action)
         if not root_outcome.success:
             return (-100000.0, 0, 0, False)
@@ -397,10 +382,7 @@ class HeuristicV2BotController:
                 break
 
             reply_seed = self._rng.randrange(2**32)
-            reply_engine = QuantumChessEngine(
-                board=root_engine.board.copy(),
-                sampler=RandomBernoulliSampler(seed=reply_seed),
-            )
+            reply_engine = root_engine.clone_for_simulation(RandomBernoulliSampler(seed=reply_seed))
             reply_outcome = apply_action(reply_engine, reply)
             if not reply_outcome.success:
                 continue
@@ -463,10 +445,7 @@ class HeuristicV2BotController:
                 break
 
             counter_seed = self._rng.randrange(2**32)
-            counter_engine = QuantumChessEngine(
-                board=engine.board.copy(),
-                sampler=RandomBernoulliSampler(seed=counter_seed),
-            )
+            counter_engine = engine.clone_for_simulation(RandomBernoulliSampler(seed=counter_seed))
             counter_outcome = apply_action(counter_engine, counter)
             if not counter_outcome.success:
                 continue
@@ -805,6 +784,7 @@ class MCTSBotController:
         probe_engine = QuantumChessEngine(
             board=node.board_snapshot.copy(),
             sampler=RandomBernoulliSampler(seed=self._rng.randrange(2**32)),
+            _record_history=False,
         )
         actor_color = probe_engine.board.turn
         action_cap = self.root_action_cap if node.parent is None else self.node_action_cap
@@ -899,10 +879,7 @@ class MCTSBotController:
         return 0.0
 
     def _quick_root_score(self, engine: QuantumChessEngine, action: BotAction) -> float:
-        eval_engine = QuantumChessEngine(
-            board=engine.board.copy(),
-            sampler=RandomBernoulliSampler(seed=self._rng.randrange(2**32)),
-        )
+        eval_engine = engine.clone_for_simulation(RandomBernoulliSampler(seed=self._rng.randrange(2**32)))
         try:
             outcome = apply_action(eval_engine, action)
         except Exception:
@@ -958,6 +935,7 @@ class MCTSBotController:
         probe_engine = QuantumChessEngine(
             board=node.board_snapshot.copy(),
             sampler=RandomBernoulliSampler(seed=self._rng.randrange(2**32)),
+            _record_history=False,
         )
         try:
             outcome = apply_action(probe_engine, action)
@@ -1039,6 +1017,7 @@ class MCTSBotController:
         probe_engine = QuantumChessEngine(
             board=node.board_snapshot.copy(),
             sampler=RandomBernoulliSampler(seed=self._rng.randrange(2**32)),
+            _record_history=False,
         )
 
         if probe_engine.board.winner is not None:
@@ -1268,6 +1247,7 @@ def build_controller(
     human_name: Optional[str] = None,
 ) -> Controller:
     """Instantiate a controller from the shared catalog."""
+    print(f"[INIT] build_controller key={key!r} color={color.value} move_time_limit_ms={move_time_limit_ms}")
     definition = CONTROLLER_CATALOG[key]
     if definition.kind == "human":
         return HumanController(

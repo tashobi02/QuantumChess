@@ -1,6 +1,7 @@
 """Tests for the quantum AI action enumeration and simulation runner."""
 
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -323,7 +324,7 @@ def test_simple_minimax_prefers_promotion() -> None:
 	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk")
 	_add_piece(board, PieceType.PAWN, Color.WHITE, "a7", piece_id="wp")
 	engine = QuantumChessEngine(board)
-	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=11, move_time_limit_ms=None)
+	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=11, move_time_limit_ms=30000)
 	actions = enumerate_legal_actions(engine)
 
 	decision = controller.choose_action(engine, actions)
@@ -332,7 +333,8 @@ def test_simple_minimax_prefers_promotion() -> None:
 	assert decision.diagnostics.get("search_mode") == "simple_minimax_2ply"
 
 
-def test_simple_minimax_uses_regular_actions_only() -> None:
+def test_simple_minimax_considers_all_action_types() -> None:
+	"""Bot now evaluates regular, split, and merge moves — not only regular."""
 	board = _empty_board()
 	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
 	_add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
@@ -351,10 +353,13 @@ def test_simple_minimax_uses_regular_actions_only() -> None:
 	engine = QuantumChessEngine(board)
 	actions = enumerate_legal_actions(engine)
 	assert any(action.action_kind.value == "split" for action in actions)
+	assert any(action.action_kind.value == "merge" for action in actions)
 
-	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=3, move_time_limit_ms=None)
+	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=3, move_time_limit_ms=30000)
 	decision = controller.choose_action(engine, actions)
-	assert decision.action.action_kind.value == "regular"
+	# Decision must be a legal action; any action type is now valid
+	assert decision.action in actions
+	assert decision.action.action_kind.value in ("regular", "split", "merge")
 
 
 def test_simple_minimax_uses_expected_value_for_low_probability_capture() -> None:
@@ -375,13 +380,62 @@ def test_simple_minimax_uses_expected_value_for_low_probability_capture() -> Non
 
 	engine = QuantumChessEngine(board)
 	actions = enumerate_legal_actions(engine)
-	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=19, move_time_limit_ms=None)
+	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=19, move_time_limit_ms=30000)
 	decision = controller.choose_action(engine, actions)
 
 	assert decision.action.piece_id == "wr"
 	assert decision.action.source == Position.from_algebraic("a1")
 	assert decision.action.target == Position.from_algebraic("a8")
 	assert decision.action.is_capture is True
+
+
+def test_simple_minimax_decision_debug_has_required_fields() -> None:
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk")
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "a7", piece_id="wp")
+	engine = QuantumChessEngine(board)
+	actions = enumerate_legal_actions(engine)
+	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=31, move_time_limit_ms=500)
+
+	decision = controller.choose_action(engine, actions)
+	debug = decision.diagnostics.get("decision_debug")
+
+	assert isinstance(debug, dict)
+	assert debug.get("selected_action") == decision.action.short_label()
+	assert "action_type" in debug
+	assert "score" in debug
+	assert "pre_minimax_score" in debug
+	assert "worst_reply_score" in debug
+	assert "used_fallback" in debug
+	assert "timeout_triggered" in debug
+	assert isinstance(debug.get("top_reasons"), list)
+
+
+def test_simple_minimax_timeout_fallback_prioritizes_capture() -> None:
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk")
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr")
+	_add_piece(board, PieceType.PAWN, Color.BLACK, "a7", piece_id="bp")
+	engine = QuantumChessEngine(board)
+	actions = enumerate_legal_actions(engine)
+	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=23, move_time_limit_ms=500)
+
+	decision = controller.choose_action(
+		engine,
+		actions,
+		deadline_at_monotonic=time.perf_counter(),
+	)
+	debug = decision.diagnostics.get("decision_debug")
+
+	assert decision.action.is_capture is True
+	assert decision.diagnostics.get("used_fallback") is True
+	assert decision.diagnostics.get("timeout_triggered") is True
+	assert isinstance(debug, dict)
+	assert debug.get("used_fallback") is True
+	assert debug.get("timeout_triggered") is True
+	assert any("fallback used due to timeout" in reason for reason in debug.get("top_reasons", []))
 
 
 def test_mcts_v1_prefers_promotion() -> None:
@@ -427,8 +481,10 @@ def run_all_tests():
 	test_heuristic_v2_prefers_promotion()
 	test_heuristic_v2_matches_strict_maximin()
 	test_simple_minimax_prefers_promotion()
-	test_simple_minimax_uses_regular_actions_only()
+	test_simple_minimax_considers_all_action_types()
 	test_simple_minimax_uses_expected_value_for_low_probability_capture()
+	test_simple_minimax_decision_debug_has_required_fields()
+	test_simple_minimax_timeout_fallback_prioritizes_capture()
 	test_mcts_v1_prefers_promotion()
 	test_hybrid_v1_prefers_promotion()
 	return True

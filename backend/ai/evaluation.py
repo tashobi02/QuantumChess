@@ -116,20 +116,25 @@ def center_control_score(board: QuantumBoard, color: Color) -> float:
 def king_threat_pressure(engine: QuantumChessEngine, attacker_color: Color) -> float:
     """Estimate pressure on opponent king squares from immediately legal captures."""
     actions = enumerate_legal_actions(engine, color=attacker_color)
-    return _king_threat_from_actions(
+    return king_threat_from_actions(
         engine,
         actions,
         defender_color=opponent_color(attacker_color),
     )
 
 
-def _king_threat_from_actions(
+def king_threat_from_actions(
     engine: QuantumChessEngine,
     actions: list[BotAction],
     *,
     defender_color: Color,
 ) -> float:
-    """Estimate king capture pressure from a precomputed legal action list."""
+    """Sum of P(king_at_target) over all capture actions — immediate king attack pressure.
+
+    A value of 1.0 means the attacker has a 100% chance of being able to capture
+    the defender's king this move.  Uses precomputed action list so no extra
+    enumeration is needed when the caller already holds the list.
+    """
     pressure = 0.0
     for action in actions:
         if not action.is_capture:
@@ -143,13 +148,18 @@ def _king_threat_from_actions(
     return pressure
 
 
-def _capture_pressure_from_actions(
+def capture_pressure_from_actions(
     engine: QuantumChessEngine,
     actions: list[BotAction],
     *,
     defender_color: Color,
 ) -> float:
-    """Estimate immediate capture pressure, capped per target square to avoid double-count inflation."""
+    """Expected material value the attacker can capture this move.
+
+    Computes Σ P(piece_at_target) × piece_value over all legal captures, capped
+    to one value per target square so multiple attackers converging on the same
+    square do not inflate the score.
+    """
     by_target: dict[str, float] = {}
     for action in actions:
         if not action.is_capture:
@@ -187,16 +197,16 @@ def score_position(engine: QuantumChessEngine, color: Color) -> float:
 
     mobility_delta = len(my_actions) - len(opponent_actions)
     center_delta = center_control_score(engine.board, color) - center_control_score(engine.board, opponent)
-    threat_delta = _king_threat_from_actions(engine, my_actions, defender_color=opponent) - _king_threat_from_actions(
+    threat_delta = king_threat_from_actions(engine, my_actions, defender_color=opponent) - king_threat_from_actions(
         engine,
         opponent_actions,
         defender_color=color,
     )
-    capture_pressure_delta = _capture_pressure_from_actions(
+    capture_pressure_delta = capture_pressure_from_actions(
         engine,
         my_actions,
         defender_color=opponent,
-    ) - _capture_pressure_from_actions(
+    ) - capture_pressure_from_actions(
         engine,
         opponent_actions,
         defender_color=color,

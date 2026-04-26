@@ -7,7 +7,7 @@ import time
 from collections import defaultdict
 from typing import Optional
 
-from backend.ai.actions import apply_action, enumerate_legal_actions
+from backend.ai.actions import apply_action, enumerate_legal_actions, is_legal_action
 from backend.ai.controllers import build_controller
 from backend.ai.evaluation import (
     expected_material,
@@ -27,6 +27,9 @@ from backend.ai.models import (
 from backend.quantum import QuantumChessEngine, RandomBernoulliSampler
 from backend.replay_state import serialize_quantum_board
 from backend.state import Color
+
+_MOVE_DEBUG = False     # set True to print move/legality traces for validation debugging
+_RUNTIME_DEBUG = False  # set True to log controller identity before every bot move
 
 
 class SimulationRunner:
@@ -164,6 +167,13 @@ class SimulationRunner:
             self._finalize_draw("no_legal_action")
             return None
 
+        if _RUNTIME_DEBUG:
+            print(f"[RUNTIME] Controller type : {type(controller).__name__}")
+            print(f"[RUNTIME] Bot name        : {controller.agent_identity.name}")
+            print(f"[RUNTIME] Strategy        : {controller.agent_identity.strategy_name}")
+            print(f"[RUNTIME] Turn color      : {current_color.value}")
+            print(f"[RUNTIME] Legal actions   : {len(legal_actions)}")
+
         self._pending_legal_actions = legal_actions
         decision = self._invoke_controller_with_deadline(controller, legal_actions, deadline)
         if decision.action not in legal_actions:
@@ -201,8 +211,14 @@ class SimulationRunner:
         if not legal_actions:
             self._finalize_draw("no_legal_action")
             return self.result
-        if action not in legal_actions:
-            self._finalize_illegal_action(current_color)
+
+        _action_is_legal = action in legal_actions
+        if _MOVE_DEBUG:
+            print(f"[MOVE] {action.short_label()} | player={current_color.value} | legal={_action_is_legal}")
+
+        if not _action_is_legal:
+            if self.controller_for(current_color).agent_identity.kind == "bot":
+                self._finalize_illegal_action(current_color)
             return self.result
 
         summary = self._summary_for(current_color)
@@ -229,7 +245,8 @@ class SimulationRunner:
 
         outcome = apply_action(self.engine, action)
         if hasattr(outcome, "success") and not outcome.success:
-            self._finalize_illegal_action(current_color)
+            if self.controller_for(current_color).agent_identity.kind == "bot":
+                self._finalize_illegal_action(current_color)
             return outcome
 
         if outcome.capture_succeeded:

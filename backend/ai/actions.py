@@ -36,6 +36,7 @@ def _probe_engine_for_color(engine: QuantumChessEngine, color: Color) -> Quantum
     probe = QuantumChessEngine(
         board=engine.board.copy(),
         sampler=RandomBernoulliSampler(seed=0),
+        _record_history=False,
     )
     probe.board.turn = color
     return probe
@@ -119,13 +120,17 @@ def enumerate_legal_actions(
                     if dedupe_key in split_keys:
                         continue
                     split_keys.add(dedupe_key)
+                    # Store targets in canonical (alphabetical) order so that
+                    # BotAction equality never depends on which target the engine
+                    # happened to enumerate first.  The UI must use the same
+                    # order when constructing split actions — see _handle_split_click.
                     actions.append(
                         BotAction(
                             action_kind=ActionKind.SPLIT,
                             piece_id=piece.piece_id,
                             source=source,
-                            target=first_target,
-                            secondary=second_target,
+                            target=Position.from_algebraic(pair[0]),
+                            secondary=Position.from_algebraic(pair[1]),
                         )
                     )
 
@@ -170,6 +175,16 @@ def enumerate_legal_actions(
     if max_actions is not None and len(actions) > max_actions:
         return actions[:max_actions]
     return actions
+
+
+def is_legal_action(engine: QuantumChessEngine, action: BotAction) -> bool:
+    """Return True if action is currently legal for the active player.
+
+    Single authoritative legality predicate shared by UI, AI, and simulation.
+    Callers that already hold the full legal-action list should check
+    ``action in legal_actions`` directly to avoid the cost of re-enumerating.
+    """
+    return action in enumerate_legal_actions(engine, color=engine.board.turn)
 
 
 def apply_action(engine: QuantumChessEngine, action: BotAction):

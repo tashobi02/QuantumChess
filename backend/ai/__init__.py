@@ -1,6 +1,6 @@
 """Quantum AI simulation toolkit."""
 
-from backend.ai.actions import apply_action, enumerate_legal_actions
+from backend.ai.actions import apply_action, enumerate_legal_actions, is_legal_action
 from backend.ai.controllers import (
     BOT_CATALOG,
     CONTROLLER_CATALOG,
@@ -38,6 +38,7 @@ __all__ = [
     "SimulationRunner",
     "apply_action",
     "automated_controller_keys",
+    "is_legal_action",
     "build_controller",
     "controller_label",
     "enumerate_legal_actions",
