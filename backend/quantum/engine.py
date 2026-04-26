@@ -60,12 +60,27 @@ class QuantumChessEngine:
         *,
         sampler: Optional[BernoulliSampler] = None,
         seed: Optional[int] = None,
+        _record_history: bool = True,
     ) -> None:
         self.board = board if board is not None else QuantumBoard()
         self.sampler = sampler if sampler is not None else RandomBernoulliSampler(seed=seed)
         self.entanglement = EntanglementManager(self.board)
         self._history: List[QuantumBoard] = []
+        self._record_history = _record_history
         self.validate_state()
+
+    def clone_for_simulation(self, sampler: "BernoulliSampler") -> "QuantumChessEngine":
+        """Return a fully isolated deep-copy of this engine for lookahead use.
+
+        The clone owns its own board (deep-copied), its own entanglement manager,
+        and has history recording disabled — probe engines are never undone so
+        tracking history would only waste memory.
+        """
+        return QuantumChessEngine(
+            board=self.board.copy(),
+            sampler=sampler,
+            _record_history=False,
+        )
 
     # ---------------------------------------------------------------------
     # Public query helpers
@@ -707,8 +722,22 @@ class QuantumChessEngine:
                 )
                 promoted_piece_id = None
             else:
-                self._apply_branch_relocation(attacker, source, target, events)
-                promoted_piece_id = self._auto_promote_if_needed(attacker.piece_id, events)
+                attacker_after_observation = self.board.get_piece(attacker.piece_id)
+                if (
+                    attacker_after_observation is None
+                    or attacker_after_observation.probability_at(source) <= EPSILON
+                ):
+                    events.append(
+                        "Attacker branch collapsed before relocation; capture resolves without movement."
+                    )
+                    promoted_piece_id = None
+                else:
+                    try:
+                        self._apply_branch_relocation(attacker_after_observation, source, target, events)
+                    except QuantumRuleError as exc:
+                        self.undo_move()
+                        return MoveOutcome(False, str(exc))
+                    promoted_piece_id = self._auto_promote_if_needed(attacker_after_observation.piece_id, events)
 
             self._complete_turn(
                 notation=f"X:{source.to_algebraic()}x{target.to_algebraic()}",
@@ -732,8 +761,22 @@ class QuantumChessEngine:
             "defender branch removed by successful capture",
             events,
         )
-        self._apply_branch_relocation(attacker, source, target, events)
-        promoted_piece_id = self._auto_promote_if_needed(attacker.piece_id, events)
+        attacker_after_capture = self.board.get_piece(attacker.piece_id)
+        if (
+            attacker_after_capture is None
+            or attacker_after_capture.probability_at(source) <= EPSILON
+        ):
+            events.append(
+                "Attacker branch collapsed before relocation after successful capture."
+            )
+            promoted_piece_id = None
+        else:
+            try:
+                self._apply_branch_relocation(attacker_after_capture, source, target, events)
+            except QuantumRuleError as exc:
+                self.undo_move()
+                return MoveOutcome(False, str(exc))
+            promoted_piece_id = self._auto_promote_if_needed(attacker_after_capture.piece_id, events)
 
         self._complete_turn(
             notation=f"X:{source.to_algebraic()}x{target.to_algebraic()}",
@@ -1356,8 +1399,9 @@ class QuantumChessEngine:
                 yield Position(row, col)
 
     def _push_history(self) -> None:
-        """Store a snapshot before mutating operations."""
-        self._history.append(self.board.copy())
+        """Store a snapshot before mutating operations (no-op on probe engines)."""
+        if self._record_history:
+            self._history.append(self.board.copy())
 
     def _regular_classical_precheck(
         self,

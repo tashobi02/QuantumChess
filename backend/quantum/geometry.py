@@ -80,6 +80,9 @@ def is_valid_geometry(
     if piece.piece_type == PieceType.KING:
         if abs_row <= 1 and abs_col <= 1:
             return True
+        if capture:
+            # Castling displacement is never a capture move.
+            return False
         return allow_castling and is_castling_geometry(piece, source, target)
 
     if piece.piece_type == PieceType.PAWN:

@@ -639,6 +639,34 @@ def test_classical_castling_targets_include_both_sides() -> None:
     assert Position.from_algebraic("g1") in legal["moves"]
 
 
+def test_queenside_castling_is_not_listed_when_intermediate_square_is_occupied() -> None:
+    board = _empty_board()
+    king = _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr_a")
+    _add_piece(board, PieceType.KNIGHT, Color.WHITE, "d1", piece_id="wn_block")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+
+    legal = engine.legal_regular_targets(king.piece_id, Position.from_algebraic("e1"))
+    assert Position.from_algebraic("c1") not in legal["moves"]
+
+
+def test_king_cannot_capture_using_castling_displacement() -> None:
+    board = _empty_board()
+    king = _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr_a")
+    _add_piece(board, PieceType.BISHOP, Color.BLACK, "c1", piece_id="bb_target")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+
+    legal = engine.legal_regular_targets(king.piece_id, Position.from_algebraic("e1"))
+    assert Position.from_algebraic("c1") not in legal["captures"]
+
+    outcome = engine.capture("wk", Position.from_algebraic("e1"), Position.from_algebraic("c1"))
+    assert not outcome.success
+    assert "Illegal geometry" in outcome.message
+
+
 def test_split_castling_queenside_disallows_inline_second_branch() -> None:
     board = _empty_board()
     _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")

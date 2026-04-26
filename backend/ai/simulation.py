@@ -7,7 +7,7 @@ import time
 from collections import defaultdict
 from typing import Optional
 
-from backend.ai.actions import apply_action, enumerate_legal_actions
+from backend.ai.actions import apply_action, enumerate_legal_actions, is_legal_action
 from backend.ai.controllers import build_controller
 from backend.ai.evaluation import (
     expected_material,
@@ -27,6 +27,9 @@ from backend.ai.models import (
 from backend.quantum import QuantumChessEngine, RandomBernoulliSampler
 from backend.replay_state import serialize_quantum_board
 from backend.state import Color
+
+_MOVE_DEBUG = False     # set True to print move/legality traces for validation debugging
+_RUNTIME_DEBUG = False  # set True to log controller identity before every bot move
 
 
 class SimulationRunner:
@@ -52,12 +55,14 @@ class SimulationRunner:
             self.config.white_controller_key,
             Color.WHITE,
             seed=self._white_seed,
+            move_time_limit_ms=self.config.move_time_limit_ms,
             human_name=self.config.white_name,
         )
         self.black_controller = build_controller(
             self.config.black_controller_key,
             Color.BLACK,
             seed=self._black_seed,
+            move_time_limit_ms=self.config.move_time_limit_ms,
             human_name=self.config.black_name,
         )
         self.white_summary = SideMetricsSummary(
@@ -75,6 +80,7 @@ class SimulationRunner:
         self._result_persisted = False
         self._started_at = time.perf_counter()
         self._repetition_counts: dict[str, int] = defaultdict(int)
+        self._pending_legal_actions: Optional[list[BotAction]] = None
         self._observe_position()
 
     @property
@@ -109,9 +115,80 @@ class SimulationRunner:
         self._repetition_counts[key] += 1
         return self._repetition_counts[key]
 
-    def available_actions(self) -> list[BotAction]:
+    def available_actions(
+        self,
+        *,
+        deadline_at_monotonic: Optional[float] = None,
+        max_actions: Optional[int] = None,
+    ) -> list[BotAction]:
         """Return all legal actions for the side to move."""
-        return enumerate_legal_actions(self.engine)
+        return enumerate_legal_actions(
+            self.engine,
+            deadline_at_monotonic=deadline_at_monotonic,
+            max_actions=max_actions,
+        )
+
+    def _turn_deadline(self) -> Optional[float]:
+        limit_ms = self.config.move_time_limit_ms
+        if limit_ms is None or limit_ms <= 0:
+            return None
+        return time.perf_counter() + (limit_ms / 1000.0)
+
+    def _invoke_controller_with_deadline(
+        self,
+        controller,
+        legal_actions: list[BotAction],
+        deadline: Optional[float],
+    ) -> BotDecision:
+        try:
+            return controller.choose_action(
+                self.engine,
+                legal_actions,
+                deadline_at_monotonic=deadline,
+            )
+        except TypeError:
+            # Backward compatibility for custom controllers that implement
+            # the older choose_action(engine, legal_actions) signature.
+            return controller.choose_action(self.engine, legal_actions)
+
+    def choose_action_for_current_turn(self) -> Optional[BotDecision]:
+        """Choose one action for the active bot using the configured move-time budget."""
+        if self.match_finished:
+            return None
+
+        current_color = self.engine.board.turn
+        controller = self.controller_for(current_color)
+        if controller.agent_identity.kind != "bot":
+            raise RuntimeError("Active side is not automated.")
+
+        deadline = self._turn_deadline()
+        legal_actions = self.available_actions()
+        if not legal_actions:
+            self._finalize_draw("no_legal_action")
+            return None
+
+        if _RUNTIME_DEBUG:
+            print(f"[RUNTIME] Controller type : {type(controller).__name__}")
+            print(f"[RUNTIME] Bot name        : {controller.agent_identity.name}")
+            print(f"[RUNTIME] Strategy        : {controller.agent_identity.strategy_name}")
+            print(f"[RUNTIME] Turn color      : {current_color.value}")
+            print(f"[RUNTIME] Legal actions   : {len(legal_actions)}")
+
+        self._pending_legal_actions = legal_actions
+        decision = self._invoke_controller_with_deadline(controller, legal_actions, deadline)
+        if decision.action not in legal_actions:
+            self._pending_legal_actions = None
+            self._finalize_illegal_action(current_color)
+            return None
+        return decision
+
+    def apply_chosen_decision(self, decision: BotDecision):
+        """Apply a previously selected bot decision using cached legal actions."""
+        return self.apply_action(
+            decision.action,
+            decision=decision,
+            precomputed_legal_actions=self._pending_legal_actions,
+        )
 
     def controller_for(self, color: Color):
         """Return the side controller by color."""
@@ -122,18 +199,26 @@ class SimulationRunner:
         action: BotAction,
         *,
         decision: Optional[BotDecision] = None,
+        precomputed_legal_actions: Optional[list[BotAction]] = None,
     ):
         """Apply one legal action and update analytics state."""
         if self.match_finished:
             return self.result
 
         current_color = self.engine.board.turn
-        legal_actions = self.available_actions()
+        legal_actions = precomputed_legal_actions if precomputed_legal_actions is not None else self.available_actions()
+        self._pending_legal_actions = None
         if not legal_actions:
             self._finalize_draw("no_legal_action")
             return self.result
-        if action not in legal_actions:
-            self._finalize_illegal_action(current_color)
+
+        _action_is_legal = action in legal_actions
+        if _MOVE_DEBUG:
+            print(f"[MOVE] {action.short_label()} | player={current_color.value} | legal={_action_is_legal}")
+
+        if not _action_is_legal:
+            if self.controller_for(current_color).agent_identity.kind == "bot":
+                self._finalize_illegal_action(current_color)
             return self.result
 
         summary = self._summary_for(current_color)
@@ -160,7 +245,8 @@ class SimulationRunner:
 
         outcome = apply_action(self.engine, action)
         if hasattr(outcome, "success") and not outcome.success:
-            self._finalize_illegal_action(current_color)
+            if self.controller_for(current_color).agent_identity.kind == "bot":
+                self._finalize_illegal_action(current_color)
             return outcome
 
         if outcome.capture_succeeded:
@@ -198,17 +284,11 @@ class SimulationRunner:
         if controller.agent_identity.kind != "bot":
             raise RuntimeError("step() is only valid when the active side is automated.")
 
-        legal_actions = self.available_actions()
-        if not legal_actions:
-            self._finalize_draw("no_legal_action")
+        decision = self.choose_action_for_current_turn()
+        if decision is None:
             return self.result
 
-        decision = controller.choose_action(self.engine, legal_actions)
-        if decision.action not in legal_actions:
-            self._finalize_illegal_action(current_color)
-            return self.result
-
-        self.apply_action(decision.action, decision=decision)
+        self.apply_chosen_decision(decision)
         return self.result if self.result is not None else self.build_result("in_progress")
 
     def run(self) -> MatchResult:

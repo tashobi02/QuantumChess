@@ -184,6 +184,28 @@ python main.py
 
 A Pygame window should open, launching the **Quantum Chess** simulation.
 
+### 6. Run Higher-Quality Bot Matches (Optional)
+
+The project now exposes one gameplay bot mode (`heuristic_v2`) for simpler and more consistent matches.
+
+Use the CLI to run automated matches with an explicit think-time budget:
+
+```bash
+python main.py --cli simulate --white heuristic_v2 --black heuristic_v2 --games 8 --move-time-limit-ms 250 --max-full-moves 80
+```
+
+Current controller guidance:
+
+* `heuristic_v2` is the public gameplay bot mode.
+* `heuristic_v2` evaluates moves using strict 2-ply maximin (best worst-case outcome).
+* `mcts_v1` remains in the codebase for separate testing/experiments.
+
+For faster matches, lower the move budget:
+
+```bash
+python main.py --cli simulate --white heuristic_v2 --black heuristic_v2 --games 8 --move-time-limit-ms 120 --max-full-moves 80
+```
+
 ---
 
 This setup section is intentionally explicit because:
