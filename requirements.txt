@@ -5,6 +5,6 @@ networkx
 matplotlib
 tqdm
 pytest
-panda
+pandas
 seaborn 
 plotly

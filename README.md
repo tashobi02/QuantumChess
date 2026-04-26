@@ -88,6 +88,40 @@ Example:
 
 ---
 
+## 🤖 Bot & Simulation Flow (Short Code Overview)
+
+The current simulation pipeline is implemented around the quantum engine, then wrapped by controllers and a match runner:
+
+1. **Legal actions are engine-generated**
+	The AI layer asks the engine for only legal `regular`, `split`, and `merge` actions via `enumerate_legal_actions`, so bots never bypass rule checks.
+
+2. **Bot lineup has been upgraded**
+	- **Heuristic Bot (upgraded):** stronger board scoring based on king survival pressure, expected material, mobility, tactical opportunities (captures/promotions), and quantum branch structure.
+	- **SplitMind Bot:** depth-limited minimax (depth 2) in quantum state-space with expected-value leaf scoring and risk-aware blending against worst-case outcomes.
+	- **Random bot is deprecated/removed** from the current bot-focused workflow.
+
+3. **Quantum outcomes are resolved by the engine**
+	Captures and uncertain paths are resolved probabilistically (Bernoulli sampling), with collapse and entanglement side effects handled inside the engine.
+
+4. **SplitMind decision pipeline (high level)**
+	The bot follows: legal action generation -> capped candidate ordering -> depth-2 search -> expected-value branch scoring -> final action selection under a move-time budget.
+
+5. **`SimulationRunner` executes and tracks full matches**
+	It seeds RNGs deterministically, advances turns, records each ply, and computes per-side analytics (action mix, capture stats, average legal actions, live branches, material swing, king-probability swing, decision time).
+
+6. **Match stop conditions are explicit**
+	A match ends on winner detection, no legal actions, threefold repetition, illegal action, or max full-move limit.
+
+Quick CLI batch example:
+
+```bash
+python main.py --cli simulate --white heuristic_v1 --black <splitmind_controller_key> --games 20 --seed 42
+```
+
+Use the SplitMind key currently exposed by your controller catalog/CLI choices.
+
+---
+
 ## 🧪 Technology Stack
 
 **Language**
