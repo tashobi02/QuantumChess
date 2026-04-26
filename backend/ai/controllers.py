@@ -16,7 +16,7 @@ from backend.ai.evaluation import (
     score_position,
 )
 from backend.ai.models import ActionKind, AgentIdentity, BotAction, BotDecision, Color, Controller
-from backend.ai.simple_minimax import SimpleMinimaxBotController
+from backend.ai.simple_minimax import SplitMindBotController
 from backend.quantum import QuantumChessEngine, RandomBernoulliSampler
 from backend.state import PieceType
 
@@ -1209,7 +1209,7 @@ CONTROLLER_CATALOG: dict[str, ControllerDefinition] = {
     ),
     "simple_minimax_v1": ControllerDefinition(
         key="simple_minimax_v1",
-        label="SimpleMinimaxBot",
+        label="SplitMind",
         kind="bot",
         strategy_name="simple_minimax_v1",
         version="v1",
@@ -1290,7 +1290,7 @@ def build_controller(
             max_move_time_ms=move_time_limit_ms,
         )
     if key == "simple_minimax_v1":
-        return SimpleMinimaxBotController(
+        return SplitMindBotController(
             color=color,
             agent_identity=agent_identity,
             seed=seed,

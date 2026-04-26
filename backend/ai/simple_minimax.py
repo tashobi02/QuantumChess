@@ -573,20 +573,19 @@ def _tactical_override(
     color: Color,
     current_best: BotAction,
     opp_legal_now: list[BotAction],
+    *,
+    legal_actions: Optional[list[BotAction]] = None,
 ) -> BotAction:
-    """Hard post-minimax tactical filter enforcing three absolute rules:
+    """Hard post-minimax tactical filter.
 
-    Priority 1 — King safety: if our king is under attack, only allow moves
-                  that remove the threat; prefer king splits.
-    Priority 2 — Free captures: if we can take a piece and the opponent
-                  cannot profitably recapture, always do it.
-    Priority 3 — No hanging pieces: reject any move after which the opponent
-                  can immediately win material worth ≥ TACTICAL_LOSS_THRESHOLD.
-    Priority 4 — Fallback: among surviving moves, use minimax score.
+    Priority 0 — Opponent king capture: scans ALL legal_actions.
+    Priority 1 — King safety: capture attacker / split / move king.
+    Priority 2 — Free captures.
+    Priority 3 — No hanging pieces.
+    Priority 4 — Minimax fallback.
 
-    Probes the top TACTICAL_CHECK_TOP_N minimax actions using _GreedySampler
-    (deterministic, single outcome per action) to stay within time budget.
-    Always includes current_best in the probe set.
+    Anti-blunder: captures where attacker_value > victim_value AND the
+    target square is defended are excluded as a hard filter (no exceptions).
     """
     opp = opponent_color(color)
 
@@ -595,10 +594,40 @@ def _tactical_override(
         king_threat_from_actions(engine, opp_legal_now, defender_color=color) > 0.0
     )
 
-    # ── Priority 0: Opponent king capture ────────────────────────────────
-    # If we can capture the opponent's king in any branch, do it immediately
-    # (only when our own king remains safe after the capture).
-    for _kc in action_worst_scores:
+    # ── Fast defense check ────────────────────────────────────────────────
+    # Pre-compute all squares that the opponent currently controls (any
+    # regular action with that target).  Used by the anti-blunder filter
+    # without requiring additional engine queries.
+    _opp_controlled: frozenset[object] = frozenset(
+        a.target for a in opp_legal_now if a.action_kind == ActionKind.REGULAR
+    )
+
+    def _is_bad_trade(action: BotAction) -> bool:
+        """True when a higher-value piece captures a lower-value defended piece."""
+        if not action.is_capture:
+            return False
+        attacker = engine.board.get_piece(action.piece_id)
+        if attacker is None:
+            return False
+        attacker_val = PIECE_VALUES.get(attacker.piece_type, 0.0)
+        cap_sq = _capture_square(engine, action)
+        victim_val = max(
+            (PIECE_VALUES.get(p.piece_type, 0.0) * prob
+             for p, prob in engine.board.pieces_at(cap_sq)
+             if p.color == opp and prob > _PROB_EPS),
+            default=0.0,
+        )
+        if attacker_val <= victim_val:
+            return False  # equal-or-favorable trade — allow
+        return cap_sq in _opp_controlled  # target defended by opponent → bad trade
+
+    # ── Priority 0: Opponent king capture (ALL legal_actions) ────────────
+    # Scans every legal move, not just the minimax-scored subset, so a
+    # king-capture that was pruned or ranked low is never missed.
+    _all_candidates: list[BotAction] = (
+        legal_actions if legal_actions is not None else list(action_worst_scores.keys())
+    )
+    for _kc in _all_candidates:
         if not _kc.is_capture:
             continue
         _kc_sq = _capture_square(engine, _kc)
@@ -616,12 +645,28 @@ def _tactical_override(
             print(f"[TACTICAL] opponent king captured: {_kc.short_label()}")
             return _kc
 
+    # ── Anti-blunder pre-filter ───────────────────────────────────────────
+    # Hard-exclude bad trades from ALL candidates before building the probe
+    # list.  If the current minimax best is itself a bad trade, replace it
+    # with the best non-bad-trade alternative that was scored.
+    _bad_trades: frozenset[BotAction] = frozenset(
+        a for a in _all_candidates if _is_bad_trade(a)
+    )
+    if current_best in _bad_trades:
+        _safe_scored = [
+            (a, s) for a, s in action_worst_scores.items() if a not in _bad_trades
+        ]
+        if _safe_scored:
+            _repl = max(_safe_scored, key=lambda x: (x[1], x[0].short_label()))[0]
+            print(f"[TACTICAL] anti-blunder: {current_best.short_label()} -> {_repl.short_label()}")
+            current_best = _repl
+
     # ── Build ordered probe list ──────────────────────────────────────────
-    # When king is threatened, probe twice as many actions and include every
-    # king-moving action so defensive replies are never accidentally excluded.
+    # Exclude bad trades from the probe set.  King-moving actions are always
+    # included when the king is threatened so no defensive reply is missed.
     _probe_n = TACTICAL_CHECK_TOP_N * 2 if king_threatened_now else TACTICAL_CHECK_TOP_N
     ordered = sorted(
-        action_worst_scores.keys(),
+        (a for a in action_worst_scores if a not in _bad_trades),
         key=lambda a: action_worst_scores[a],
         reverse=True,
     )[:_probe_n]
@@ -842,8 +887,8 @@ def evaluate_classical(state: QuantumChessEngine, color: Color) -> float:
 
 
 @dataclass
-class SimpleMinimaxBotController:
-    """Deterministic depth-2 minimax baseline with strict branch controls."""
+class SplitMindBotController:
+    """SplitMind — depth-2 expectiminimax with deterministic quantum enforcement."""
 
     color: Color
     agent_identity: AgentIdentity
@@ -1182,6 +1227,7 @@ class SimpleMinimaxBotController:
         # 3. Tactical hard filter: opponent king capture, hanging pieces, king splits
         best_action = _tactical_override(
             engine, action_worst_scores, self.color, best_action, _opp_legal_for_safety,
+            legal_actions=list(legal_actions),
         )
         best_score = action_worst_scores.get(best_action, best_score)
 
