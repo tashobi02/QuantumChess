@@ -255,20 +255,6 @@ class HeuristicV2BotController:
             },
         )
 
-    def _score_my_action(self, engine: QuantumChessEngine, action: BotAction) -> Optional[float]:
-        eval_seed = self._rng.randrange(2**32)
-        probe_engine = engine.clone_for_simulation(RandomBernoulliSampler(seed=eval_seed))
-        outcome = apply_action(probe_engine, action)
-        if not outcome.success:
-            return None
-
-        score = score_position(probe_engine, self.color)
-        score += 8.0 * expected_capture_value(engine, action, self.color)
-        if outcome.promoted_piece_id:
-            score += 9.0
-        score -= 0.5 * live_branch_count(probe_engine.board, self.color)
-        return score
-
     def _two_ply_score(
         self,
         engine: QuantumChessEngine,
@@ -329,139 +315,6 @@ class HeuristicV2BotController:
             return (root_score, replies_evaluated, True)
 
         return (worst_reply_score, replies_evaluated, fully_evaluated)
-
-    def _three_ply_score(
-        self,
-        engine: QuantumChessEngine,
-        action: BotAction,
-        opponent: Color,
-        alpha: float,
-        deadline_at_monotonic: Optional[float],
-    ) -> tuple[float, int, int, bool]:
-        eval_seed = self._rng.randrange(2**32)
-        root_engine = engine.clone_for_simulation(RandomBernoulliSampler(seed=eval_seed))
-        root_outcome = apply_action(root_engine, action)
-        if not root_outcome.success:
-            return (-100000.0, 0, 0, False)
-
-        root_score = score_position(root_engine, self.color)
-        root_score += 8.0 * expected_capture_value(engine, action, self.color)
-        if root_outcome.promoted_piece_id:
-            root_score += 9.0
-        root_score -= 0.5 * live_branch_count(root_engine.board, self.color)
-
-        if root_engine.board.winner is not None:
-            return (root_score, 0, 0, False)
-
-        reply_actions = enumerate_legal_actions(
-            root_engine,
-            color=opponent,
-            deadline_at_monotonic=deadline_at_monotonic,
-            max_actions=max(1, self.max_reply_candidates),
-        )
-        if not reply_actions:
-            return (root_score, 0, 0, False)
-
-        reply_actions.sort(
-            key=lambda reply: (
-                self._reply_priority(root_engine, reply, opponent),
-                reply.short_label(),
-            ),
-            reverse=True,
-        )
-
-        worst_after_counter = float("inf")
-        replies_evaluated = 0
-        counters_evaluated = 0
-        alpha_pruned = False
-
-        for reply in reply_actions:
-            if replies_evaluated >= self.max_reply_candidates:
-                break
-            if deadline_at_monotonic is not None and time.perf_counter() >= deadline_at_monotonic and replies_evaluated > 0:
-                break
-
-            reply_seed = self._rng.randrange(2**32)
-            reply_engine = root_engine.clone_for_simulation(RandomBernoulliSampler(seed=reply_seed))
-            reply_outcome = apply_action(reply_engine, reply)
-            if not reply_outcome.success:
-                continue
-
-            reply_score = score_position(reply_engine, self.color)
-            reply_score -= 8.0 * expected_capture_value(root_engine, reply, opponent)
-            if reply_outcome.promoted_piece_id:
-                reply_score -= 9.0
-            reply_score -= 0.5 * live_branch_count(reply_engine.board, self.color)
-
-            best_counter_score, counter_steps = self._best_counter_score(
-                reply_engine,
-                deadline_at_monotonic=deadline_at_monotonic,
-            )
-            counters_evaluated += counter_steps
-
-            combined_reply_score = (0.25 * reply_score) + (0.75 * best_counter_score)
-            worst_after_counter = min(worst_after_counter, combined_reply_score)
-            replies_evaluated += 1
-
-            if worst_after_counter <= alpha:
-                alpha_pruned = True
-                break
-
-        if worst_after_counter == float("inf"):
-            return (root_score, replies_evaluated, counters_evaluated, alpha_pruned)
-
-        return ((0.15 * root_score) + (0.85 * worst_after_counter), replies_evaluated, counters_evaluated, alpha_pruned)
-
-    def _best_counter_score(
-        self,
-        engine: QuantumChessEngine,
-        *,
-        deadline_at_monotonic: Optional[float],
-    ) -> tuple[float, int]:
-        counter_actions = enumerate_legal_actions(
-            engine,
-            color=self.color,
-            deadline_at_monotonic=deadline_at_monotonic,
-            max_actions=max(1, self.max_counter_candidates * 2),
-        )
-        if not counter_actions:
-            return (score_position(engine, self.color), 0)
-
-        counter_actions.sort(
-            key=lambda counter: (
-                self._root_priority(engine, counter),
-                counter.short_label(),
-            ),
-            reverse=True,
-        )
-
-        best_score = float("-inf")
-        evaluated = 0
-
-        for counter in counter_actions:
-            if evaluated >= self.max_counter_candidates:
-                break
-            if deadline_at_monotonic is not None and time.perf_counter() >= deadline_at_monotonic and evaluated > 0:
-                break
-
-            counter_seed = self._rng.randrange(2**32)
-            counter_engine = engine.clone_for_simulation(RandomBernoulliSampler(seed=counter_seed))
-            counter_outcome = apply_action(counter_engine, counter)
-            if not counter_outcome.success:
-                continue
-
-            score = score_position(counter_engine, self.color)
-            score += 8.0 * expected_capture_value(engine, counter, self.color)
-            if counter_outcome.promoted_piece_id:
-                score += 9.0
-            score -= 0.5 * live_branch_count(counter_engine.board, self.color)
-
-            best_score = max(best_score, score)
-            evaluated += 1
-
-        if best_score == float("-inf"):
-            return (score_position(engine, self.color), evaluated)
-        return (best_score, evaluated)
 
     def _reply_priority(self, engine: QuantumChessEngine, action: BotAction, actor_color: Color) -> float:
         priority = expected_capture_value(engine, action, actor_color)
@@ -1164,20 +1017,6 @@ class HybridBotController:
                 "opponent": opponent.value,
             },
         )
-
-    def _anti_repetition_adjustment(self, action: BotAction) -> float:
-        previous = self._last_action
-        if previous is None:
-            return 0.0
-        if action.action_kind != ActionKind.REGULAR or previous.action_kind != ActionKind.REGULAR:
-            return 0.0
-        if action.is_capture or previous.is_capture:
-            return 0.0
-        if action.piece_id != previous.piece_id:
-            return 0.0
-        if action.source == previous.target and action.target == previous.source:
-            return -2.2
-        return 0.0
 
 
 PRIMARY_BOT_KEY = "heuristic_v2"
