@@ -66,11 +66,6 @@ def king_existence_probability(board: QuantumBoard, color: Color) -> float:
     )
 
 
-def mobility(engine: QuantumChessEngine, color: Color) -> int:
-    """Count legal actions available to a side on the given board."""
-    return len(enumerate_legal_actions(engine, color=color))
-
-
 def _capture_target_square(engine: QuantumChessEngine, action: BotAction):
     """Return the defender square for one capture action (supports en passant)."""
     if (
@@ -111,16 +106,6 @@ def center_control_score(board: QuantumBoard, color: Color) -> float:
             elif algebraic in _INNER_RING_CENTER:
                 score += 0.5 * probability
     return score
-
-
-def king_threat_pressure(engine: QuantumChessEngine, attacker_color: Color) -> float:
-    """Estimate pressure on opponent king squares from immediately legal captures."""
-    actions = enumerate_legal_actions(engine, color=attacker_color)
-    return king_threat_from_actions(
-        engine,
-        actions,
-        defender_color=opponent_color(attacker_color),
-    )
 
 
 def king_threat_from_actions(
