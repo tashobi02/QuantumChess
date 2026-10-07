@@ -99,7 +99,7 @@ or unresolved ambiguity, inspect the evidence and define a new task/run instead 
 
 ## Verification
 
-The setup passed 55 project tests and ten offline automation integration tests. Those tests
+The setup passed 55 project tests and fourteen offline automation integration tests. Those tests
 exercise the complete lifecycle, all four approvals, test-triggered repair, automatic plan
 revision, audit-to-execution resume, stale SHA rejection, edited-plan rejection, status during
 an active coordinator lock, protection of pre-existing database edits, and termination of an active model process followed by resume.
@@ -112,3 +112,22 @@ deletions affecting uncovered journeys must remain unverified until meaningful e
 CLI headless/model references: [Claude programmatic usage](https://code.claude.com/docs/en/headless),
 [Claude model configuration](https://code.claude.com/docs/en/model-config), and
 [GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol).
+
+## Generated tool metadata
+
+Serena tool initialization creates untracked `.serena/` files in worktrees. This local tool
+metadata is excluded through both the project ignore file and the shared Git info/exclude,
+so older planning/review worktrees also receive the exclusion. Tracked changes inside those
+directories still fail source-integrity checks. A read-only violation now names the changed
+files and HEAD.
+
+For an older run blocked only by `Read-only plan-review changed the planning checkout`,
+the coordinator can recover an already-successful saved approval without another model call:
+
+```bash
+.venv/bin/python agentflow/automate.py recover-plan-review --run-id <existing-run-id>
+```
+
+Recovery requires clean tracked source, the original HEAD, identical plan context and reviewer
+prompt, the configured pinned command, exit zero, and an APPROVED report for the exact baseline.
+A failed/rejected reviewer, changed source or changed plan cannot use this recovery.

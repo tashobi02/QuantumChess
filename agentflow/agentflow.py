@@ -120,8 +120,13 @@ class Repo:
         exclude = self.common / "info" / "exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
         text = exclude.read_text() if exclude.exists() else ""
-        if f"{RUN_DIR}/" not in text.split("\n"):
-            exclude.write_text(text + ("" if text.endswith("\n") or not text else "\n") + f"{RUN_DIR}/\n")
+        # Tool initialization can create project-local metadata even in a read-only
+        # review. Ignore only these known local directories, never tracked edits.
+        missing = [pattern for pattern in (f"{RUN_DIR}/", ".serena/")
+                   if pattern not in text.splitlines()]
+        if missing:
+            exclude.write_text(text + ("" if text.endswith("\n") or not text else "\n")
+                               + "\n".join(missing) + "\n")
 
     def task_ids(self) -> list[str]:
         ids = []

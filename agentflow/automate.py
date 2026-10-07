@@ -150,14 +150,77 @@ class Automation:
             result = run_process(command, cwd, prompt, run_dir,
                                  int(60 * self.cfg.get("plan_timeout_min", 30)), dict(os.environ))
         write_json(run_dir / "process_result.json", result)
-        if self.repo.dirty(cwd) or self.repo.sha("HEAD", cwd=cwd) != self.state["base_sha"]:
-            raise Fail(f"Read-only {label} changed the planning checkout")
+        dirty = self.repo.dirty(cwd)
+        head = self.repo.sha("HEAD", cwd=cwd)
+        write_json(run_dir / "checkout-integrity.json", {"dirty": dirty, "head": head})
+        if dirty or head != self.state["base_sha"]:
+            raise Fail(f"Read-only {label} changed the planning checkout: files={dirty}, HEAD={head}")
         if result["outcome"] != "EXITED" or result["exit_code"] != 0:
             raise Fail(f"{label}: {result['outcome']} exit={result['exit_code']}; logs: {run_dir}")
         data = self.flow._result(cwd / ".agentflow-unused", run_dir)
         if not isinstance(data, dict):
             raise Fail(f"{label}: missing structured result; logs: {run_dir}")
         return data
+
+    def plan_review_prompt(self) -> str:
+        return ("Independently audit the cleanup proposal in .agentflow-run/context/plan.json. "
+                "Inspect actual callers, runtime entry points, database and GUI use before trusting "
+                "the planner. No source edits; use read-only inspection tools/commands. Approve only if every executable "
+                "task is low risk, genuinely unused, preserves working features and has meaningful "
+                "acceptance criteria. Ambiguous removals require REVISE or BLOCKED. "
+                "Return a review-schema report with task_id PLAN, candidate_sha "
+                + self.state["base_sha"] + ", and criterion AC1: every proposed task is safe and "
+                "evidence-backed, or no safe tasks remain. Reference exact source locations.")
+
+    def approved_plan_report(self, report: dict) -> bool:
+        return (report.get("task_id") == "PLAN" and report.get("candidate_sha") == self.state["base_sha"]
+                and report.get("verdict") == "APPROVED"
+                and any(c.get("id") == "AC1" and c.get("outcome") == "verified"
+                        and c.get("evidence", "").strip() for c in report.get("criteria", []))
+                and not any(f.get("severity") in ("major", "critical") for f in report.get("findings", [])))
+
+    def recover_plan_review(self):
+        """Recover an approved report blocked solely by generated Serena metadata.
+
+        This is deliberately explicit and limited to the old false-positive error.
+        It cannot recover a rejected review, source edit, failed CLI or changed plan.
+        """
+        if self.state.get("error") != "Read-only plan-review changed the planning checkout":
+            raise Fail("This recovery applies only to the legacy generated-metadata blocker")
+        snapshot = self.repo.wt_root / f"plan-{self.run_id}"
+        if self.repo.dirty(snapshot) or self.repo.sha("HEAD", cwd=snapshot) != self.state["base_sha"]:
+            raise Fail("Planning source is dirty or HEAD moved; saved approval cannot be recovered")
+        plan = read_json(self.directory / "plan.json")
+        validate_plan(plan, set(self.repo.git("ls-files", cwd=snapshot).splitlines()), self.cfg["max_tasks"])
+        if read_json(snapshot / ".agentflow-run/context/plan.json") != plan:
+            raise Fail("Plan differs from the exact context the reviewer inspected")
+        runs = sorted(self.directory.glob("plan-review-*"), key=lambda p: int(p.name.rsplit("-", 1)[1]),
+                      reverse=True)
+        if not runs:
+            raise Fail("No saved plan review exists")
+        run_dir = runs[0]
+        result = read_json(run_dir / "process_result.json", {})
+        if result.get("outcome") != "EXITED" or result.get("exit_code") != 0:
+            raise Fail("Saved reviewer process did not succeed")
+        if (run_dir / "prompt.md").read_text() != self.plan_review_prompt():
+            raise Fail("Saved reviewer prompt differs from the expected plan audit")
+        # Check the actual saved argv against the configured, pinned read-only role.
+        schema = self.repo.root / "agentflow/schemas/review.schema.json"
+        values = {"cwd": str(snapshot), "last_message": str(run_dir / "last_message.txt"),
+                  "schema_file": str(schema), "schema_json": schema.read_text(),
+                  "prompt": self.plan_review_prompt(), "port": ""}
+        command = Agent(self.repo, self.cfg["plan_reviewer"]).command("plan", values, {"allowed_tools": []})
+        expected = [a if len(a) < 300 else "<schema>" for a in command]
+        if read_json(run_dir / "command.json", {}).get("argv") != expected:
+            raise Fail("Saved reviewer command differs from the configured pinned role")
+        report = self.flow._result(snapshot / ".agentflow-unused", run_dir) or {}
+        if not self.approved_plan_report(report):
+            raise Fail("Saved report does not approve this exact plan baseline")
+        report["plan_digest"] = plan_digest(plan)
+        report["recovered_from"] = str(run_dir)
+        write_json(self.directory / "plan-review.json", report)
+        self.state.pop("error", None)
+        self.save("PLANNED", recovery="Recovered successful approval after excluding untracked Serena metadata")
 
     def plan(self, goal_file: Path):
         if "base_sha" not in self.state:
@@ -185,21 +248,10 @@ class Automation:
         validate_plan(plan, set(self.repo.git("ls-files", cwd=snapshot).splitlines()), self.cfg["max_tasks"])
         write_json(context / "plan.json", plan)
         if not (self.directory / "plan-review.json").exists():
-            prompt = ("Independently audit the cleanup proposal in .agentflow-run/context/plan.json. "
-                      "Inspect actual callers, runtime entry points, database and GUI use before trusting "
-                      "the planner. No source edits; use read-only inspection tools/commands. Approve only if every executable "
-                      "task is low risk, genuinely unused, preserves working features and has meaningful "
-                      "acceptance criteria. Ambiguous removals require REVISE or BLOCKED. "
-                      "Return a review-schema report with task_id PLAN, candidate_sha "
-                      + self.state["base_sha"] + ", and criterion AC1: every proposed task is safe and "
-                      "evidence-backed, or no safe tasks remain. Reference exact source locations.")
+            prompt = self.plan_review_prompt()
             report = self.role(self.cfg["plan_reviewer"], "plan", snapshot, prompt,
                                self.repo.root / "agentflow/schemas/review.schema.json", "plan-review")
-            if (report.get("task_id") != "PLAN" or report.get("candidate_sha") != self.state["base_sha"]
-                    or report.get("verdict") != "APPROVED"
-                    or not any(c.get("id") == "AC1" and c.get("outcome") == "verified"
-                               and c.get("evidence", "").strip() for c in report.get("criteria", []))
-                    or any(f.get("severity") in ("major", "critical") for f in report.get("findings", []))):
+            if not self.approved_plan_report(report):
                 write_json(self.directory / "plan-findings.json", report)
                 if (report.get("verdict") == "REVISE" and self.state.get("plan_attempts", 0)
                         <= int(self.repo.limits.get("max_repair_attempts", 2))):
@@ -297,6 +349,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("prepare", help="commit only workflow setup paths on Dev, preserve application edits")
+    recovery = sub.add_parser("recover-plan-review", help="recover an approved legacy metadata-blocked plan review")
+    recovery.add_argument("--run-id", required=True)
     run = sub.add_parser("run", help="audit, plan, build, dual-review, dual-test, repair and integrate")
     run.add_argument("--run-id", default=datetime.now(timezone.utc).strftime("r%Y%m%d%H%M%S"))
     run.add_argument("--goal", type=Path, default=Path("agentflow/cleanup-goal.md"))
@@ -325,8 +379,11 @@ def main(argv=None):
             raise Fail("Another automation coordinator is active; use status")
         if repo.git("branch", "--show-current") != "Dev":
             raise Fail("Stay on Dev in the primary checkout before running automation")
-        coordinator = Automation(repo, args.run_id if args.command == "run" else "setup")
+        coordinator = Automation(repo, args.run_id if args.command in ("run", "recover-plan-review") else "setup")
         try:
+            if args.command == "recover-plan-review":
+                coordinator.recover_plan_review()
+                return 0
             if args.command == "prepare" or args.prepare:
                 existing = [p for p in MANAGED if (repo.root / p).exists()]
                 coordinator.commit_paths(existing, "Set up automated Quantum Chess cleanup workflow")

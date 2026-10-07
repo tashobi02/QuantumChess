@@ -37,6 +37,7 @@ obi-agentic-workflow/
 # Local workflow demos, worktrees, and runtime artifacts.
 .local/
 .agentflow-run/
+.serena/
 *.db-journal
 *.db-wal
 *.db-shm

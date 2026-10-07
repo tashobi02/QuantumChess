@@ -11,7 +11,7 @@ import unittest
 RUNTIME = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RUNTIME))
 from agentflow import Fail, Flow, Repo, Task, write_json
-from automate import validate_plan
+from automate import Automation, validate_plan
 
 
 STUB = r'''
@@ -24,6 +24,12 @@ log = pathlib.Path(os.environ['FAKE_LOG'])
 old = log.read_text() if log.exists() else ''
 with log.open('a') as f: f.write(mode + ':' + name + '\n')
 if os.environ.get('FAKE_SLOW'): time.sleep(30)
+if mode == 'plan' and name == 'sol' and os.environ.get('FAKE_TOOL_METADATA'):
+    (cwd / '.serena').mkdir(exist_ok=True)
+    (cwd / '.serena/project.yml').write_text('project_name: test\n')
+    (cwd / '.serena/.gitignore').write_text('/cache\n')
+if mode == 'plan' and name == 'sol' and os.environ.get('FAKE_SOURCE_EDIT'):
+    (cwd / 'main.py').write_text('print("modified source")\n')
 if mode == 'plan' and name == 'opus':
     task = {'objective': 'Remove the unused private helper module', 'classification': 'REMOVE',
             'risk': 'low', 'evidence': 'No callers; main.py is independent of backend/unused.py',
@@ -228,6 +234,49 @@ class AutomationIntegration(unittest.TestCase):
         self.run_auto(expected=1)
         self.assertEqual(self.state()["status"], "BLOCKED")
         self.assertNotIn("tasks", self.state())
+
+    def test_generated_tool_metadata_does_not_block_read_only_review(self):
+        self.env["FAKE_TOOL_METADATA"] = "1"
+        self.run_auto("--audit-only")
+        self.assertEqual(self.state()["status"], "AUDIT_COMPLETE")
+        repo = Repo(self.root)
+        snapshot = repo.wt_root / "plan-offline"
+        self.assertTrue((snapshot / ".serena/project.yml").exists())
+        self.assertEqual(repo.dirty(snapshot), [])
+
+    def test_actual_source_edit_still_blocks_read_only_review(self):
+        self.env["FAKE_SOURCE_EDIT"] = "1"
+        self.run_auto("--audit-only", expected=1)
+        self.assertEqual(self.state()["status"], "BLOCKED")
+        self.assertIn("main.py", self.state()["error"])
+        self.assertFalse((self.root / ".git/agentflow/automation/offline/plan-review.json").exists())
+
+    def test_recover_existing_approval_without_another_model_call(self):
+        self.env["FAKE_TOOL_METADATA"] = "1"
+        self.run_auto("--audit-only")
+        directory = self.root / ".git/agentflow/automation/offline"
+        (directory / "plan-review.json").unlink()
+        state = self.state()
+        state.update(status="BLOCKED", error="Read-only plan-review changed the planning checkout")
+        write_json(directory / "state.json", state)
+        calls = Path(self.env["FAKE_LOG"]).read_text()
+        self.call(sys.executable, "agentflow/automate.py", "recover-plan-review", "--run-id", "offline",
+                  env=self.env)
+        self.assertEqual(self.state()["status"], "PLANNED")
+        self.assertEqual(Path(self.env["FAKE_LOG"]).read_text(), calls)
+        self.run_auto()
+        self.assertEqual(self.state()["status"], "COMPLETE")
+
+    def test_ignored_tool_directory_cannot_hide_tracked_edits(self):
+        repo = Repo(self.root)
+        repo.ensure_store()
+        path = self.root / ".serena/project.yml"
+        path.parent.mkdir()
+        path.write_text("original\n")
+        self.call("git", "add", "-f", ".serena/project.yml")
+        self.call("git", "commit", "-qm", "tracked metadata")
+        path.write_text("modified\n")
+        self.assertIn(".serena/project.yml", repo.dirty(self.root))
 
     def test_stale_or_missing_approvals_block_integration(self):
         self.run_auto()
