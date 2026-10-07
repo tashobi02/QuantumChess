@@ -142,15 +142,6 @@ class ChessBoard:
 				return piece
 		return None
 	
-	def get_all_pieces_at(self, position: Position) -> List[Tuple[Piece, float]]:
-		"""Get all pieces that might be at position with their probabilities."""
-		result = []
-		for piece in self.pieces:
-			prob = piece.is_at(position)
-			if prob > 0.0:
-				result.append((piece, prob))
-		return result
-	
 	def copy(self) -> "ChessBoard":
 		"""Create a deep copy of the board state."""
 		return copy.deepcopy(self)
