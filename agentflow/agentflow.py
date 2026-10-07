@@ -515,6 +515,8 @@ class Flow:
             "checks": "\n".join(f"- [{c['id']}] {c['cmd']}  (covers {', '.join(c.get('covers', [])) or '-'})"
                                 for c in spec["checks"]),
             "repair": repair,
+            "task_definition_commit": st.get("task_definition_commit", st["base_sha"]),
+            "task_blob": st["task_blob"],
         }
         tpl = (self.repo.root / "agentflow" / "prompts" / "builder.md").read_text()
         return string.Template(tpl).substitute(values)
@@ -792,6 +794,8 @@ class Flow:
             values = {"agent": agent.name, "task_id": tid, "objective": task.spec["objective"],
                       "base_sha": st["base_sha"], "candidate_sha": cand, "worktree": str(rwt),
                       "builder": st["agent"], "result_path": f"{RUN_DIR}/result.json",
+                      "task_definition_commit": st.get("task_definition_commit", st["base_sha"]),
+                      "task_blob": st["task_blob"],
                       "acceptance": "\n".join(f"- {a['id']}: {a['text']}" for a in task.spec["acceptance"]),
                       "checks": "\n".join(f"- [{c['id']}] {'PASS' if c['passed'] else 'FAIL'} exit={c['exit_code']}: "
                                           f"{c['cmd']}" for c in handoff["checks"]),
@@ -1090,6 +1094,53 @@ class Flow:
             task.save(st, f"UNBLOCKED by human (+{extra} attempt): {reason}")
         print(f"{tid}: REVISE; budget now {st['attempts']}/{task.limit(st)} attempts. Reason recorded.")
 
+    def amend_task(self, tid: str, reason: str) -> None:
+        """Pin a committed acceptance clarification and re-review the existing candidate."""
+        repo, task = self.repo, Task(self.repo, tid)
+        with task.lock():
+            st = task.state()
+            if st["status"] not in ("BLOCKED", "READY_FOR_REVIEW") or not st.get("candidate_sha"):
+                raise Fail("Acceptance amendment requires a blocked/reviewable frozen candidate")
+            if repo.git("branch", "--show-current") != "Dev":
+                raise Fail("Commit the acceptance clarification on Dev")
+            if repo.git("status", "--porcelain", "--", task.rel):
+                raise Fail("Commit the amended task definition before pinning it")
+            definition_commit = repo.sha("Dev")
+            blob = repo.git("rev-parse", f"{definition_commit}:{task.rel}")
+            old = tomllib.loads(repo.git("cat-file", "blob", st["task_blob"]))
+            new = task.spec
+            if blob == st["task_blob"]:
+                raise Fail("Task definition has not changed")
+            if ({k: v for k, v in old.items() if k != "acceptance"}
+                    != {k: v for k, v in new.items() if k != "acceptance"}
+                    or [a["id"] for a in old["acceptance"]] != [a["id"] for a in new["acceptance"]]):
+                raise Fail("Only acceptance text may be clarified; writable scope, checks and roles must stay fixed")
+            if repo.sha(st["branch"]) != st["candidate_sha"] or repo.dirty(Path(st["worktree"])):
+                raise Fail("Candidate moved or has uncommitted edits; cannot amend its review contract")
+            directory = task.dir / f"attempt-{st['attempts']}"
+            handoff = read_json(directory / "handoff.json")
+            checks = self.run_checks(new["checks"], st, Path(st["worktree"]), directory)
+            if not all(c["passed"] for c in checks) or repo.dirty(Path(st["worktree"])):
+                raise Fail("Existing candidate no longer passes the unchanged checks")
+            revision = len(st.get("amendments", [])) + 1
+            write_json(task.dir / f"amendment-{revision}.json", {
+                "reason": reason, "at": now(), "candidate_sha": st["candidate_sha"],
+                "old_task_blob": st["task_blob"], "new_task_blob": blob,
+                "definition_commit": definition_commit, "old_acceptance": old["acceptance"],
+                "new_acceptance": new["acceptance"], "invalidated_approvals": st.get("approvals", [])})
+            write_json(directory / f"handoff-before-amendment-{revision}.json", handoff)
+            handoff["inputs"]["task_file"].update(blob=blob, definition_commit=definition_commit)
+            handoff.update(acceptance=new["acceptance"], checks=checks, status="READY_FOR_REVIEW",
+                           next_action=f"agentflow review {tid}")
+            write_json(directory / "handoff.json", handoff)
+            (directory / "handoff.md").write_text(render_handoff(handoff))
+            st.setdefault("amendments", []).append({"revision": revision, "reason": reason,
+                                                    "definition_commit": definition_commit})
+            st.update(task_blob=blob, task_definition_commit=definition_commit, approvals=[],
+                      reviewed_sha=None, status="READY_FOR_REVIEW")
+            task.save(st, f"Acceptance clarification {revision}: {reason}; all prior approvals invalidated")
+        print(f"{tid}: READY_FOR_REVIEW; unchanged candidate {st['candidate_sha'][:12]}, all gates required again")
+
     def prompt(self, tid: str) -> None:
         task = Task(self.repo, tid)
         st = task.state()
@@ -1365,6 +1416,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("task")
     p.add_argument("--reason", required=True)
     p.add_argument("--extra-attempts", type=int, default=1, choices=(1, 2))
+    p = sub.add_parser("amend-task", help="pin committed acceptance clarification and repeat all gates")
+    p.add_argument("task")
+    p.add_argument("--reason", required=True)
     p = sub.add_parser("_supervise")
     p.add_argument("task")
     p.add_argument("phase", choices=("build", "review"))
@@ -1402,6 +1456,8 @@ def main(argv: list[str] | None = None) -> int:
             flow.shelve(args.task)
         elif args.cmd == "unblock":
             flow.unblock(args.task, args.reason, args.extra_attempts)
+        elif args.cmd == "amend-task":
+            flow.amend_task(args.task, args.reason)
         elif args.cmd == "prompt":
             flow.prompt(args.task)
         elif args.cmd == "open":

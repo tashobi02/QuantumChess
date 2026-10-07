@@ -64,8 +64,10 @@ else:
     revise = mode == 'test' and name == 'opus' and os.environ.get('FAKE_REVISE') and 'test:opus' not in old
     revise = revise or (mode == 'plan' and name == 'sol' and os.environ.get('FAKE_PLAN_REVISE') and 'plan:sol' not in old)
     wrong = os.environ.get('FAKE_WRONG_SHA') and mode == 'review'
+    spec_block = (mode == 'review' and name == 'sol' and os.environ.get('FAKE_SPEC_BLOCK')
+                  and task['acceptance'][0]['text'] == 'Unused module removed and help retained')
     data = {'task_id': tid, 'candidate_sha': '0' * 40 if wrong else head,
-            'verdict': 'REVISE' if revise else 'APPROVED', 'criteria': criteria,
+            'verdict': 'BLOCKED' if spec_block else ('REVISE' if revise else 'APPROVED'), 'criteria': criteria,
             'findings': [{'id': 'F1', 'severity': 'major', 'location': 'tests/test_cleanup.py:1',
                           'evidence': 'help characterization missing', 'fix': 'add help coverage'}]
                           if revise else [], 'coverage': 'source and checks', 'limitations': []}
@@ -287,6 +289,45 @@ class AutomationIntegration(unittest.TestCase):
         write_json(task.state_path, state)
         with self.assertRaisesRegex(Fail, "missing or stale"):
             Flow(repo).integrate(task.spec["wave"], True)
+
+    def test_acceptance_amendment_reuses_code_but_repeats_all_approvals(self):
+        self.env["FAKE_SPEC_BLOCK"] = "1"
+        self.run_auto(expected=1)
+        repo = Repo(self.root)
+        task = Task(repo, self.state()["tasks"][0])
+        before = task.state()
+        self.assertEqual(before["status"], "BLOCKED")
+        self.assertEqual(len(before["approvals"]), 1)
+        path = self.root / task.rel
+        path.write_text(path.read_text().replace("Unused module removed and help retained",
+                                                "Unused implementation removed; metadata excluded; help retained"))
+        self.call("git", "add", task.rel)
+        self.call("git", "commit", "-qm", "Clarify acceptance search scope")
+        self.call(sys.executable, "agentflow/agentflow.py", "amend-task", task.id,
+                  "--reason", "Exclude self-referential metadata from symbol absence", env=self.env)
+        after = task.state()
+        self.assertEqual(after["status"], "READY_FOR_REVIEW")
+        self.assertEqual(after["candidate_sha"], before["candidate_sha"])
+        self.assertEqual(after["approvals"], [])
+        self.assertNotEqual(after["task_blob"], before["task_blob"])
+        self.run_auto()
+        self.assertEqual(task.state()["status"], "INTEGRATED")
+        self.assertEqual(task.state()["attempts"], 1)
+        self.assertEqual(len(task.state()["approvals"]), 4)
+        self.assertEqual(Path(self.env["FAKE_LOG"]).read_text().count("build:"), 1)
+
+    def test_acceptance_amendment_cannot_expand_writable_scope(self):
+        self.env["FAKE_SPEC_BLOCK"] = "1"
+        self.run_auto(expected=1)
+        repo = Repo(self.root)
+        task = Task(repo, self.state()["tasks"][0])
+        path = self.root / task.rel
+        path.write_text(path.read_text().replace('allowed_paths = [', 'allowed_paths = ["main.py", '))
+        self.call("git", "add", task.rel)
+        self.call("git", "commit", "-qm", "Try to expand scope")
+        self.call(sys.executable, "agentflow/agentflow.py", "amend-task", task.id,
+                  "--reason", "Invalid scope expansion", env=self.env, expected=1)
+        self.assertEqual(task.state()["status"], "BLOCKED")
 
 
 if __name__ == "__main__":

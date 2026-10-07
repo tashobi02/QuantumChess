@@ -30,7 +30,7 @@ text = "Coordinator gates pass: compileall, full pytest with dummy SDL, CLI help
 
 [[acceptance]]
 id = "AC5"
-text = "Repo-wide grep for has_quantum_piece, get_safe_split_moves, QUANTUM_INJECT, SPLIT_TRIGGER_INTERVAL and FORCED_SPLIT_MOVE_LIMIT returns no matches."
+text = "A search of production Python source only (main.py plus all .py files under backend/ and frontend/, excluding task/coordinator metadata, documentation, generated reports and tests) for has_quantum_piece, get_safe_split_moves, QUANTUM_INJECT, SPLIT_TRIGGER_INTERVAL and FORCED_SPLIT_MOVE_LIMIT returns no matches."
 
 [[checks]]
 id = "gate1"

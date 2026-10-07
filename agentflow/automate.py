@@ -112,6 +112,8 @@ class Automation:
         self.state = read_json(self.state_path, {"run_id": run_id, "status": "NEW", "calls": 0})
 
     def save(self, status: str, **values):
+        if status != "BLOCKED" and "error" not in values:
+            self.state.pop("error", None)
         self.state.update(status=status, **values)
         write_json(self.state_path, self.state)
         print(f"automation {self.run_id}: {status}", flush=True)

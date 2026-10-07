@@ -131,3 +131,19 @@ the coordinator can recover an already-successful saved approval without another
 Recovery requires clean tracked source, the original HEAD, identical plan context and reviewer
 prompt, the configured pinned command, exit zero, and an APPROVED report for the exact baseline.
 A failed/rejected reviewer, changed source or changed plan cannot use this recovery.
+
+## Acceptance clarifications after a candidate exists
+
+When a criterion accidentally counts task metadata as a runtime reference, the coordinator
+can clarify only the acceptance text, commit it on Dev, and pin that amendment:
+
+```bash
+python3 agentflow/agentflow.py amend-task <task-id> --reason "Clarify production-source search scope"
+```
+
+The command refuses scope, role, check or criterion-ID changes. It reruns the unchanged checks,
+keeps the exact source candidate, records old/new task blobs and the reason, and invalidates
+all approvals. Both reviews and both testing gates must pass again under the revised contract.
+The explicit task-definition commit in prompts supersedes the older TOML inside the candidate
+checkout. Search for absent implementation symbols in main.py and Python files in backend/
+and frontend/; task definitions, reports and tests may quote the names without being consumers.

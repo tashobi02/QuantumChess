@@ -32,3 +32,8 @@ returning exactly the same JSON as your final message. Use exactly these keys:
 {"task_id": "$task_id", "status": "done" or "blocked", "summary": "<3 sentences max>",
  "changed_files": ["..."], "checks_run": [{"command": "...", "exit_code": 0, "notes": "..."}],
  "unverified": ["..."], "blockers": ["..."], "next_action": "..."}
+
+Authoritative task definition: commit $task_definition_commit, blob $task_blob.
+If the coordinator amended the task after the source baseline, the acceptance criteria in
+this prompt (and .agentflow-run/context/task.json for review/testing) supersede the historical
+TOML inside the source checkout. The source candidate and its base remain the SHAs above.

@@ -15,3 +15,4 @@
 | 2026-10-07 | Alternate task owners and run tasks sequentially | Avoid overlapping edits and simplify recovery; two-session global cap still applies |
 | 2026-10-07 | Automatic setup/task/candidate/report commits; integration in separate worktree | Necessary for pinned worktree inputs; no automatic merge into Dev or push |
 | 2026-10-07 | Three tiny live model probes permitted during setup | User requested working CLI automation; all requested profiles passed; a full live cleanup run is not setup verification |
+| 2026-10-07 | Clarify generated AC5 absence checks to production Python source, excluding quoted task/report/test metadata | Codex verified candidate behavior but blocked the literal repo-wide grep because the criterion matched itself; all approvals must be repeated after this contract clarification |

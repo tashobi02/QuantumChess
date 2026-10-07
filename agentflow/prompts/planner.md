@@ -26,3 +26,8 @@ Propose no more than the stated maximum tasks. If no safe candidates exist, retu
 and explain deferred/uncertain items. Do not invent work to fill the task limit.
 Working-feature retirement, large consolidations and uncertain candidates go in deferred.
 If repair findings are supplied, revise the plan to resolve them within the same constraints.
+
+For symbol-absence acceptance criteria, search production Python in main.py, backend/ and
+frontend/ only. Explicitly exclude coordinator/task metadata, docs, reports, caches and tests
+that quote removed names. Do not require a literal repository-wide zero-match search: task
+definitions necessarily mention the targets. Runtime-consumer discovery still spans all code.

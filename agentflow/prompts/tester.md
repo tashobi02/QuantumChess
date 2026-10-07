@@ -41,3 +41,8 @@ You may rerun only the task's listed check commands using Bash if available. Do 
 interaction, timing, replay or database behavior based solely on source inspection. Any required
 behavior that lacks evidence is not_verified and cannot receive APPROVED. Propose characterization
 tests within the task's allowed surface if needed. Do not edit tests or application source.
+
+Authoritative task definition: commit $task_definition_commit, blob $task_blob.
+If the coordinator amended the task after the source baseline, the acceptance criteria in
+this prompt (and .agentflow-run/context/task.json for review/testing) supersede the historical
+TOML inside the source checkout. The source candidate and its base remain the SHAs above.

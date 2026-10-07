@@ -34,3 +34,8 @@ case return the same JSON as your final message, with exactly these keys:
  "findings": [{"id": "F1", "severity": "critical|major|minor|info", "location": "file:line",
                "evidence": "...", "fix": "..."}],
  "coverage": "what you actually inspected", "limitations": ["..."]}
+
+Authoritative task definition: commit $task_definition_commit, blob $task_blob.
+If the coordinator amended the task after the source baseline, the acceptance criteria in
+this prompt (and .agentflow-run/context/task.json for review/testing) supersede the historical
+TOML inside the source checkout. The source candidate and its base remain the SHAs above.

@@ -30,7 +30,7 @@ text = "Coordinator gates pass: compileall, full pytest with dummy SDL, CLI help
 
 [[acceptance]]
 id = "AC5"
-text = "Repo-wide grep for king_threat_pressure and `def mobility` returns no matches."
+text = "A search of production Python source only (main.py plus all .py files under backend/ and frontend/, excluding task/coordinator metadata, documentation, generated reports and tests) for king_threat_pressure and `def mobility` returns no matches."
 
 [[checks]]
 id = "gate1"
