@@ -17,7 +17,6 @@ from backend.quantum.models import QuantumPiece
 from backend.state import PieceType, Position
 
 FIXED_SEARCH_DEPTH = 2
-MAX_ACTIONS = 20
 MAX_TOTAL_BRANCHES = 20
 MAX_BRANCH_PER_PIECE = 3
 DEFAULT_MOVE_TIME_LIMIT_MS = 500
@@ -50,27 +49,13 @@ EV_WEIGHT = 0.7
 # never override a material advantage — it only breaks ties in equal positions.
 QUANTUM_BONUS_PER_BRANCH = 0.3
 
-# Quantum injection: occasionally force a safe split move early in the game.
-# Applied POST-minimax so the full search always runs to completion first.
-QUANTUM_INJECT_MOVE_LIMIT = 6    # only inject within the first N plies
-QUANTUM_INJECT_MARGIN     = 2.0  # split must score no worse than best − margin
-QUANTUM_INJECT_PROB       = 0.20 # 20 % chance of injection when conditions are met
-
 # Blunder prevention: any evaluated action scoring below (best − BLUNDER_THRESHOLD)
 # is considered unsafe and excluded from all post-minimax override mechanisms.
 BLUNDER_THRESHOLD = 5.0
 
-# Deterministic split interval: every SPLIT_TRIGGER_INTERVAL full moves the bot
-# will play the highest-scoring safe non-blunder split move if one exists.
-SPLIT_TRIGGER_INTERVAL = 4
-
 # Trade filter: block a capture where the mover loses ≥ TRADE_FILTER_THRESHOLD
 # more than it gains, unless the minimax already justifies it via score.
 TRADE_FILTER_THRESHOLD = 2.0  # any piece taking a piece worth ≥2 less is flagged
-
-# Forced-split move limit: if no own piece is in superposition and a safe split
-# exists, prefer it on moves up to and including this full-move number.
-FORCED_SPLIT_MOVE_LIMIT = 10
 
 # Root-level tactical filter applied as the final override after all minimax logic.
 TACTICAL_CHECK_TOP_N    = 5    # number of top minimax actions to probe (1-ply)
@@ -458,41 +443,12 @@ def _is_bad_trade_capture(
     return mv >= cv + TRADE_FILTER_THRESHOLD
 
 
-def has_quantum_piece(engine: QuantumChessEngine, color: Color) -> bool:
-    """True if any non-eliminated piece of `color` occupies more than one square."""
-    return any(
-        len(p.branches) > 1
-        for p in engine.board.pieces.values()
-        if p.color == color and not p.is_eliminated()
-    )
-
-
 def count_quantum_pieces(engine: QuantumChessEngine, color: Color) -> int:
     """Return the number of non-eliminated pieces of `color` in superposition (>1 branch)."""
     return sum(
         1 for p in engine.board.pieces.values()
         if p.color == color and not p.is_eliminated() and len(p.branches) > 1
     )
-
-
-def get_safe_split_moves(
-    action_worst_scores: dict[BotAction, float],
-    *,
-    margin: float = 5.0,
-) -> list[BotAction]:
-    """Return evaluated split moves within `margin` of the best minimax score.
-
-    Uses a wider margin than the existing split mechanisms (default 5.0 vs 2.0)
-    so the quantum enforcement rules are rarely blocked by score constraints.
-    Only considers actions already evaluated by minimax; ignores unevaluated splits.
-    """
-    if not action_worst_scores:
-        return []
-    best = max(action_worst_scores.values())
-    return [
-        a for a, s in action_worst_scores.items()
-        if a.action_kind == ActionKind.SPLIT and s >= best - margin
-    ]
 
 
 # ── Opening book ─────────────────────────────────────────────────────────────
