@@ -78,6 +78,9 @@ class Repo:
         if self.common.name != ".git":
             raise Fail("Bare repositories are not supported; use a normal checkout")
         self.root = self.common.parent
+        env_bin = self.root / ".venv/bin"
+        if env_bin.is_dir():
+            os.environ["PATH"] = str(env_bin) + os.pathsep + os.environ["PATH"]
         self.store = self.common / "agentflow"
         cfg_path = self.root / "agentflow" / "config.toml"
         if not cfg_path.exists():
@@ -1119,10 +1122,12 @@ class Flow:
                 raise Fail("Candidate moved or has uncommitted edits; cannot amend its review contract")
             directory = task.dir / f"attempt-{st['attempts']}"
             handoff = read_json(directory / "handoff.json")
-            checks = self.run_checks(new["checks"], st, Path(st["worktree"]), directory)
+            revision = len(st.get("amendments", [])) + 1
+            check_directory = task.dir / f"amendment-{revision}-checks"
+            check_directory.mkdir(exist_ok=True)
+            checks = self.run_checks(new["checks"], st, Path(st["worktree"]), check_directory)
             if not all(c["passed"] for c in checks) or repo.dirty(Path(st["worktree"])):
                 raise Fail("Existing candidate no longer passes the unchanged checks")
-            revision = len(st.get("amendments", [])) + 1
             write_json(task.dir / f"amendment-{revision}.json", {
                 "reason": reason, "at": now(), "candidate_sha": st["candidate_sha"],
                 "old_task_blob": st["task_blob"], "new_task_blob": blob,
