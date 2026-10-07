@@ -1,0 +1,53 @@
+id = "Cr20261007065042_04"
+wave = "cleanup-r20261007065042"
+objective = "In backend/state.py remove the unused method ChessBoard.get_all_pieces_at (lines 145-152). Keep ChessBoard.copy, get_piece_at, __repr__, Piece, Position, enums and the __main__ demo block unchanged. First add tests/test_classical_state_cleanup_characterization.py, which must pass before and after.\nRemoval evidence: Repo-wide search over all files finds get_all_pieces_at only at backend/state.py:145. The classical engine (backend/engine.py), GUI (frontend/pygame_app.py), replay_state.py and tests use get_piece_at / is_at only. There are no getattr or string references. List and Tuple imports remain used by ChessBoard attributes after removal.\nRetain: Classical gameplay in the GUI (ChessEngine move generation, castling, en passant, promotion, undo, DB tracking) and quantum code that shares Position/Piece/Color/PieceType behave identically. The removed method was never executed on any GUI, save or replay path.\nAdd characterization coverage before removing behavior where needed. Do not delete or weaken tests, retire working features, or change game rules."
+owner = "codex"
+reviewer = "claude_opus"
+reviewers = ["claude_opus", "codex"]
+testers = ["claude_opus", "codex"]
+base = "Dev"
+depends_on = []
+inputs = ["AGENTS.md", "docs/brief.md", "docs/non-goals.md", "docs/QUALITY_GATES.md"]
+allowed_paths = ["backend/state.py", "tests/test_classical_state_cleanup_characterization.py"]
+outputs = ["backend/state.py", "tests/test_classical_state_cleanup_characterization.py"]
+allow_same_tool_review = true
+
+[[acceptance]]
+id = "AC1"
+text = "ChessBoard.get_all_pieces_at is absent and backend/state.py has no other changes."
+
+[[acceptance]]
+id = "AC2"
+text = "New tests/test_classical_state_cleanup_characterization.py passes on baseline and candidate. It covers: a new ChessBoard has 32 pieces with white to move; get_piece_at(Position.from_algebraic('e1')) is the white king; Piece.is_at returns the stored probability or 0.0; ChessBoard.copy() is independent of the original; repr ends with the 'a b c d e f g h' file line; ChessEngine().make_move(e2, e4) succeeds and flips the turn to black; importing frontend.pygame_app under SDL_VIDEODRIVER=dummy and SDL_AUDIODRIVER=dummy succeeds (headless import evidence for the GUI module)."
+
+[[acceptance]]
+id = "AC3"
+text = "Existing tests/test_engine_special_moves.py and tests/test_database.py pass unchanged."
+
+[[acceptance]]
+id = "AC4"
+text = "Coordinator gates pass: compileall, full pytest with dummy SDL, CLI help and simulate help."
+
+[[acceptance]]
+id = "AC5"
+text = "Repo-wide grep for get_all_pieces_at returns no matches."
+
+[[checks]]
+id = "gate1"
+cmd = "SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python3 -m pytest -q tests"
+covers = []
+
+[[checks]]
+id = "gate2"
+cmd = "python3 -m compileall -q main.py backend frontend"
+covers = []
+
+[[checks]]
+id = "gate3"
+cmd = "python3 main.py --cli --help"
+covers = []
+
+[[checks]]
+id = "gate4"
+cmd = "python3 main.py --cli simulate --help"
+covers = []

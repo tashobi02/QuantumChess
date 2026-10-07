@@ -1,0 +1,53 @@
+id = "Cr20261007065042_03"
+wave = "cleanup-r20261007065042"
+objective = "In backend/ai/evaluation.py remove the unused public helpers mobility (lines 69-71) and king_threat_pressure (lines 116-123). Keep all other functions and constants unchanged, including king_threat_from_actions, capture_pressure_from_actions, expected_capture_value and score_position. First add tests/test_evaluation_cleanup_characterization.py, which must pass before and after.\nRemoval evidence: Repo-wide search (all .py and non-.py files) shows `mobility(` and king_threat_pressure only at their definitions. backend/ai/__init__.py exports only PIECE_VALUES, repetition_key and score_position from this module. Importers (controllers.py:12-17, simple_minimax.py:11, simulation.py:12-17, tests/test_ai_simulation.py:17) import other names only. score_position computes mobility and king threat inline from enumerate_legal_actions and king_threat_from_actions.\nRetain: score_position weights and outputs are unchanged, so all bot decisions, simulation analytics (expected_material, live_branch_count, king_existence_probability) and repetition_key hashing are unchanged.\nAdd characterization coverage before removing behavior where needed. Do not delete or weaken tests, retire working features, or change game rules."
+owner = "claude_sonnet"
+reviewer = "claude_opus"
+reviewers = ["claude_opus", "codex"]
+testers = ["claude_opus", "codex"]
+base = "Dev"
+depends_on = []
+inputs = ["AGENTS.md", "docs/brief.md", "docs/non-goals.md", "docs/QUALITY_GATES.md"]
+allowed_paths = ["backend/ai/evaluation.py", "tests/test_evaluation_cleanup_characterization.py"]
+outputs = ["backend/ai/evaluation.py", "tests/test_evaluation_cleanup_characterization.py"]
+allow_same_tool_review = true
+
+[[acceptance]]
+id = "AC1"
+text = "mobility and king_threat_pressure are absent from backend/ai/evaluation.py. enumerate_legal_actions is still imported because score_position uses it. Nothing else changes."
+
+[[acceptance]]
+id = "AC2"
+text = "New tests/test_evaluation_cleanup_characterization.py passes on baseline and candidate. It covers: score_position returns +100000.0 / -100000.0 when board.winner is the scoring color or the opponent; king_threat_from_actions sums defender-king probability over capture actions on a fixed position (e.g. a white rook with a clear file to a black king with p=1.0 gives 1.0); expected_capture_value is 0.0 for non-capture actions; score_position on a fixed seeded position returns the same value on repeated calls."
+
+[[acceptance]]
+id = "AC3"
+text = "Existing tests/test_ai_simulation.py passes unchanged."
+
+[[acceptance]]
+id = "AC4"
+text = "Coordinator gates pass: compileall, full pytest with dummy SDL, CLI help and simulate help."
+
+[[acceptance]]
+id = "AC5"
+text = "Repo-wide grep for king_threat_pressure and `def mobility` returns no matches."
+
+[[checks]]
+id = "gate1"
+cmd = "SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python3 -m pytest -q tests"
+covers = []
+
+[[checks]]
+id = "gate2"
+cmd = "python3 -m compileall -q main.py backend frontend"
+covers = []
+
+[[checks]]
+id = "gate3"
+cmd = "python3 main.py --cli --help"
+covers = []
+
+[[checks]]
+id = "gate4"
+cmd = "python3 main.py --cli simulate --help"
+covers = []

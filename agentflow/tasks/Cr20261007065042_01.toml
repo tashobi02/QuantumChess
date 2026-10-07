@@ -1,0 +1,53 @@
+id = "Cr20261007065042_01"
+wave = "cleanup-r20261007065042"
+objective = "In backend/ai/controllers.py remove dead private search code: HeuristicV2BotController._score_my_action (lines 258-270), HeuristicV2BotController._three_ply_score (lines 333-413), HeuristicV2BotController._best_counter_score (lines 415-464, only caller is _three_ply_score), and HybridBotController._anti_repetition_adjustment (lines 1168-1180). Do not change dataclass fields, constructor signatures, choose_action, _two_ply_score, _reply_priority, _root_priority, HeuristicV2/MCTS _anti_repetition_adjustment, the catalog or build_controller. First add tests/test_controller_cleanup_characterization.py, which must pass both before and after the removal.\nRemoval evidence: Repo-wide search (all .py and non-.py files) finds _score_my_action and _three_ply_score only at their definitions. _best_counter_score is referenced only at controllers.py:396 inside _three_ply_score. The calls to _anti_repetition_adjustment at controllers.py:497 (HeuristicV2._root_priority) and :864 (MCTS._policy_priority) are self-calls in those classes. HybridBotController has no subclasses and never calls its own copy. No getattr or string references exist. The removed methods never execute, so the RNG draw order and decisions are unchanged.\nRetain: All controller keys (human, random_v1, heuristic_v1, heuristic_v2, simple_minimax_v1, mcts_v1, hybrid_v1) build and choose actions exactly as before. HeuristicV2 still runs strict 2-ply maximin (diagnostics search_mode 'maximin_2ply'). HeuristicV2 and MCTS anti-repetition penalties stay at -1.8 and -0.9. Hybrid still runs heuristic-primary with MCTS suggestion. Constructor kwargs max_root_candidates, max_reply_candidates, search_depth, max_deepening_candidates and max_counter_candidates are still accepted. CLI botmatch/simulate and GUI bot play are unaffected.\nAdd characterization coverage before removing behavior where needed. Do not delete or weaken tests, retire working features, or change game rules."
+owner = "claude_sonnet"
+reviewer = "claude_opus"
+reviewers = ["claude_opus", "codex"]
+testers = ["claude_opus", "codex"]
+base = "Dev"
+depends_on = []
+inputs = ["AGENTS.md", "docs/brief.md", "docs/non-goals.md", "docs/QUALITY_GATES.md"]
+allowed_paths = ["backend/ai/controllers.py", "tests/test_controller_cleanup_characterization.py"]
+outputs = ["backend/ai/controllers.py", "tests/test_controller_cleanup_characterization.py"]
+allow_same_tool_review = true
+
+[[acceptance]]
+id = "AC1"
+text = "The four named methods are absent from backend/ai/controllers.py and no other code changes in that file, apart from removing imports that are now unused (if any)."
+
+[[acceptance]]
+id = "AC2"
+text = "New tests/test_controller_cleanup_characterization.py passes on both baseline and candidate. It covers: (a) two HeuristicV2BotController instances with the same seed and move_time_limit_ms=None return the same action and chosen_score on a small fixed position; (b) HeuristicV2BotController and MCTSBotController _anti_repetition_adjustment return -1.8 and -0.9 for an immediate reversal of the previous regular move, and 0.0 otherwise; (c) HeuristicV2BotController accepts all five tuning kwargs; (d) build_controller works for every CONTROLLER_CATALOG key."
+
+[[acceptance]]
+id = "AC3"
+text = "Existing tests/test_ai_simulation.py passes unchanged, including test_heuristic_v2_matches_strict_maximin and test_hybrid_v1_prefers_promotion."
+
+[[acceptance]]
+id = "AC4"
+text = "Coordinator gates pass: compileall, full pytest with dummy SDL, `python3 main.py --cli --help`, `python3 main.py --cli simulate --help`."
+
+[[acceptance]]
+id = "AC5"
+text = "Repo-wide grep for _score_my_action, _three_ply_score and _best_counter_score returns no matches after the change."
+
+[[checks]]
+id = "gate1"
+cmd = "SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python3 -m pytest -q tests"
+covers = []
+
+[[checks]]
+id = "gate2"
+cmd = "python3 -m compileall -q main.py backend frontend"
+covers = []
+
+[[checks]]
+id = "gate3"
+cmd = "python3 main.py --cli --help"
+covers = []
+
+[[checks]]
+id = "gate4"
+cmd = "python3 main.py --cli simulate --help"
+covers = []

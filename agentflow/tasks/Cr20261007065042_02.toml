@@ -1,0 +1,53 @@
+id = "Cr20261007065042_02"
+wave = "cleanup-r20261007065042"
+objective = "In backend/ai/simple_minimax.py remove the dead public helpers has_quantum_piece (lines 461-467) and get_safe_split_moves (lines 478-495). Remove the never-read constants QUANTUM_INJECT_MOVE_LIMIT, QUANTUM_INJECT_MARGIN, QUANTUM_INJECT_PROB (lines 53-57, with their comment block), SPLIT_TRIGGER_INTERVAL (lines 63-65, with comment) and FORCED_SPLIT_MOVE_LIMIT (lines 71-73, with comment). Remove the first, duplicate `MAX_ACTIONS = 20` assignment at line 20 and keep the identical assignment at line 36. Keep count_quantum_pieces, _GreedySampler, CLASSICAL_MODE and all debug flags. First add tests/test_simple_minimax_cleanup_characterization.py, which must pass before and after.\nRemoval evidence: Repo-wide search (all files) finds has_quantum_piece, get_safe_split_moves, QUANTUM_INJECT_*, SPLIT_TRIGGER_INTERVAL and FORCED_SPLIT_MOVE_LIMIT only at their definitions in simple_minimax.py. None are re-exported by backend/ai/__init__.py or referenced via getattr or strings. MAX_ACTIONS is bound to 20 at both line 20 and line 36 and is only read inside functions at runtime (lines 215, 221, 225, 1320), so dropping the first binding leaves the value at 20.\nRetain: SplitMind (simple_minimax_v1) keeps its opening book, candidate caps (MAX_REGULAR 12 / MAX_SPLIT 4 / MAX_MERGE 4 / MAX_ACTIONS 20), expectiminimax scoring, tactical override, quantum FORCE/PERIODIC/PREFER override using count_quantum_pieces, fallback logic and diagnostics. It remains the public bot in automated_controller_keys and the CLI.\nAdd characterization coverage before removing behavior where needed. Do not delete or weaken tests, retire working features, or change game rules."
+owner = "codex"
+reviewer = "claude_opus"
+reviewers = ["claude_opus", "codex"]
+testers = ["claude_opus", "codex"]
+base = "Dev"
+depends_on = []
+inputs = ["AGENTS.md", "docs/brief.md", "docs/non-goals.md", "docs/QUALITY_GATES.md"]
+allowed_paths = ["backend/ai/simple_minimax.py", "tests/test_simple_minimax_cleanup_characterization.py"]
+outputs = ["backend/ai/simple_minimax.py", "tests/test_simple_minimax_cleanup_characterization.py"]
+allow_same_tool_review = true
+
+[[acceptance]]
+id = "AC1"
+text = "has_quantum_piece, get_safe_split_moves and the five named constants are absent. The module has exactly one MAX_ACTIONS assignment, still equal to 20. No other logic changes."
+
+[[acceptance]]
+id = "AC2"
+text = "New tests/test_simple_minimax_cleanup_characterization.py passes on baseline and candidate. It covers: MAX_ACTIONS == 20 and MAX_REGULAR + MAX_SPLIT + MAX_MERGE <= MAX_ACTIONS; count_quantum_pieces counts only multi-branch non-eliminated pieces of one color; _filter_actions_for_minimax returns at most MAX_ACTIONS regular actions with captures first; enforce_branch_limits caps per-piece branches at MAX_BRANCH_PER_PIECE and keeps probabilities summing to 1."
+
+[[acceptance]]
+id = "AC3"
+text = "Existing simple_minimax tests in tests/test_ai_simulation.py pass unchanged."
+
+[[acceptance]]
+id = "AC4"
+text = "Coordinator gates pass: compileall, full pytest with dummy SDL, CLI help and `simulate --help` (simple_minimax_v1 still listed as a choice)."
+
+[[acceptance]]
+id = "AC5"
+text = "Repo-wide grep for has_quantum_piece, get_safe_split_moves, QUANTUM_INJECT, SPLIT_TRIGGER_INTERVAL and FORCED_SPLIT_MOVE_LIMIT returns no matches."
+
+[[checks]]
+id = "gate1"
+cmd = "SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python3 -m pytest -q tests"
+covers = []
+
+[[checks]]
+id = "gate2"
+cmd = "python3 -m compileall -q main.py backend frontend"
+covers = []
+
+[[checks]]
+id = "gate3"
+cmd = "python3 main.py --cli --help"
+covers = []
+
+[[checks]]
+id = "gate4"
+cmd = "python3 main.py --cli simulate --help"
+covers = []
