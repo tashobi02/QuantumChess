@@ -1,0 +1,123 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "summary": {
+      "type": "string"
+    },
+    "inventory": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "purpose": {
+            "type": "string"
+          },
+          "consumers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "classification": {
+            "type": "string",
+            "enum": [
+              "KEEP",
+              "REMOVE",
+              "CONSOLIDATE",
+              "INVESTIGATE"
+            ]
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "uncertainty": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "purpose",
+          "consumers",
+          "classification",
+          "evidence",
+          "uncertainty"
+        ]
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "objective": {
+            "type": "string"
+          },
+          "classification": {
+            "type": "string",
+            "enum": [
+              "REMOVE"
+            ]
+          },
+          "risk": {
+            "type": "string",
+            "enum": [
+              "low"
+            ]
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "retained_behavior": {
+            "type": "string"
+          },
+          "allowed_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "removal_targets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "acceptance": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "objective",
+          "classification",
+          "risk",
+          "evidence",
+          "retained_behavior",
+          "allowed_paths",
+          "removal_targets",
+          "acceptance"
+        ]
+      }
+    },
+    "deferred": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "summary",
+    "inventory",
+    "tasks",
+    "deferred"
+  ]
+}

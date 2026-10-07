@@ -18,8 +18,25 @@ dist/
 .mypy_cache/
 .ruff_cache/
 
-.vscode/
+.vscode/*
+!.vscode/tasks.json
 
 .DS_Store
 Documentations/
 *.md
+
+obi-agentic-workflow/
+
+# Workflow runtime and shared project instructions must be versioned.
+!/AGENTS.md
+!/CLAUDE.md
+!/DESIGN.md
+!/agentflow/**/*.md
+!/docs/**/*.md
+
+# Local workflow demos, worktrees, and runtime artifacts.
+.local/
+.agentflow-run/
+*.db-journal
+*.db-wal
+*.db-shm

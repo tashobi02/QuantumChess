@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "probe": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "probe"
+  ]
+}

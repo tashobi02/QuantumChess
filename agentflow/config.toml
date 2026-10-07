@@ -1,0 +1,110 @@
+# agentflow configuration. Committed and shared by every worktree.
+# Command templates are argv lists. $cwd $last_message $schema_file $schema_json $prompt $port are
+# substituted; a token that is exactly "$allowed_tools" expands to several arguments.
+# Configured flags were checked against codex-cli 0.155.1 and Claude Code 2.1.292 (2026-10-07).
+# `agentflow doctor` re-checks every flag against the installed CLI's help after each update.
+
+[git]
+base = "Dev"                 # ref that new tasks branch from, unless a task sets `base`
+worktree_root = ".local/worktrees"            # default: ../<repo>-worktrees
+
+[limits]
+max_parallel_runs = 2         # concurrent agent runs, INCLUDING open manual sessions
+run_timeout_min = 30          # builder turn wall-clock limit (whole process group is killed)
+review_timeout_min = 15
+check_timeout_min = 10        # per deterministic check
+max_repair_attempts = 2       # builds per task = 1 + this; then BLOCKED (human decides)
+max_infra_failures = 2        # auth/CLI failures tolerated before BLOCKED (never repair attempts)
+min_available_mb = 2500       # refuse new runs below this MemAvailable
+cgroup_memory_max = ""        # e.g. "3G": wrap runs in `systemd-run --user --scope` (doctor tests it)
+port_base = 4100              # each task gets port_base + n as $PORT / $AGENTFLOW_PORT
+
+[integration]
+checks = ["SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python3 -m pytest -q tests", "python3 -m compileall -q main.py backend frontend", "python3 main.py --cli simulate --help"]                   # extra commands for the integrated tree, e.g. ["npm run build"]
+
+[agents.codex]
+model = "gpt-6.1-sol"
+mode = "cli"
+help = ["codex", "exec", "--help"]
+auth_check = ["codex", "login", "status"]
+build = ["codex", "exec", "--model", "gpt-6.1-sol", "--sandbox", "workspace-write", "--ephemeral", "--color", "never",
+         "-C", "$cwd", "--output-schema", "$schema_file", "-o", "$last_message", "-"]
+review = ["codex", "exec", "--model", "gpt-6.1-sol", "--sandbox", "read-only", "--ephemeral", "--color", "never",
+          "-C", "$cwd", "--output-schema", "$schema_file", "-o", "$last_message", "-"]
+
+test = ["codex", "exec", "--model", "gpt-6.1-sol", "--sandbox", "read-only",
+        "--ephemeral", "--color", "never", "-C", "$cwd",
+        "--output-schema", "$schema_file", "-o", "$last_message", "-"]
+plan = ["codex", "exec", "--model", "gpt-6.1-sol", "--sandbox", "read-only",
+        "--ephemeral", "--color", "never", "-C", "$cwd",
+        "--output-schema", "$schema_file", "-o", "$last_message", "-"]
+
+[agents.claude_sonnet]
+model = "claude-sonnet-5-5"
+mode = "cli"
+help = ["claude", "--help"]
+auth_check = ["claude", "auth", "status"]
+# Builder: edits auto-accepted; Bash limited to the task's own check commands plus extras.
+# Anything else that would prompt is denied (no hang) because of --permission-prompts none.
+build = ["claude", "-p", "--model", "claude-sonnet-5-5", "--output-format", "json", "--no-session-persistence",
+         "--permission-mode", "acceptEdits", "--permission-prompts", "none",
+         "--tools", "Read,Edit,Write,Grep,Glob,Bash", "--json-schema", "$schema_json",
+         "--allowedTools", "$allowed_tools"]
+# Reviewer: no Edit/Write/Bash tools at all, so read-only is enforced by the tool surface.
+review = ["claude", "-p", "--model", "claude-sonnet-5-5", "--output-format", "json", "--no-session-persistence",
+          "--permission-prompts", "none", "--tools", "Read,Grep,Glob", "--json-schema", "$schema_json"]
+extra_allowed_tools = ["Bash(git status)", "Bash(git diff *)", "Bash(ls *)"]
+
+[agents.claude_opus]
+model = "claude-opus-5-5"
+mode = "cli"
+help = ["claude", "--help"]
+auth_check = ["claude", "auth", "status"]
+# Builder: edits auto-accepted; Bash limited to the task's own check commands plus extras.
+# Anything else that would prompt is denied (no hang) because of --permission-prompts none.
+build = ["claude", "-p", "--model", "claude-opus-5-5", "--output-format", "json", "--no-session-persistence",
+         "--permission-mode", "acceptEdits", "--permission-prompts", "none",
+         "--tools", "Read,Edit,Write,Grep,Glob,Bash", "--json-schema", "$schema_json",
+         "--allowedTools", "$allowed_tools"]
+# Reviewer: no Edit/Write/Bash tools at all, so read-only is enforced by the tool surface.
+review = ["claude", "-p", "--model", "claude-opus-5-5", "--output-format", "json", "--no-session-persistence",
+          "--permission-prompts", "none", "--tools", "Read,Grep,Glob", "--json-schema", "$schema_json"]
+extra_allowed_tools = ["Bash(git status)", "Bash(git diff *)", "Bash(ls *)"]
+
+# Testers may rerun only coordinator-approved check commands, never edit source.
+test = ["claude", "-p", "--model", "claude-opus-5-5", "--output-format", "json",
+        "--no-session-persistence", "--permission-prompts", "none",
+        "--tools", "Read,Grep,Glob,Bash", "--json-schema", "$schema_json",
+        "--allowedTools", "$allowed_tools"]
+plan = ["claude", "-p", "--model", "claude-opus-5-5", "--output-format", "json",
+        "--no-session-persistence", "--permission-prompts", "none",
+        "--tools", "Read,Grep,Glob", "--json-schema", "$schema_json"]
+
+[agents.antigravity]
+# Manual by default: the Google Antigravity VS Code extension is interactive, and `agy -p`
+# headless output is reported to hang or print nothing in non-TTY use on Linux (agy 1.2.x).
+# To experiment: set mode = "cli" (pty stays true), run `agentflow doctor` to check these
+# flags against `agy --help`, then `agentflow doctor --probe antigravity`.
+# The flags are from third-party references and are UNVERIFIED.
+mode = "manual"
+help = ["agy", "--help"]
+pty = true
+stdin = false
+build = ["agy", "-p", "$prompt", "--output-format", "json", "--print-timeout", "25m",
+         "--dangerously-skip-permissions"]
+review = ["agy", "-p", "$prompt", "--output-format", "json", "--print-timeout", "12m"]
+
+[automation]
+planner = "claude_opus"
+plan_reviewer = "codex"
+implementers = ["claude_sonnet", "codex"]
+reviewers = ["claude_opus", "codex"]
+testers = ["claude_opus", "codex"]
+max_tasks = 4
+max_model_calls = 40
+plan_timeout_min = 30
+# Generated tasks use only these commands; model-written shell commands are not executed.
+checks = ["SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python3 -m pytest -q tests",
+          "python3 -m compileall -q main.py backend frontend",
+          "python3 main.py --cli --help",
+          "python3 main.py --cli simulate --help"]

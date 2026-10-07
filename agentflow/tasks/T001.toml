@@ -1,0 +1,35 @@
+id = "T001"
+wave = "w001"
+objective = "Add subprocess-based pytest regression tests for CLI top-level and simulate help. Verify successful exit, documented commands/options, and the public heuristic_v2 choice. Run from an isolated temporary working directory using the repository main.py absolute path, and assert no database is created there. Do not invoke stored simulations or change application behavior."
+owner = "codex"
+reviewer = "claude_opus"
+reviewers = ["claude_opus", "codex"]
+testers = ["claude_opus", "codex"]
+allow_same_tool_review = true
+base = "Dev"
+depends_on = []
+inputs = ["AGENTS.md", "docs/brief.md", "docs/non-goals.md", "docs/QUALITY_GATES.md", "main.py", "frontend/cli.py"]
+allowed_paths = ["tests/test_cli_help.py"]
+outputs = ["tests/test_cli_help.py"]
+
+[[acceptance]]
+id = "AC1"
+text = "Top-level help exits zero and lists simulate, botmatch and dbstats."
+
+[[acceptance]]
+id = "AC2"
+text = "Simulation help exits zero and documents heuristic_v2, games, seed, max-full-moves and move-time-limit-ms options."
+
+[[acceptance]]
+id = "AC3"
+text = "The new tests run help from an isolated temporary working directory without creating a database or invoking GUI/stored matches; all existing tests pass."
+
+[[checks]]
+id = "cli-help-tests"
+cmd = "SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python3 -m pytest -q tests/test_cli_help.py"
+covers = ["AC1", "AC2", "AC3"]
+
+[[checks]]
+id = "regression"
+cmd = "SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python3 -m pytest -q tests"
+covers = ["AC3"]
