@@ -19,6 +19,10 @@ After you stop, the coordinator script (not you) will independently run these ch
 worktree and record their real exit codes:
 $checks
 You may run them yourself first. Development-server port reserved for this task: $port.
+For baseline/candidate characterization criteria, the coordinator also runs the exact candidate
+test files on an isolated, unchanged baseline checkout. Add meaningful retained-behavior tests;
+do not extract another checkout or bypass tool permissions to produce baseline evidence yourself.
+Report that baseline execution is delegated to the coordinator until its receipt is available.
 
 $repair
 Rules:

@@ -15,7 +15,11 @@ $changed
 2. .agentflow-run/context/diff.patch (base..candidate) and .agentflow-run/context/task.json
 3. .agentflow-run/context/checks.json - checks the coordinator ran itself on this candidate:
 $checks
-4. LAST, .agentflow-run/context/author_report.json - the builder's own claims (not evidence).
+4. .agentflow-run/context/baseline-checks.json - coordinator receipts for running exact candidate
+   characterization test blobs against unchanged baseline source. Verify the baseline/candidate SHAs,
+   command, exit code and logs when acceptance requires before/after evidence. Baseline extraction
+   and execution belong to the coordinator; do not require the builder to bypass its tool permissions.
+5. LAST, .agentflow-run/context/author_report.json - the builder's own claims (not evidence).
 
 For every criterion decide verified / failed / not_verified using the source and the check
 evidence. Look for correctness bugs, untested edge cases, contract drift, changes outside the

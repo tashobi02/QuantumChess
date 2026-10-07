@@ -614,6 +614,57 @@ class Flow:
                             "log": str(log), "executed_by": "agentflow", "tail": text[-600:]})
         return results
 
+    def baseline_characterization(self, task: Task, st: dict, out_dir: Path) -> list[dict]:
+        """Execute exact candidate characterization tests on unchanged baseline source."""
+        candidate = st.get("candidate_sha")
+        if not candidate:
+            return []
+        paths = self.repo.git("diff", "--name-only", st["base_sha"], candidate, "--", "tests").splitlines()
+        required = any("baseline" in a["text"].lower() and "candidate" in a["text"].lower()
+                       for a in task.spec["acceptance"])
+        tests = [p for p in paths if p.startswith("tests/test_") and p.endswith(".py")
+                 and (required or p.endswith("_characterization.py"))]
+        if not tests:
+            if required:
+                raise Fail("Baseline/candidate acceptance requires changed characterization tests")
+            return []
+        baseline = self.repo.wt_root / f"baseline-{task.id}-{candidate[:10]}"
+        if not baseline.exists():
+            self.repo.git("worktree", "add", "--detach", str(baseline), st["base_sha"])
+        if self.repo.sha("HEAD", cwd=baseline) != st["base_sha"]:
+            raise Fail("Baseline characterization checkout moved")
+        unexpected = set(self.repo.dirty(baseline)) - set(tests)
+        if unexpected:
+            raise Fail(f"Baseline checkout contains unexpected edits: {sorted(unexpected)}")
+        blobs = {}
+        for relative in tests:
+            blob = self.repo.git("rev-parse", f"{candidate}:{relative}")
+            content = subprocess.check_output(["git", "cat-file", "blob", blob], cwd=self.repo.root)
+            target = baseline / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+            blobs[relative] = blob
+        python = self.repo.root / ".venv/bin/python"
+        executable = str(python) if python.exists() else sys.executable
+        command = ("SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy " + shlex.quote(executable)
+                   + " -m pytest -q " + " ".join(map(shlex.quote, tests)))
+        checks = self.run_checks([{"id": "baseline-characterization", "cmd": command, "covers": []}],
+                                 st, baseline, out_dir)
+        for check in checks:
+            check.update(baseline_sha=st["base_sha"], candidate_sha=candidate,
+                         test_blobs=blobs, worktree=str(baseline), executed_by="agentflow")
+        if set(self.repo.dirty(baseline)) - set(tests) or self.repo.sha("HEAD", cwd=baseline) != st["base_sha"]:
+            raise Fail("Baseline characterization checks mutated baseline source")
+        for relative, blob in blobs.items():
+            if self.repo.git("hash-object", relative, cwd=baseline) != blob:
+                raise Fail(f"Baseline check modified candidate test {relative}")
+        write_json(out_dir / "baseline-checks.json", checks)
+        return checks
+
+    def candidate_checks(self, task: Task, st: dict, cwd: Path, out_dir: Path) -> list[dict]:
+        return (self.run_checks(task.spec["checks"], st, cwd, out_dir)
+                + self.baseline_characterization(task, st, out_dir))
+
     def collect_build(self, tid: str, result: dict) -> None:
         task = Task(self.repo, tid)
         repo = self.repo
@@ -663,7 +714,8 @@ class Flow:
                                  "evidence": f"edits outside allowed surface: {sorted(set(outside + central))}",
                                  "fix": "revert those files (or `agentflow shelve`), or widen allowed_paths "
                                         "in a committed task change, then unblock"})
-            elif not changed:
+            elif not changed and not (st.get("candidate_sha") and report
+                                      and report.get("status") == "done" and not report.get("blockers")):
                 findings.append({"id": "NO_CHANGE", "severity": "major",
                                  "evidence": "no file changes in the worktree" +
                                  (f"; agent status {report.get('status')}: {report.get('blockers')}" if report else ""),
@@ -676,7 +728,8 @@ class Flow:
                            f"Agentflow-Agent: {st['agent']}\nAgentflow-Outcome: {outcome}\n")
                     repo.git(*repo.identity(wt), "commit", "-q", "--no-verify", "-m", msg, cwd=wt)
                 candidate = repo.sha("HEAD", cwd=wt)
-                checks = self.run_checks(task.spec["checks"], st, wt, run_dir)
+                changed = repo.git("diff", "--name-only", st["base_sha"], candidate).splitlines()
+                checks = self.candidate_checks(task, dict(st, candidate_sha=candidate), wt, run_dir)
                 if repo.dirty(wt):
                     st["status"] = "BLOCKED"
                     findings.append({"id": "CHECK_SIDE_EFFECT", "severity": "critical",
@@ -787,11 +840,12 @@ class Flow:
             (rwt / RUN_DIR / "result.json").unlink(missing_ok=True)
             handoff = read_json(task.dir / f"attempt-{st['attempts']}" / "handoff.json")
             if gate_kind == "test":
-                fresh_checks = self.run_checks(task.spec["checks"], st, rwt, run_dir)
+                fresh_checks = self.candidate_checks(task, st, rwt, run_dir)
                 write_json(run_dir / "test-checks.json", fresh_checks)
                 handoff = dict(handoff, checks=fresh_checks)
             (ctx / "diff.patch").write_text(repo.git("diff", f"{st['base_sha']}..{cand}"))
             write_json(ctx / "checks.json", handoff["checks"])
+            write_json(ctx / "baseline-checks.json", [c for c in handoff["checks"] if "baseline_sha" in c])
             write_json(ctx / "task.json", task.spec)
             write_json(ctx / "author_report.json", handoff.get("agent_report") or {})
             values = {"agent": agent.name, "task_id": tid, "objective": task.spec["objective"],
@@ -1146,6 +1200,46 @@ class Flow:
             task.save(st, f"Acceptance clarification {revision}: {reason}; all prior approvals invalidated")
         print(f"{tid}: READY_FOR_REVIEW; unchanged candidate {st['candidate_sha'][:12]}, all gates required again")
 
+    def refresh_evidence(self, tid: str, reason: str, restore_attempts: int = 0) -> None:
+        task, repo = Task(self.repo, tid), self.repo
+        with task.lock():
+            st = task.state()
+            candidate = st.get("candidate_sha")
+            if st["status"] not in ("BLOCKED", "REVISE", "READY_FOR_REVIEW") or not candidate:
+                raise Fail("Evidence refresh requires an existing, inactive candidate")
+            cwd = Path(st["worktree"])
+            if repo.sha("HEAD", cwd=cwd) != candidate or repo.dirty(cwd):
+                raise Fail("Candidate moved or has uncommitted edits")
+            original = None
+            for n in range(st["attempts"], 0, -1):
+                handoff = read_json(task.dir / f"attempt-{n}/handoff.json", {})
+                if handoff.get("output", {}).get("candidate_sha") == candidate:
+                    original = handoff
+                    break
+            if not original:
+                raise Fail("No original candidate handoff exists")
+            directory = task.dir / f"evidence-refresh-{len(st.get('evidence_refreshes', [])) + 1}"
+            directory.mkdir(exist_ok=True)
+            checks = self.candidate_checks(task, st, cwd, directory)
+            if not all(c["passed"] for c in checks) or repo.dirty(cwd):
+                raise Fail("Refreshed checks failed; approval remains blocked")
+            latest = task.dir / f"attempt-{st['attempts']}"
+            write_json(directory / "previous-handoff.json", read_json(latest / "handoff.json"))
+            write_json(directory / "refresh.json", {"reason": reason, "candidate_sha": candidate,
+                                                    "restored_attempts": restore_attempts, "checks": checks})
+            original.update(attempt=st["attempts"], acceptance=task.spec["acceptance"], checks=checks,
+                            findings=[], blockers=[], status="READY_FOR_REVIEW",
+                            next_action=f"agentflow review {tid}", evidence_refresh=reason)
+            original["inputs"]["task_file"].update(blob=st["task_blob"],
+                                                   definition_commit=st.get("task_definition_commit", st["base_sha"]))
+            write_json(latest / "handoff.json", original)
+            (latest / "handoff.md").write_text(render_handoff(original))
+            st.setdefault("evidence_refreshes", []).append({"reason": reason, "directory": str(directory)})
+            st.update(approvals=[], reviewed_sha=None, status="READY_FOR_REVIEW")
+            st["extra_attempts"] = st.get("extra_attempts", 0) + restore_attempts
+            task.save(st, f"Coordinator evidence refreshed: {reason}; approvals cleared; restored {restore_attempts} attempts")
+        print(f"{tid}: READY_FOR_REVIEW; exact candidate retained, baseline evidence attached, all gates required")
+
     def prompt(self, tid: str) -> None:
         task = Task(self.repo, tid)
         st = task.state()
@@ -1424,6 +1518,10 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("amend-task", help="pin committed acceptance clarification and repeat all gates")
     p.add_argument("task")
     p.add_argument("--reason", required=True)
+    p = sub.add_parser("refresh-evidence", help="rerun candidate/baseline checks without unnecessary code repair")
+    p.add_argument("task")
+    p.add_argument("--reason", required=True)
+    p.add_argument("--restore-attempts", type=int, default=0, choices=(0, 1, 2))
     p = sub.add_parser("_supervise")
     p.add_argument("task")
     p.add_argument("phase", choices=("build", "review"))
@@ -1463,6 +1561,8 @@ def main(argv: list[str] | None = None) -> int:
             flow.unblock(args.task, args.reason, args.extra_attempts)
         elif args.cmd == "amend-task":
             flow.amend_task(args.task, args.reason)
+        elif args.cmd == "refresh-evidence":
+            flow.refresh_evidence(args.task, args.reason, args.restore_attempts)
         elif args.cmd == "prompt":
             flow.prompt(args.task)
         elif args.cmd == "open":

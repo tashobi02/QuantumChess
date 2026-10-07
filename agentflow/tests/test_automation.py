@@ -38,6 +38,9 @@ if mode == 'plan' and name == 'opus':
             'removal_targets': ['backend/unused.py'],
             'acceptance': ['Unused module removed and help retained']}
     if os.environ.get('FAKE_BAD_PLAN'): task['allowed_paths'] = ['data/game.db']
+    if os.environ.get('FAKE_CHARACTERIZATION'):
+        task['allowed_paths'][1] = 'tests/test_cleanup_characterization.py'
+        task['acceptance'] = ['Characterization passes on baseline and candidate; helper removed']
     data = {'summary': 'One safe deletion', 'inventory': [
         {'path': 'backend/unused.py', 'purpose': 'unused', 'consumers': [],
          'classification': 'REMOVE', 'evidence': 'no consumers', 'uncertainty': ''}],
@@ -55,6 +58,16 @@ elif mode == 'build':
     data = {'task_id': os.environ['AGENTFLOW_TASK'], 'status': 'done', 'summary': 'removed helper',
             'changed_files': ['backend/unused.py', 'tests/test_cleanup.py'], 'checks_run': [],
             'unverified': [], 'blockers': [], 'next_action': 'review'}
+    if os.environ.get('FAKE_CHARACTERIZATION'):
+        (cwd / 'tests/test_cleanup.py').unlink()
+        assertion = ('self.assertFalse(Path("backend/unused.py").exists())'
+                     if os.environ.get('FAKE_BASELINE_FAILURE') else
+                     'self.assertIn("usage", Path("main.py").read_text())')
+        (cwd / 'tests/test_cleanup_characterization.py').write_text(
+            'import unittest\nfrom pathlib import Path\n'
+            'class Behavior(unittest.TestCase):\n    def test_help(self):\n        ' + assertion + '\n')
+    if os.environ.get('FAKE_NOOP_REPAIR') and n > 1:
+        subprocess.check_call(['git', 'restore', 'tests/test_cleanup.py'])
 else:
     task = json.loads((cwd / '.agentflow-run/context/task.json').read_text()) if mode != 'plan' else None
     tid = task['id'] if task else 'PLAN'
@@ -170,6 +183,61 @@ class AutomationIntegration(unittest.TestCase):
         task = Task(Repo(self.root), self.state()["tasks"][0])
         self.assertNotEqual(task.state()["status"], "ACCEPTED")
         self.assertFalse(task.state().get("approvals"))
+
+    def test_characterization_runs_exact_tests_on_baseline(self):
+        self.env['FAKE_CHARACTERIZATION'] = '1'
+        self.run_auto()
+        task = Task(Repo(self.root), self.state()['tasks'][0])
+        handoff = json.loads((task.dir / 'attempt-1/handoff.json').read_text())
+        check = next(c for c in handoff['checks'] if c['id'] == 'baseline-characterization')
+        self.assertTrue(check['passed'])
+        self.assertEqual(check['baseline_sha'], task.state()['base_sha'])
+        self.assertEqual(check['candidate_sha'], task.state()['candidate_sha'])
+        baseline = Path(check['worktree'])
+        self.assertTrue((baseline / 'backend/unused.py').exists())
+        self.assertEqual((baseline / 'tests/test_cleanup_characterization.py').read_bytes(),
+                         (Path(task.state()['worktree']) / 'tests/test_cleanup_characterization.py').read_bytes())
+
+    def test_baseline_failure_cannot_receive_approvals(self):
+        self.env.update(FAKE_CHARACTERIZATION='1', FAKE_BASELINE_FAILURE='1')
+        self.run_auto(expected=1)
+        task = Task(Repo(self.root), self.state()['tasks'][0])
+        self.assertEqual(task.state()['status'], 'BLOCKED')
+        self.assertFalse(task.state().get('approvals'))
+        check = next(c for c in json.loads((task.dir / 'attempt-3/handoff.json').read_text())['checks']
+                     if c['id'] == 'baseline-characterization')
+        self.assertFalse(check['passed'])
+
+    def test_successful_noop_repair_rechecks_same_candidate(self):
+        self.env.update(FAKE_REVISE='1', FAKE_NOOP_REPAIR='1')
+        self.run_auto()
+        task = Task(Repo(self.root), self.state()['tasks'][0])
+        first = json.loads((task.dir / 'attempt-1/handoff.json').read_text())
+        self.assertEqual(task.state()['candidate_sha'], first['output']['candidate_sha'])
+        self.assertEqual(task.state()['attempts'], 2)
+        self.assertEqual(len(task.state()['approvals']), 4)
+
+    def test_refresh_recovers_exhausted_evidence_repairs_without_model_calls(self):
+        self.env['FAKE_CHARACTERIZATION'] = '1'
+        self.run_auto()
+        repo = Repo(self.root)
+        task = Task(repo, self.state()['tasks'][0])
+        state = task.state()
+        candidate = state['candidate_sha']
+        state.update(status='BLOCKED', attempts=3)
+        write_json(task.state_path, state)
+        (task.dir / 'attempt-3').mkdir()
+        write_json(task.dir / 'attempt-3/handoff.json', {'output': {'candidate_sha': None}})
+        calls = Path(self.env['FAKE_LOG']).read_text()
+        Flow(repo).refresh_evidence(task.id, 'Recover coordinator evidence gap', restore_attempts=2)
+        self.assertEqual(Path(self.env['FAKE_LOG']).read_text(), calls)
+        self.assertEqual(task.state()['candidate_sha'], candidate)
+        self.assertEqual(task.state()['status'], 'READY_FOR_REVIEW')
+        self.assertEqual(task.state()['approvals'], [])
+        self.assertEqual(task.state()['extra_attempts'], 2)
+        handoff = json.loads((task.dir / 'attempt-3/handoff.json').read_text())
+        self.assertEqual(handoff['output']['candidate_sha'], candidate)
+        self.assertTrue(all(c['passed'] for c in handoff['checks']))
 
     def test_audit_only_can_resume_into_execution(self):
         self.run_auto("--audit-only")

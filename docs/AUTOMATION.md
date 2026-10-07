@@ -39,11 +39,14 @@ logs are the primary execution evidence.
    task TOMLs and commits only those task definitions on Dev.
 4. Sonnet and Sol alternate task ownership. Each task runs in its own worktree. Tasks execute
    sequentially for predictable recovery; the global cap remains two active model sessions.
-5. The coordinator freezes each candidate and runs the configured checks.
+5. The coordinator freezes each candidate and runs the configured checks. It also overlays the
+   exact candidate characterization tests onto an isolated baseline checkout and runs them there,
+   recording source SHAs, test blob IDs, command, exit code and logs. Baseline failure blocks approval.
 6. Opus and Sol independently review the exact full commit SHA.
 7. Fresh Opus and Sol tester sessions inspect coverage and retained behavior. The coordinator
    reruns the task checks in the frozen testing checkouts before collecting either report.
-8. Findings return to the builder. Every changed candidate clears all prior approvals.
+8. Findings return to the builder. Repairs clear all prior approvals. A successful repair with no
+   source edits can reuse the existing candidate after coordinator checks, then repeat all four gates.
 9. After four valid approvals per candidate, accepted tasks integrate into
    `integrate/cleanup-<run-id>`. Combined checks run again and all gate records are committed
    in that integration worktree under `docs/agentflow/cleanup-<run-id>/`.
@@ -99,7 +102,7 @@ or unresolved ambiguity, inspect the evidence and define a new task/run instead 
 
 ## Verification
 
-The setup passed 55 project tests and fourteen offline automation integration tests. Those tests
+The initial setup passed 55 project tests. Twenty offline automation integration tests now
 exercise the complete lifecycle, all four approvals, test-triggered repair, automatic plan
 revision, audit-to-execution resume, stale SHA rejection, edited-plan rejection, status during
 an active coordinator lock, protection of pre-existing database edits, and termination of an active model process followed by resume.
@@ -147,3 +150,22 @@ all approvals. Both reviews and both testing gates must pass again under the rev
 The explicit task-definition commit in prompts supersedes the older TOML inside the candidate
 checkout. Search for absent implementation symbols in main.py and Python files in backend/
 and frontend/; task definitions, reports and tests may quote the names without being consumers.
+
+## Missing coordinator evidence after an older run
+
+When a retained candidate was blocked because baseline checks were missing, refresh its evidence:
+
+```bash
+.venv/bin/python agentflow/agentflow.py refresh-evidence <task-id> --reason "Run missing baseline characterization"
+```
+
+This requires a clean checkout at the exact candidate SHA. It reruns candidate checks and the
+exact changed test modules against unchanged baseline source, saves receipts, preserves historical
+reports, and clears all approvals. Both reviews and both testing gates must pass again. Test files
+named `tests/test_*_characterization.py` trigger baseline execution; criteria explicitly requiring
+baseline and candidate runs trigger it for all changed test modules. The builder needs no extra
+shell permissions. A failed baseline test remains a real repair requirement.
+
+If earlier repairs were consumed solely by this coordinator defect, `--restore-attempts 2` records
+two replacement repair opportunities with the supplied reason. It never grants approval or skips
+a check. Resume the same automation run after a successful refresh.
