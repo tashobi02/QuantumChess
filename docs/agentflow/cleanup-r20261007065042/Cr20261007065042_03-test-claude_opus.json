@@ -1,0 +1,69 @@
+{
+  "schema": "agentflow.review/1",
+  "task_id": "Cr20261007065042_03",
+  "review": 3,
+  "reviewer": "claude_opus",
+  "kind": "test",
+  "builder": "claude_sonnet",
+  "mode": "cli",
+  "base_sha": "75193955b5729e5ac7c52349a5342fea980bd3ac",
+  "candidate_sha": "e2a0fbfe03db5223a8b7f2d120d0fdaf9eefeaa3",
+  "process": {
+    "outcome": "EXITED",
+    "exit_code": 0,
+    "duration_s": 52.1
+  },
+  "recorded_at": "2026-10-07T08:15:18Z",
+  "verdict": "APPROVED",
+  "coordinator_notes": [],
+  "reviewer_report": {
+    "task_id": "Cr20261007065042_03",
+    "candidate_sha": "e2a0fbfe03db5223a8b7f2d120d0fdaf9eefeaa3",
+    "verdict": "APPROVED",
+    "criteria": [
+      {
+        "id": "AC1",
+        "outcome": "verified",
+        "evidence": "`git diff --stat 7519395..e2a0fbf` lists only backend/ai/evaluation.py (-15) and the new test file (+131). In the evaluation.py diff, the only changes are deleting the `mobility` and `king_threat_pressure` bodies. In the candidate, `enumerate_legal_actions` is still imported (evaluation.py:8) and `score_position` uses it at evaluation.py:180-181. The candidate source shows king_threat_from_actions, capture_pressure_from_actions, expected_capture_value, score_position (weights at :201-209), repetition_key and all constants unchanged."
+      },
+      {
+        "id": "AC2",
+        "outcome": "verified",
+        "evidence": "On the candidate, `git rev-parse` gives b2e6414636c7e96be30fca243209b3d3f6241e08 for tests/test_evaluation_cleanup_characterization.py. That matches the blob in the coordinator's baseline receipt: baseline_sha 7519395, exit 0, 6 passed. The full suite I reran on the candidate includes this file and passed. Coverage: test_score_position_terminal_winner_values checks \u00b1100000.0 for both winner colors. test_king_threat_from_actions_sums_king_probability_over_captures uses a white rook on a1, a black king on a8 at p=1.0 and the capture a1\u2192a8, giving 1.0; it also checks 2.0 for a duplicate capture, 0.0 for the wrong defender and 0.0 for an empty list. A separate test gets the same value from the enumerated legal actions. test_expected_capture_value_is_zero_for_non_capture_actions covers non-captures, and capture value/pressure is also checked at 100.0. test_score_position_is_repeatable_on_fixed_position uses a fixed position with a sampler seeded at 0 and asserts equal values across repeated calls for both colors."
+      },
+      {
+        "id": "AC3",
+        "outcome": "verified",
+        "evidence": "`git diff --stat 7519395 e2a0fbf -- tests/test_ai_simulation.py` produced no output, so the file is unchanged. It is part of the full suite I reran: `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python3 -m pytest -q tests` gave 61 passed."
+      },
+      {
+        "id": "AC4",
+        "outcome": "verified",
+        "evidence": "I reran each gate in this checkout and each command completed without error. pytest: 61 passed in 4.59s. `python3 -m compileall -q main.py backend frontend`: no output. `python3 main.py --cli --help`: printed usage with the subcommands. `python3 main.py --cli simulate --help`: printed the simulate options. The coordinator's checks.json records exit 0 for gate1-gate4."
+      },
+      {
+        "id": "AC5",
+        "outcome": "verified",
+        "evidence": "A repo-wide Grep for `king_threat_pressure|def mobility|mobility\\(` matched only agentflow/tasks/Cr20261007065042_03.toml, which is coordinator metadata. Nothing matched in main.py, backend/, frontend/ or tests/."
+      }
+    ],
+    "findings": [
+      {
+        "id": "F1",
+        "severity": "info",
+        "location": "tests/test_evaluation_cleanup_characterization.py:117-131",
+        "evidence": "test_score_position_is_repeatable_on_fixed_position only checks that repeated calls return the same value (first == second == third). It does not pin a numeric result. This meets AC2 as written, but it would not catch a change to the score_position weights, which the task's Retain clause says must stay the same. In this candidate score_position is unchanged by diff, so there is no actual risk here.",
+        "fix": "Optional hardening for later tasks: also assert the exact baseline value, e.g. `assert first == pytest.approx(<baseline value>)`, so weight drift is caught."
+      }
+    ],
+    "coverage": "Checked the base..candidate diff (only 2 files changed), the full candidate backend/ai/evaluation.py and the new characterization test file. Read checks.json and baseline-checks.json and confirmed that the test blob hash matches the candidate. Ran a repo-wide Grep for the removed names, and Grepped tests/ for tab indentation; the new file's tabs match the existing test files. Reran all four gate commands in the checkout: full pytest (61 passed), compileall, CLI help and simulate help. Read the author report last.",
+    "limitations": [
+      "I did not run the characterization test against the baseline myself. That before/after evidence comes from the coordinator's baseline-checks.json receipt: the blob hash matches, exit 0, 6 passed.",
+      "Compound Bash commands that captured exit codes with $? were denied by the permission system, so I ran each gate on its own. Success is inferred from the tool reporting no error and from the expected output.",
+      "Writing .agentflow-run/result.json was not attempted because no file-write tool is available. The report is returned only as this final message.",
+      "No GUI, timing, replay or database behavior was exercised beyond what the existing automated suite covers."
+    ],
+    "_source": "stdout.log"
+  },
+  "resulting_status": "READY_FOR_REVIEW"
+}
