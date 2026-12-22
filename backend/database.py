@@ -28,6 +28,9 @@ class GameDatabase:
 
         self.db_path = db_path
         self._init_database()
+
+    def rebuild_stats(self):
+        """Recompute all derived statistics from the stored games and matches."""
         self._rebuild_player_stats_from_games()
         self._rebuild_quantum_agent_stats_from_matches()
 

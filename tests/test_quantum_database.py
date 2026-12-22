@@ -81,10 +81,72 @@ def test_human_vs_bot_aborted_match_is_persisted() -> None:
 		temp_dir.cleanup()
 
 
+def _fill_database(db: GameDatabase) -> int:
+	"""Store one classical game and one quantum match, so every stats table has rows."""
+	game_id = db.start_game("Alice", "Bob")
+	db.complete_game(game_id, "white", "checkmate", total_moves=40, duration_seconds=240)
+	config = MatchConfig(
+		white_controller_key="heuristic_v1",
+		black_controller_key="random_v1",
+		seed=23,
+		max_full_moves=2,
+	)
+	return db.record_quantum_match(SimulationRunner(config).run())
+
+
+def _read_everything(db_path: Path, match_id: int) -> None:
+	"""Open the database and run read-only queries."""
+	db = GameDatabase(db_path)
+	assert db.get_database_stats()["quantum_matches"] == 1
+	assert len(db.get_recent_games()) == 1
+	assert len(db.get_leaderboard()) == 2
+	assert len(db.get_quantum_bot_stats()) == 2
+	assert db.get_quantum_match_by_id(match_id) is not None
+	assert db.get_quantum_match_actions(match_id)
+
+
+def test_opening_and_reading_does_not_change_the_file() -> None:
+	temp_dir, db = _make_test_db()
+	try:
+		match_id = _fill_database(db)
+		before = db.db_path.read_bytes()
+		_read_everything(db.db_path, match_id)
+		assert db.db_path.read_bytes() == before
+	finally:
+		temp_dir.cleanup()
+
+
+def test_read_only_database_opens_and_reads() -> None:
+	temp_dir, db = _make_test_db()
+	try:
+		match_id = _fill_database(db)
+		db.db_path.chmod(0o444)
+		_read_everything(db.db_path, match_id)
+	finally:
+		temp_dir.cleanup()
+
+
+def test_rebuild_stats_restores_derived_tables() -> None:
+	temp_dir, db = _make_test_db()
+	try:
+		_fill_database(db)
+		with db._get_connection() as conn:
+			conn.execute("DELETE FROM player_stats")
+			conn.execute("DELETE FROM quantum_agent_stats")
+		db.rebuild_stats()
+		assert len(db.get_all_players_stats()) == 2
+		assert len(db.get_quantum_bot_stats()) == 2
+	finally:
+		temp_dir.cleanup()
+
+
 def run_all_tests():
 	"""Run the quantum database tests."""
 	test_quantum_bot_match_persists_actions_and_stats()
 	test_human_vs_bot_aborted_match_is_persisted()
+	test_opening_and_reading_does_not_change_the_file()
+	test_read_only_database_opens_and_reads()
+	test_rebuild_stats_restores_derived_tables()
 	return True
 
 
