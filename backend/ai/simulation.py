@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import random
 import time
 from collections import defaultdict
@@ -24,7 +25,7 @@ from backend.ai.models import (
     MatchResult,
     SideMetricsSummary,
 )
-from backend.quantum import QuantumChessEngine, RandomBernoulliSampler
+from backend.quantum import MoveOutcome, QuantumChessEngine, RandomBernoulliSampler
 from backend.replay_state import serialize_quantum_board
 from backend.state import Color
 
@@ -81,6 +82,8 @@ class SimulationRunner:
         self._started_at = time.perf_counter()
         self._repetition_counts: dict[str, int] = defaultdict(int)
         self._pending_legal_actions: Optional[list[BotAction]] = None
+        # Keyed by id() because dataclass controllers are unhashable; the value keeps the id alive.
+        self._deadline_support: dict[int, tuple[object, bool]] = {}
         self._observe_position()
 
     @property
@@ -134,22 +137,31 @@ class SimulationRunner:
             return None
         return time.perf_counter() + (limit_ms / 1000.0)
 
+    def _accepts_deadline(self, controller) -> bool:
+        """Check once per controller whether it takes the move deadline."""
+        cached = self._deadline_support.get(id(controller))
+        if cached is None:
+            parameters = inspect.signature(controller.choose_action).parameters
+            accepts = "deadline_at_monotonic" in parameters or any(
+                parameter.kind == parameter.VAR_KEYWORD for parameter in parameters.values()
+            )
+            cached = self._deadline_support[id(controller)] = (controller, accepts)
+        return cached[1]
+
     def _invoke_controller_with_deadline(
         self,
         controller,
         legal_actions: list[BotAction],
         deadline: Optional[float],
     ) -> BotDecision:
-        try:
+        if self._accepts_deadline(controller):
             return controller.choose_action(
                 self.engine,
                 legal_actions,
                 deadline_at_monotonic=deadline,
             )
-        except TypeError:
-            # Backward compatibility for custom controllers that implement
-            # the older choose_action(engine, legal_actions) signature.
-            return controller.choose_action(self.engine, legal_actions)
+        # Older custom controllers implement choose_action(engine, legal_actions).
+        return controller.choose_action(self.engine, legal_actions)
 
     def choose_action_for_current_turn(self) -> Optional[BotDecision]:
         """Choose one action for the active bot using the configured move-time budget."""
@@ -219,7 +231,8 @@ class SimulationRunner:
         if not _action_is_legal:
             if self.controller_for(current_color).agent_identity.kind == "bot":
                 self._finalize_illegal_action(current_color)
-            return self.result
+                return self.result
+            return MoveOutcome(False, f"Illegal move: {action.short_label()}")
 
         summary = self._summary_for(current_color)
         summary.turns += 1
@@ -331,7 +344,7 @@ class SimulationRunner:
             action_records=list(self.action_records),
             winner=self.engine.board.winner,
             result_type=result_type,
-            full_moves=max(0, self.engine.board.move_number - 1),
+            full_moves=(len(self.action_records) + 1) // 2,
             total_plies=len(self.action_records),
             duration_seconds=max(0, int(time.perf_counter() - self._started_at)),
             final_board_state=serialize_quantum_board(self.engine.board),
@@ -389,7 +402,7 @@ class SimulationRunner:
             action_records=list(self.action_records),
             winner=winner,
             result_type=result_type,
-            full_moves=max(0, self.engine.board.move_number - 1),
+            full_moves=(len(self.action_records) + 1) // 2,
             total_plies=len(self.action_records),
             duration_seconds=max(0, int(time.perf_counter() - self._started_at)),
             final_board_state=serialize_quantum_board(self.engine.board),

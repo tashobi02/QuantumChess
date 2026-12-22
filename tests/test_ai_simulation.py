@@ -15,6 +15,7 @@ from backend.ai import (
 )
 from backend.ai.actions import apply_action
 from backend.ai.evaluation import opponent_color, score_position
+from backend.ai.models import BotAction, BotDecision
 from backend.quantum import RandomBernoulliSampler
 from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
@@ -469,6 +470,106 @@ def test_hybrid_v1_prefers_promotion() -> None:
 	assert decision.diagnostics.get("hybrid") is True
 
 
+def test_bot_type_error_surfaces_after_one_call() -> None:
+	calls = []
+
+	class RaisingController:
+		agent_identity = type("Agent", (), {"kind": "bot", "name": "Raising Bot"})()
+
+		def choose_action(self, engine, legal_actions, *, deadline_at_monotonic=None):
+			calls.append(deadline_at_monotonic)
+			raise TypeError("bot bug")
+
+	runner = SimulationRunner(
+		MatchConfig(white_controller_key="random_v1", black_controller_key="random_v1", seed=13)
+	)
+	runner.white_controller = RaisingController()
+
+	try:
+		runner.step()
+	except TypeError as error:
+		assert str(error) == "bot bug"
+	else:
+		raise AssertionError("TypeError from the bot was swallowed")
+	assert len(calls) == 1
+
+
+def test_bot_with_keyword_arguments_receives_deadline() -> None:
+	received = {}
+
+	class KwargsController:
+		agent_identity = type("Agent", (), {"kind": "bot", "name": "Kwargs Bot"})()
+
+		def choose_action(self, engine, legal_actions, **kwargs):
+			received.update(kwargs)
+			return BotDecision(legal_actions[0], None, len(legal_actions), 0.0)
+
+	runner = SimulationRunner(
+		MatchConfig(
+			white_controller_key="random_v1",
+			black_controller_key="random_v1",
+			seed=13,
+			move_time_limit_ms=250,
+		)
+	)
+	runner.white_controller = KwargsController()
+	runner.step()
+
+	assert received["deadline_at_monotonic"] is not None
+
+
+def _human_runner(board: QuantumBoard) -> SimulationRunner:
+	return SimulationRunner(MatchConfig(seed=5), engine=QuantumChessEngine(board))
+
+
+def _play(runner: SimulationRunner, piece_id: str, square: str) -> None:
+	target = Position.from_algebraic(square)
+	action = next(
+		action
+		for action in runner.available_actions()
+		if action.piece_id == piece_id and action.action_kind.value == "regular" and action.target == target
+	)
+	runner.apply_action(action)
+
+
+def test_white_win_on_ply_five_counts_three_full_moves() -> None:
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "a8", piece_id="wr", has_moved=True)
+	runner = _human_runner(board)
+
+	_play(runner, "wk", "e2")
+	assert runner.build_result("in_progress").full_moves == 1
+	_play(runner, "bk", "f7")
+	_play(runner, "wk", "e1")
+	_play(runner, "bk", "e8")
+	_play(runner, "wr", "e8")
+
+	assert runner.result is not None
+	assert runner.result.winner == Color.WHITE
+	assert runner.result.total_plies == 5
+	assert runner.result.full_moves == 3
+
+
+def test_illegal_human_move_returns_a_message() -> None:
+	runner = SimulationRunner(MatchConfig(seed=5))
+	legal = runner.available_actions()[0]
+	illegal = BotAction(
+		action_kind=legal.action_kind,
+		piece_id="missing_piece",
+		source=legal.source,
+		target=legal.target,
+	)
+
+	outcome = runner.apply_action(illegal)
+
+	assert outcome.success is False
+	assert outcome.message
+	assert runner.action_records == []
+	assert not runner.match_finished
+
+
 def run_all_tests():
 	"""Run the AI simulation tests."""
 	test_enumerator_includes_castling_split_castling_and_merge()
@@ -487,6 +588,10 @@ def run_all_tests():
 	test_simple_minimax_timeout_fallback_prioritizes_capture()
 	test_mcts_v1_prefers_promotion()
 	test_hybrid_v1_prefers_promotion()
+	test_bot_type_error_surfaces_after_one_call()
+	test_bot_with_keyword_arguments_receives_deadline()
+	test_white_win_on_ply_five_counts_three_full_moves()
+	test_illegal_human_move_returns_a_message()
 	return True
 
 
