@@ -403,7 +403,7 @@ Implementation constraints for split-castling:
 
 ### En Passant
 
-En passant is legal and follows classical chess rules. The dual-observation procedure from [Pawn Captures](#pawn-captures) applies identically.
+En passant is legal and follows classical chess rules. Only a classical two-square pawn advance enables en passant; a pawn split (such as splitting from `e2` to `e3` and `e4`) does not create an en passant square because it leaves a real branch on `e3` that can be captured directly, making en passant there ambiguous. The dual-observation procedure from [Pawn Captures](#pawn-captures) applies identically.
 
 Let $p_A = P(\text{capturing pawn} \in s_A)$ and $p_D = P(\text{target pawn} \in s_D)$ (the defender pawn's capture square tracked by en-passant metadata). Observations proceed:
 

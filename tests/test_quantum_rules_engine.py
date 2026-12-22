@@ -1187,3 +1187,42 @@ def test_failed_multi_blocker_pass_through_on_simulation_clone_leaves_board_unch
     assert outcome.success is False
     assert clone.board == before
     clone.validate_state()
+
+
+def test_pawn_split_leaves_no_en_passant_square() -> None:
+    board = _empty_board(turn=Color.WHITE)
+    _add_piece(board, PieceType.PAWN, Color.WHITE, "e2", piece_id="wp")
+    black_pawn = _add_piece(board, PieceType.PAWN, Color.BLACK, "d4", piece_id="bp")
+    _add_piece(board, PieceType.PAWN, Color.BLACK, "a7", piece_id="bp2")
+    _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+
+    white_split = engine.split_move(
+        "wp",
+        Position.from_algebraic("e2"),
+        Position.from_algebraic("e3"),
+        Position.from_algebraic("e4"),
+    )
+    assert white_split.success
+    assert board.en_passant.target_square is None
+    assert board.en_passant.capture_square is None
+    assert board.en_passant.pawn_piece_id is None
+    # The branch on e3 is captured directly rather than via en passant.
+    assert not engine._is_en_passant_capture(
+        black_pawn,
+        Position.from_algebraic("d4"),
+        Position.from_algebraic("e3"),
+    )
+    assert Position.from_algebraic("e3") in engine.legal_regular_targets("bp", Position.from_algebraic("d4"))["captures"]
+
+    black_split = engine.split_move(
+        "bp2",
+        Position.from_algebraic("a7"),
+        Position.from_algebraic("a6"),
+        Position.from_algebraic("a5"),
+    )
+    assert black_split.success
+    assert board.en_passant.target_square is None
+    assert board.en_passant.capture_square is None
+    assert board.en_passant.pawn_piece_id is None
