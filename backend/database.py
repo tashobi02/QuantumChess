@@ -30,9 +30,11 @@ class GameDatabase:
         self._init_database()
 
     def rebuild_stats(self):
-        """Recompute all derived statistics from the stored games and matches."""
-        self._rebuild_player_stats_from_games()
-        self._rebuild_quantum_agent_stats_from_matches()
+        """Recompute all derived statistics from the stored games and matches, all or nothing."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            self._rebuild_player_stats_from_games(cursor)
+            self._rebuild_quantum_agent_stats_from_matches(cursor)
 
     @contextmanager
     def _get_connection(self):
@@ -264,142 +266,135 @@ class GameDatabase:
                 "CREATE INDEX IF NOT EXISTS idx_quantum_agent_match_stats_agent_id ON quantum_agent_match_stats(agent_id)"
             )
 
-    def _rebuild_player_stats_from_games(self):
+    def _rebuild_player_stats_from_games(self, cursor: sqlite3.Cursor):
         """Rebuild derived classical player stats from completed game records."""
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM player_stats")
-            cursor.execute(
-                f"""
-                SELECT white_player, black_player, winner, total_moves, duration_seconds
+        cursor.execute("DELETE FROM player_stats")
+        cursor.execute(
+            f"""
+            INSERT INTO player_stats (
+                player_name, games_played, games_won, games_lost, games_drawn,
+                total_moves, average_game_duration,
+                longest_game_moves, shortest_game_moves, last_played
+            )
+            SELECT
+                player, COUNT(*), SUM(winner IS side),
+                SUM(winner IS NOT NULL AND winner IS NOT side), SUM(winner IS NULL),
+                SUM(total_moves), AVG(duration_seconds),
+                MAX(total_moves), MIN(total_moves), MAX(end_time)
+            FROM (
+                SELECT white_player AS player, 'white' AS side,
+                       winner, total_moves, duration_seconds, end_time
                 FROM games
                 WHERE {self._COMPLETED_GAMES_WHERE}
-                """
+                UNION ALL
+                SELECT black_player, 'black', winner, total_moves, duration_seconds, end_time
+                FROM games
+                WHERE {self._COMPLETED_GAMES_WHERE}
             )
-            completed_games = [dict(row) for row in cursor.fetchall()]
+            GROUP BY player
+            """
+        )
 
-        for game in completed_games:
-            winner = game["winner"]
-            is_draw = winner is None
-            self._update_player_stats(
-                game["white_player"],
-                winner == "white",
-                is_draw,
-                game["total_moves"],
-                game["duration_seconds"],
-            )
-            self._update_player_stats(
-                game["black_player"],
-                winner == "black",
-                is_draw,
-                game["total_moves"],
-                game["duration_seconds"],
-            )
-
-    def _rebuild_quantum_agent_stats_from_matches(self):
+    def _rebuild_quantum_agent_stats_from_matches(self, cursor: sqlite3.Cursor):
         """Rebuild derived quantum agent stats from completed quantum matches."""
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM quantum_agent_stats")
-            cursor.execute(
-                f"""
-                SELECT
-                    a.id AS agent_id,
-                    a.name AS agent_name,
-                    a.kind AS kind,
-                    a.strategy_name AS strategy_name,
-                    a.version AS version,
-                    q.end_time AS end_time,
-                    s.*
-                FROM quantum_agent_match_stats s
-                JOIN agents a ON a.id = s.agent_id
-                JOIN quantum_matches q ON q.id = s.match_id
-                WHERE {self._COMPLETED_QUANTUM_MATCHES_WHERE}
-                """
-            )
-            rows = [dict(row) for row in cursor.fetchall()]
+        cursor.execute("DELETE FROM quantum_agent_stats")
+        cursor.execute(
+            f"""
+            SELECT
+                a.id AS agent_id,
+                a.name AS agent_name,
+                a.kind AS kind,
+                a.strategy_name AS strategy_name,
+                a.version AS version,
+                q.end_time AS end_time,
+                s.*
+            FROM quantum_agent_match_stats s
+            JOIN agents a ON a.id = s.agent_id
+            JOIN quantum_matches q ON q.id = s.match_id
+            WHERE {self._COMPLETED_QUANTUM_MATCHES_WHERE}
+            """
+        )
+        rows = [dict(row) for row in cursor.fetchall()]
 
         grouped: dict[int, list[dict[str, Any]]] = {}
         for row in rows:
             grouped.setdefault(row["agent_id"], []).append(row)
 
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            for agent_id, agent_rows in grouped.items():
-                matches_played = len(agent_rows)
-                matches_won = sum(int(row["won"]) for row in agent_rows)
-                matches_lost = sum(int(row["lost"]) for row in agent_rows)
-                matches_drawn = sum(int(row["drawn"]) for row in agent_rows)
-                actions_total = sum(row["actions_total"] for row in agent_rows)
-                regular_actions = sum(row["regular_actions"] for row in agent_rows)
-                split_actions = sum(row["split_actions"] for row in agent_rows)
-                merge_actions = sum(row["merge_actions"] for row in agent_rows)
-                capture_attempts = sum(row["capture_attempts"] for row in agent_rows)
-                capture_successes = sum(row["capture_successes"] for row in agent_rows)
-                promotions = sum(row["promotions"] for row in agent_rows)
-                average_full_moves = sum(row["full_moves"] for row in agent_rows) / matches_played
-                average_legal_actions = sum(row["average_legal_actions"] for row in agent_rows) / matches_played
-                average_live_branches = sum(row["average_live_branches"] for row in agent_rows) / matches_played
-                average_expected_material = (
-                    sum(row["average_expected_material"] for row in agent_rows) / matches_played
+        for agent_id, agent_rows in grouped.items():
+            matches_played = len(agent_rows)
+            matches_won = sum(int(row["won"]) for row in agent_rows)
+            matches_lost = sum(int(row["lost"]) for row in agent_rows)
+            matches_drawn = sum(int(row["drawn"]) for row in agent_rows)
+            actions_total = sum(row["actions_total"] for row in agent_rows)
+            regular_actions = sum(row["regular_actions"] for row in agent_rows)
+            split_actions = sum(row["split_actions"] for row in agent_rows)
+            merge_actions = sum(row["merge_actions"] for row in agent_rows)
+            capture_attempts = sum(row["capture_attempts"] for row in agent_rows)
+            capture_successes = sum(row["capture_successes"] for row in agent_rows)
+            promotions = sum(row["promotions"] for row in agent_rows)
+            average_full_moves = sum(row["full_moves"] for row in agent_rows) / matches_played
+            average_legal_actions = sum(row["average_legal_actions"] for row in agent_rows) / matches_played
+            average_live_branches = sum(row["average_live_branches"] for row in agent_rows) / matches_played
+            average_expected_material = (
+                sum(row["average_expected_material"] for row in agent_rows) / matches_played
+            )
+            average_king_existence = (
+                sum(row["average_king_existence"] for row in agent_rows) / matches_played
+            )
+            average_decision_time_ms = (
+                sum(row["average_decision_time_ms"] for row in agent_rows) / matches_played
+            )
+            average_expected_material_swing = (
+                sum(row["expected_material_swing"] for row in agent_rows) / matches_played
+            )
+            average_king_probability_swing = (
+                sum(row["king_probability_swing"] for row in agent_rows) / matches_played
+            )
+            last_played = max(row["end_time"] for row in agent_rows)
+            first_row = agent_rows[0]
+            cursor.execute(
+                """
+                INSERT INTO quantum_agent_stats (
+                    agent_id, agent_name, kind, strategy_name, version,
+                    matches_played, matches_won, matches_lost, matches_drawn,
+                    actions_total, regular_actions, split_actions, merge_actions,
+                    capture_attempts, capture_successes, promotions,
+                    average_full_moves, average_legal_actions, average_live_branches,
+                    average_expected_material, average_king_existence,
+                    average_decision_time_ms, average_expected_material_swing,
+                    average_king_probability_swing, last_played, updated_at
                 )
-                average_king_existence = (
-                    sum(row["average_king_existence"] for row in agent_rows) / matches_played
-                )
-                average_decision_time_ms = (
-                    sum(row["average_decision_time_ms"] for row in agent_rows) / matches_played
-                )
-                average_expected_material_swing = (
-                    sum(row["expected_material_swing"] for row in agent_rows) / matches_played
-                )
-                average_king_probability_swing = (
-                    sum(row["king_probability_swing"] for row in agent_rows) / matches_played
-                )
-                last_played = max(row["end_time"] for row in agent_rows)
-                first_row = agent_rows[0]
-                cursor.execute(
-                    """
-                    INSERT INTO quantum_agent_stats (
-                        agent_id, agent_name, kind, strategy_name, version,
-                        matches_played, matches_won, matches_lost, matches_drawn,
-                        actions_total, regular_actions, split_actions, merge_actions,
-                        capture_attempts, capture_successes, promotions,
-                        average_full_moves, average_legal_actions, average_live_branches,
-                        average_expected_material, average_king_existence,
-                        average_decision_time_ms, average_expected_material_swing,
-                        average_king_probability_swing, last_played, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        agent_id,
-                        first_row["agent_name"],
-                        first_row["kind"],
-                        first_row["strategy_name"],
-                        first_row["version"],
-                        matches_played,
-                        matches_won,
-                        matches_lost,
-                        matches_drawn,
-                        actions_total,
-                        regular_actions,
-                        split_actions,
-                        merge_actions,
-                        capture_attempts,
-                        capture_successes,
-                        promotions,
-                        average_full_moves,
-                        average_legal_actions,
-                        average_live_branches,
-                        average_expected_material,
-                        average_king_existence,
-                        average_decision_time_ms,
-                        average_expected_material_swing,
-                        average_king_probability_swing,
-                        last_played,
-                        datetime.now().isoformat(),
-                    ),
-                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    agent_id,
+                    first_row["agent_name"],
+                    first_row["kind"],
+                    first_row["strategy_name"],
+                    first_row["version"],
+                    matches_played,
+                    matches_won,
+                    matches_lost,
+                    matches_drawn,
+                    actions_total,
+                    regular_actions,
+                    split_actions,
+                    merge_actions,
+                    capture_attempts,
+                    capture_successes,
+                    promotions,
+                    average_full_moves,
+                    average_legal_actions,
+                    average_live_branches,
+                    average_expected_material,
+                    average_king_existence,
+                    average_decision_time_ms,
+                    average_expected_material_swing,
+                    average_king_probability_swing,
+                    last_played,
+                    datetime.now().isoformat(),
+                ),
+            )
 
     # ============ CLASSICAL GAME MANAGEMENT ============
 
@@ -455,23 +450,25 @@ class GameDatabase:
             white_player = row["white_player"] if row else None
             black_player = row["black_player"] if row else None
 
-        is_completed = bool(result_type) and result_type != "incomplete"
-        if row and is_completed:
-            is_draw = winner is None
-            self._update_player_stats(
-                white_player,
-                winner == "white",
-                is_draw,
-                total_moves,
-                duration_seconds,
-            )
-            self._update_player_stats(
-                black_player,
-                winner == "black",
-                is_draw,
-                total_moves,
-                duration_seconds,
-            )
+            is_completed = bool(result_type) and result_type != "incomplete"
+            if row and is_completed:
+                is_draw = winner is None
+                self._update_player_stats(
+                    cursor,
+                    white_player,
+                    winner == "white",
+                    is_draw,
+                    total_moves,
+                    duration_seconds,
+                )
+                self._update_player_stats(
+                    cursor,
+                    black_player,
+                    winner == "black",
+                    is_draw,
+                    total_moves,
+                    duration_seconds,
+                )
 
     def record_move(
         self,
@@ -694,7 +691,8 @@ class GameDatabase:
                     ),
                 )
 
-        self._rebuild_quantum_agent_stats_from_matches()
+            self._rebuild_quantum_agent_stats_from_matches(cursor)
+
         return match_id
 
     def get_quantum_match_by_id(self, match_id: int) -> Optional[Dict]:
@@ -857,73 +855,73 @@ class GameDatabase:
 
     # ============ CLASSICAL STATS ============
 
-    def _update_player_stats(self, player_name: str, won: bool, draw: bool, moves: int, duration: int):
+    def _update_player_stats(
+        self, cursor: sqlite3.Cursor, player_name: str, won: bool, draw: bool, moves: int, duration: int
+    ):
         """Update derived classical player statistics."""
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM player_stats WHERE player_name = ?", (player_name,))
-            row = cursor.fetchone()
+        cursor.execute("SELECT * FROM player_stats WHERE player_name = ?", (player_name,))
+        row = cursor.fetchone()
 
-            if row:
-                stats = dict(row)
-                games_played = stats["games_played"] + 1
-                games_won = stats["games_won"] + (1 if won else 0)
-                games_lost = stats["games_lost"] + (1 if not won and not draw else 0)
-                games_drawn = stats["games_drawn"] + (1 if draw else 0)
-                total_moves = stats["total_moves"] + moves
-                total_duration = stats["average_game_duration"] * stats["games_played"] + duration
-                avg_duration = total_duration / games_played
-                longest = max(stats["longest_game_moves"], moves)
-                shortest = (
-                    min(stats["shortest_game_moves"], moves)
-                    if stats["shortest_game_moves"] > 0
-                    else moves
-                )
+        if row:
+            stats = dict(row)
+            games_played = stats["games_played"] + 1
+            games_won = stats["games_won"] + (1 if won else 0)
+            games_lost = stats["games_lost"] + (1 if not won and not draw else 0)
+            games_drawn = stats["games_drawn"] + (1 if draw else 0)
+            total_moves = stats["total_moves"] + moves
+            total_duration = stats["average_game_duration"] * stats["games_played"] + duration
+            avg_duration = total_duration / games_played
+            longest = max(stats["longest_game_moves"], moves)
+            shortest = (
+                min(stats["shortest_game_moves"], moves)
+                if stats["shortest_game_moves"] > 0
+                else moves
+            )
 
-                cursor.execute(
-                    """
-                    UPDATE player_stats
-                    SET games_played = ?, games_won = ?, games_lost = ?, games_drawn = ?,
-                        total_moves = ?, average_game_duration = ?,
-                        longest_game_moves = ?, shortest_game_moves = ?,
-                        last_played = ?, updated_at = ?
-                    WHERE player_name = ?
-                    """,
-                    (
-                        games_played,
-                        games_won,
-                        games_lost,
-                        games_drawn,
-                        total_moves,
-                        avg_duration,
-                        longest,
-                        shortest,
-                        datetime.now().isoformat(),
-                        datetime.now().isoformat(),
-                        player_name,
-                    ),
-                )
-            else:
-                cursor.execute(
-                    """
-                    INSERT INTO player_stats
-                    (player_name, games_played, games_won, games_lost, games_drawn,
-                     total_moves, average_game_duration, longest_game_moves,
-                     shortest_game_moves, last_played)
-                    VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        player_name,
-                        1 if won else 0,
-                        1 if not won and not draw else 0,
-                        1 if draw else 0,
-                        moves,
-                        duration,
-                        moves,
-                        moves,
-                        datetime.now().isoformat(),
-                    ),
-                )
+            cursor.execute(
+                """
+                UPDATE player_stats
+                SET games_played = ?, games_won = ?, games_lost = ?, games_drawn = ?,
+                    total_moves = ?, average_game_duration = ?,
+                    longest_game_moves = ?, shortest_game_moves = ?,
+                    last_played = ?, updated_at = ?
+                WHERE player_name = ?
+                """,
+                (
+                    games_played,
+                    games_won,
+                    games_lost,
+                    games_drawn,
+                    total_moves,
+                    avg_duration,
+                    longest,
+                    shortest,
+                    datetime.now().isoformat(),
+                    datetime.now().isoformat(),
+                    player_name,
+                ),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO player_stats
+                (player_name, games_played, games_won, games_lost, games_drawn,
+                 total_moves, average_game_duration, longest_game_moves,
+                 shortest_game_moves, last_played)
+                VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    player_name,
+                    1 if won else 0,
+                    1 if not won and not draw else 0,
+                    1 if draw else 0,
+                    moves,
+                    duration,
+                    moves,
+                    moves,
+                    datetime.now().isoformat(),
+                ),
+            )
 
     def get_player_stats(self, player_name: str) -> Optional[Dict]:
         """Return one classical player stats row."""

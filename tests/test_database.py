@@ -1,13 +1,17 @@
 """Assertion-based tests for SQLite database integration."""
 
+import sqlite3
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import pytest
+
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from backend.ai import MatchConfig, SimulationRunner
 from backend.database import GameDatabase
 from backend.engine import ChessEngine
 from backend.state import Position
@@ -164,6 +168,134 @@ def test_saved_games_round_trip() -> None:
 		temp_dir.cleanup()
 
 
+def _fail_inserts_into(db: GameDatabase, table: str, when: str = "1") -> None:
+	"""Make SQLite raise on matching inserts, to interrupt a write half way."""
+	with db._get_connection() as conn:
+		conn.execute(
+			f"CREATE TRIGGER fail_{table} BEFORE INSERT ON {table} WHEN {when} "
+			"BEGIN SELECT RAISE(ABORT, 'forced failure'); END"
+		)
+
+
+def _snapshot(db: GameDatabase, *tables: str) -> dict:
+	"""Return every row of the given tables."""
+	with db._get_connection() as conn:
+		return {
+			table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY id")]
+			for table in tables
+		}
+
+
+def _quantum_result(seed: int):
+	config = MatchConfig(
+		white_controller_key="heuristic_v1",
+		black_controller_key="random_v1",
+		seed=seed,
+		max_full_moves=2,
+	)
+	return SimulationRunner(config).run()
+
+
+@pytest.mark.parametrize("failing_table", ["player_stats", "quantum_agent_stats"])
+def test_interrupted_rebuild_keeps_old_stats_and_matches(failing_table: str) -> None:
+	"""A failure between delete and insert rolls the whole rebuild back."""
+	temp_dir, db = _make_test_db()
+	try:
+		db.complete_game(db.start_game("Alice", "Bob"), "white", "checkmate", 40, 240)
+		db.record_quantum_match(_quantum_result(23))
+		tables = ("games", "player_stats", "quantum_matches", "quantum_agent_stats")
+		before = _snapshot(db, *tables)
+
+		_fail_inserts_into(db, failing_table)
+		with pytest.raises(sqlite3.IntegrityError, match="forced failure"):
+			db.rebuild_stats()
+
+		assert _snapshot(db, *tables) == before
+	finally:
+		temp_dir.cleanup()
+
+
+def test_interrupted_quantum_match_is_not_half_recorded() -> None:
+	"""The match, its actions and the derived stats commit together or not at all."""
+	temp_dir, db = _make_test_db()
+	try:
+		db.record_quantum_match(_quantum_result(23))
+		tables = (
+			"agents",
+			"quantum_matches",
+			"quantum_match_actions",
+			"quantum_agent_match_stats",
+			"quantum_agent_stats",
+		)
+		before = _snapshot(db, *tables)
+
+		_fail_inserts_into(db, "quantum_agent_stats")
+		with pytest.raises(sqlite3.IntegrityError, match="forced failure"):
+			db.record_quantum_match(_quantum_result(31))
+
+		assert _snapshot(db, *tables) == before
+	finally:
+		temp_dir.cleanup()
+
+
+def test_interrupted_game_completion_is_not_half_recorded() -> None:
+	"""The game result and both players' stats commit together or not at all."""
+	temp_dir, db = _make_test_db()
+	try:
+		game_id = db.start_game("Alice", "Bob")
+		before = _snapshot(db, "games", "player_stats")
+
+		_fail_inserts_into(db, "player_stats", when="NEW.player_name = 'Bob'")
+		with pytest.raises(sqlite3.IntegrityError, match="forced failure"):
+			db.complete_game(game_id, "white", "checkmate", 40, 240)
+
+		assert _snapshot(db, "games", "player_stats") == before
+	finally:
+		temp_dir.cleanup()
+
+
+def test_rebuild_matches_per_game_updates_and_dates_last_played() -> None:
+	"""The rebuild query gives the per-game totals, with last_played taken from the games."""
+	temp_dir, db = _make_test_db()
+	try:
+		games = [
+			("Alice", "Bob", "white", "checkmate", 40, 240),
+			("Bob", "Alice", "white", "checkmate", 12, 61),
+			("Carol", "Alice", None, "stalemate", 60, 300),
+			("Dave", "Dave", "black", "checkmate", 20, 100),
+			("Alice", "Eve", None, "incomplete", 3, 45),
+		]
+		for day, (white, black, winner, result_type, moves, duration) in enumerate(games, start=1):
+			game_id = db.start_game(white, black)
+			db.complete_game(game_id, winner, result_type, moves, duration)
+			with db._get_connection() as conn:
+				conn.execute("UPDATE games SET end_time = ? WHERE id = ?", (f"2020-01-0{day}", game_id))
+
+		def totals() -> dict:
+			volatile = ("id", "player_name", "last_played", "updated_at")
+			return {
+				row["player_name"]: {key: value for key, value in row.items() if key not in volatile}
+				for row in db.get_all_players_stats()
+			}
+
+		incremental = totals()
+		db.rebuild_stats()
+		rebuilt = totals()
+
+		assert set(rebuilt) == {"Alice", "Bob", "Carol", "Dave"}
+		for player, expected in incremental.items():
+			assert rebuilt[player] == pytest.approx(expected), player
+		last_played = {row["player_name"]: row["last_played"] for row in db.get_all_players_stats()}
+		assert last_played == {
+			"Alice": "2020-01-03",
+			"Bob": "2020-01-02",
+			"Carol": "2020-01-03",
+			"Dave": "2020-01-04",
+		}
+	finally:
+		temp_dir.cleanup()
+
+
 def run_all_tests():
 	"""Run all database tests."""
 	print("\n" + "=" * 60)
@@ -189,6 +321,17 @@ def run_all_tests():
 
 		print("Testing saved-game round trip...")
 		test_saved_games_round_trip()
+		print("  PASS")
+
+		print("Testing all-or-nothing writes...")
+		test_interrupted_rebuild_keeps_old_stats_and_matches("player_stats")
+		test_interrupted_rebuild_keeps_old_stats_and_matches("quantum_agent_stats")
+		test_interrupted_quantum_match_is_not_half_recorded()
+		test_interrupted_game_completion_is_not_half_recorded()
+		print("  PASS")
+
+		print("Testing stats rebuild query...")
+		test_rebuild_matches_per_game_updates_and_dates_last_played()
 		print("  PASS")
 
 		print("\n" + "=" * 60)
