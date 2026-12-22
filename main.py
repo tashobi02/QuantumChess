@@ -39,13 +39,16 @@ def _print_project_info() -> None:
 
 
 def main() -> None:
-	if "--cli" in sys.argv:
-		cli_args = [arg for arg in sys.argv[1:] if arg != "--cli"]
-		run_cli(cli_args)
+	args = sys.argv[1:]
+	if "--cli" in args:
+		run_cli([arg for arg in args if arg != "--cli"])
 		return
-	if "--info" in sys.argv or "--help" in sys.argv:
+	if args in (["--info"], ["--help"], ["-h"]):
 		_print_project_info()
 		return
+	if args not in ([], ["--gui"]):
+		print("Usage: python main.py [--gui | --info | --help | --cli <command>]", file=sys.stderr)
+		sys.exit(2)
 	# Lazy import to avoid pygame dependency during tests.
 	from frontend.pygame_gui import run_pygame_gui
 

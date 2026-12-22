@@ -54,13 +54,19 @@ def show_player_stats(player_name: str = None):
 	if player_name:
 		stats = db.get_player_stats(player_name)
 		players = [stats] if stats else []
-		print_section_header(f"STATS FOR {player_name.upper()}")
+		title = f"STATS FOR {player_name.upper()}"
 	else:
 		players = db.get_all_players_stats()
-		print_section_header("ALL PLAYER STATISTICS")
+		title = "ALL PLAYER STATISTICS"
+	
+	if player_name and not players:
+		print(f"No statistics found for {player_name}.\n", file=sys.stderr)
+		return False
+	
+	print_section_header(title)
 	
 	if not players:
-		print(f"No statistics found{' for ' + player_name if player_name else ''}.\n")
+		print("No statistics found.\n")
 		return
 	
 	for stats in players:
@@ -114,22 +120,22 @@ def show_game_details(game_id: int):
 	game = db.get_game_by_id(game_id)
 	
 	if not game:
-		print(f"Game #{game_id} not found.\n")
-		return
+		print(f"Game #{game_id} not found.\n", file=sys.stderr)
+		return False
 	
 	print_section_header(f"GAME #{game_id} DETAILS")
 	
 	white = game['white_player']
 	black = game['black_player']
-	winner = game['winner'] if game['winner'] else 'Draw'
 	result = game['result_type']
+	outcome = f"{game['winner'].capitalize()} wins" if game['winner'] else "Draw"
 	moves_count = game['total_moves']
 	duration = format_duration(game['duration_seconds'])
 	start_time = datetime.fromisoformat(game['start_time']).strftime('%Y-%m-%d %H:%M:%S')
 	end_time = datetime.fromisoformat(game['end_time']).strftime('%Y-%m-%d %H:%M:%S')
 	
 	print(f"Players: {white} (White) vs {black} (Black)")
-	print(f"Result: {winner.capitalize()} wins by {result}")
+	print(f"Result: {outcome} by {result}")
 	print(f"Duration: {duration} ({moves_count} moves)")
 	print(f"Started: {start_time}")
 	print(f"Ended: {end_time}")
@@ -211,13 +217,14 @@ def show_bot_stats(agent_name: str = None):
 	db = get_database()
 	bots = db.get_quantum_bot_stats(agent_name)
 
-	if agent_name:
-		print_section_header(f"BOT STATS FOR {agent_name.upper()}")
-	else:
-		print_section_header("QUANTUM BOT STATISTICS")
+	if agent_name and not bots:
+		print(f"No bot statistics found for {agent_name}.\n", file=sys.stderr)
+		return False
+
+	print_section_header(f"BOT STATS FOR {agent_name.upper()}" if agent_name else "QUANTUM BOT STATISTICS")
 
 	if not bots:
-		print(f"No bot statistics found{' for ' + agent_name if agent_name else ''}.\n")
+		print("No bot statistics found.\n")
 		return
 
 	for stats in bots:
@@ -296,6 +303,9 @@ def print_usage():
 	print("  leaderboard [N]    - Show top N players (default: 10)")
 	print("  saved              - Show saved games")
 	print("  dbstats            - Show database statistics")
+	print("  botstats [bot]     - Show statistics for one bot or all bots")
+	print("  botleaderboard [N] - Show top N bots (default: 10)")
+	print("  rebuild-stats      - Recompute statistics from stored games and matches")
 	print("\nExamples:")
 	print("  python -m backend.db_viewer games 5")
 	print("  python -m backend.db_viewer game 1")
@@ -304,34 +314,54 @@ def print_usage():
 	print()
 
 
+# Most arguments each command takes; extras are rejected before the database is touched.
+_MAX_ARGS = {
+	'games': 1, 'game': 1, 'stats': 1, 'leaderboard': 1, 'saved': 0, 'dbstats': 0,
+	'botstats': 1, 'botleaderboard': 1, 'rebuild-stats': 0,
+}
+
+
+def _limit_arg() -> int:
+	"""Return the optional row limit, exiting on values below 1."""
+	limit = int(sys.argv[2]) if len(sys.argv) > 2 else 10
+	if limit < 1:
+		# SQLite reads a negative LIMIT as "no limit".
+		print("Error: limit must be at least 1", file=sys.stderr)
+		sys.exit(1)
+	return limit
+
+
 def main():
 	"""Main entry point for database viewer."""
-	if len(sys.argv) < 2:
+	if len(sys.argv) < 2 or sys.argv[1] in ('--help', '-h'):
 		print_usage()
 		return
 	
 	command = sys.argv[1].lower()
+	found = None
+	
+	if len(sys.argv) - 2 > _MAX_ARGS.get(command, len(sys.argv)):
+		print(f"Error: too many arguments for {command}", file=sys.stderr)
+		sys.exit(1)
 	
 	try:
 		if command == 'games':
-			limit = int(sys.argv[2]) if len(sys.argv) > 2 else 10
-			show_recent_games(limit)
+			show_recent_games(_limit_arg())
 		
 		elif command == 'game':
 			if len(sys.argv) < 3:
-				print("Error: Game ID required")
-				print("Usage: python -m backend.db_viewer game <ID>")
-				return
+				print("Error: Game ID required", file=sys.stderr)
+				print("Usage: python -m backend.db_viewer game <ID>", file=sys.stderr)
+				sys.exit(1)
 			game_id = int(sys.argv[2])
-			show_game_details(game_id)
+			found = show_game_details(game_id)
 		
 		elif command == 'stats':
 			player = sys.argv[2] if len(sys.argv) > 2 else None
-			show_player_stats(player)
+			found = show_player_stats(player)
 		
 		elif command == 'leaderboard':
-			limit = int(sys.argv[2]) if len(sys.argv) > 2 else 10
-			show_leaderboard(limit)
+			show_leaderboard(_limit_arg())
 		
 		elif command == 'saved':
 			show_saved_games()
@@ -339,14 +369,30 @@ def main():
 		elif command == 'dbstats':
 			show_database_stats()
 		
+		elif command == 'botstats':
+			bot = sys.argv[2] if len(sys.argv) > 2 else None
+			found = show_bot_stats(bot)
+		
+		elif command == 'botleaderboard':
+			show_bot_leaderboard(_limit_arg())
+		
+		elif command == 'rebuild-stats':
+			get_database().rebuild_stats()
+			print("Statistics rebuilt from stored games and matches.")
+		
 		else:
-			print(f"Unknown command: {command}")
-			print_usage()
+			print(f"Unknown command: {command}", file=sys.stderr)
+			print("Run 'python -m backend.db_viewer --help' for usage.", file=sys.stderr)
+			sys.exit(1)
 	
 	except Exception as e:
-		print(f"Error: {e}")
+		print(f"Error: {e}", file=sys.stderr)
 		import traceback
 		traceback.print_exc()
+		sys.exit(1)
+	
+	if found is False:
+		sys.exit(1)
 
 
 if __name__ == "__main__":
