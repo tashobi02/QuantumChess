@@ -1,8 +1,12 @@
 """Tests for the quantum AI action enumeration and simulation runner."""
 
+import contextlib
+import io
+import os
 import sys
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -16,10 +20,12 @@ from backend.ai import (
 from backend.ai.actions import apply_action
 from backend.ai.evaluation import opponent_color, score_position
 from backend.ai.models import BotAction, BotDecision
+from backend.database import GameDatabase
 from backend.quantum import RandomBernoulliSampler
 from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
 from backend.state import Color, PieceType, Position
+from frontend.cli import _build_parser
 
 
 def _empty_board(turn: Color = Color.WHITE) -> QuantumBoard:
@@ -570,6 +576,65 @@ def test_illegal_human_move_returns_a_message() -> None:
 	assert not runner.match_finished
 
 
+def test_seed_outside_signed_64_bit_is_rejected_before_the_match() -> None:
+	for seed in (99999999999999999999, 2**63, -(2**63) - 1):
+		try:
+			SimulationRunner(MatchConfig(seed=seed))
+		except ValueError as error:
+			assert "seed must be between" in str(error)
+		else:
+			raise AssertionError(f"seed {seed} was accepted")
+
+
+def test_cli_rejects_out_of_range_seed_with_exit_code_2() -> None:
+	for command in ("botmatch", "simulate"):
+		for seed in ("99999999999999999999", str(-(2**63) - 1)):
+			stderr = io.StringIO()
+			try:
+				with contextlib.redirect_stderr(stderr):
+					_build_parser().parse_args([command, "--seed", seed])
+			except SystemExit as error:
+				assert error.code == 2
+				assert "seed must be between" in stderr.getvalue()
+			else:
+				raise AssertionError(f"{command} accepted seed {seed}")
+		assert _build_parser().parse_args([command, "--seed", str(2**63 - 1)]).seed == 2**63 - 1
+
+
+def test_boundary_seeds_are_saved() -> None:
+	with TemporaryDirectory() as temp_dir:
+		db = GameDatabase(Path(temp_dir) / "seeds.db")
+		for seed in (-(2**63), 2**63 - 1):
+			result = SimulationRunner(
+				MatchConfig(
+					white_controller_key="random_v1",
+					black_controller_key="random_v1",
+					seed=seed,
+					max_full_moves=1,
+				)
+			).run()
+			assert db.get_quantum_match_by_id(db.record_quantum_match(result))["seed"] == seed
+
+
+def test_setup_screen_seed_box_stops_at_18_digits() -> None:
+	os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+	os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+	import pygame
+
+	from frontend.pygame_app import AppSettings, GameSetupScreen
+
+	pygame.init()
+	setup = GameSetupScreen(pygame.display.set_mode((1280, 720)), AppSettings())
+	setup.seed_mode = "manual"
+	setup.seed_input_active = True
+	setup.handle_events(
+		[pygame.event.Event(pygame.KEYDOWN, key=pygame.K_9, unicode="9") for _ in range(20)]
+	)
+
+	assert setup.seed_text == "9" * 18
+	assert setup._build_match_config().seed == int("9" * 18)
+
+
 def run_all_tests():
 	"""Run the AI simulation tests."""
 	test_enumerator_includes_castling_split_castling_and_merge()
@@ -592,6 +657,10 @@ def run_all_tests():
 	test_bot_with_keyword_arguments_receives_deadline()
 	test_white_win_on_ply_five_counts_three_full_moves()
 	test_illegal_human_move_returns_a_message()
+	test_seed_outside_signed_64_bit_is_rejected_before_the_match()
+	test_cli_rejects_out_of_range_seed_with_exit_code_2()
+	test_boundary_seeds_are_saved()
+	test_setup_screen_seed_box_stops_at_18_digits()
 	return True
 
 

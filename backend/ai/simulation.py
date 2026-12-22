@@ -32,6 +32,10 @@ from backend.state import Color
 _MOVE_DEBUG = False     # set True to print move/legality traces for validation debugging
 _RUNTIME_DEBUG = False  # set True to log controller identity before every bot move
 
+# SQLite stores integers as signed 64-bit; a larger seed would fail only when saving.
+SEED_MIN, SEED_MAX = -(2**63), 2**63 - 1
+SEED_RANGE_MESSAGE = f"seed must be between {SEED_MIN} and {SEED_MAX}"
+
 
 class SimulationRunner:
     """Run and track one quantum match for bots and/or humans."""
@@ -44,6 +48,8 @@ class SimulationRunner:
     ) -> None:
         self.config = match_config
         self.seed = match_config.seed if match_config.seed is not None else random.SystemRandom().randrange(2**32)
+        if not SEED_MIN <= self.seed <= SEED_MAX:
+            raise ValueError(SEED_RANGE_MESSAGE)
         seed_rng = random.Random(self.seed)
         self._engine_seed = seed_rng.randrange(2**32)
         self._white_seed = seed_rng.randrange(2**32)

@@ -5,8 +5,19 @@ import random
 from typing import Optional
 
 from backend.ai import MatchConfig, SimulationRunner, automated_controller_keys
+from backend.ai.simulation import SEED_MAX, SEED_MIN, SEED_RANGE_MESSAGE
 from backend.database import get_database
 from backend import db_viewer
+
+
+def _seed_int(text: str) -> int:
+	seed = int(text)
+	if not SEED_MIN <= seed <= SEED_MAX:
+		raise argparse.ArgumentTypeError(SEED_RANGE_MESSAGE)
+	return seed
+
+
+_seed_int.__name__ = "int"  # argparse quotes this name for non-numeric input
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -31,7 +42,7 @@ def _build_parser() -> argparse.ArgumentParser:
 	botmatch_parser = subparsers.add_parser("botmatch", help="Run and store one quantum bot-vs-bot match")
 	botmatch_parser.add_argument("--white", choices=automated_controller_keys(), default="heuristic_v2", help="White bot")
 	botmatch_parser.add_argument("--black", choices=automated_controller_keys(), default="heuristic_v2", help="Black bot")
-	botmatch_parser.add_argument("--seed", type=int, default=None, help="Optional deterministic seed")
+	botmatch_parser.add_argument("--seed", type=_seed_int, default=None, help="Optional deterministic seed")
 	botmatch_parser.add_argument("--max-full-moves", type=int, default=200, help="Maximum completed full moves")
 	botmatch_parser.add_argument(
 		"--move-time-limit-ms",
@@ -44,7 +55,7 @@ def _build_parser() -> argparse.ArgumentParser:
 	simulate_parser.add_argument("--white", choices=automated_controller_keys(), default="heuristic_v2", help="White bot")
 	simulate_parser.add_argument("--black", choices=automated_controller_keys(), default="heuristic_v2", help="Black bot")
 	simulate_parser.add_argument("--games", type=int, default=1, help="Number of matches to run")
-	simulate_parser.add_argument("--seed", type=int, default=None, help="Optional deterministic batch seed")
+	simulate_parser.add_argument("--seed", type=_seed_int, default=None, help="Optional deterministic batch seed")
 	simulate_parser.add_argument("--max-full-moves", type=int, default=200, help="Maximum completed full moves")
 	simulate_parser.add_argument(
 		"--move-time-limit-ms",
