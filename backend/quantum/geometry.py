@@ -27,6 +27,9 @@ def is_castling_geometry(piece: QuantumPiece, source: Position, target: Position
     """Shape-only check for king-side or queen-side castling displacement."""
     if piece.piece_type != PieceType.KING:
         return False
+    home_row = 7 if piece.color.value == "white" else 0
+    if source.row != home_row or source.col != 4:
+        return False
     return source.row == target.row and abs(target.col - source.col) == 2
 
 

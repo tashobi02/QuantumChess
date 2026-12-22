@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, List, Set, Tuple
+from typing import Callable, List, Sequence, Set, Tuple
 
 from backend.quantum.board import QuantumBoard
 from backend.quantum.constants import EPSILON
@@ -72,9 +72,13 @@ class EntanglementManager:
         observed_present: bool,
         remove_branch: Callable[[str, Position, str], bool],
         events: List[str],
+        implied: Sequence[tuple[str, Position, bool]] = (),
     ) -> None:
         """Apply rules from one observation, including chain cascades."""
-        queue: List[Tuple[str, Position, bool]] = [(trigger_piece_id, trigger_square, observed_present)]
+        queue: List[Tuple[str, Position, bool]] = [
+            (trigger_piece_id, trigger_square, observed_present),
+            *implied,
+        ]
         processed: Set[Tuple[str, Position, bool]] = set()
 
         while queue:
@@ -122,6 +126,21 @@ class EntanglementManager:
                     only_square, only_probability = next(iter(affected_piece.branches.items()))
                     if only_probability >= 1.0 - EPSILON:
                         queue.append((rule.affected_piece_id, only_square, True))
+
+        # Drop links involving pieces settled down to a single branch during this
+        # observation so stale rules cannot fire later (e.g. after a new pass-through).
+        settled_piece_ids: Set[str] = set()
+        for piece_id, _, _ in processed:
+            piece = self.board.get_piece(piece_id)
+            if piece is not None and len(piece.branches) == 1:
+                settled_piece_ids.add(piece_id)
+        if settled_piece_ids:
+            self.board.entanglement_rules = [
+                rule
+                for rule in self.board.entanglement_rules
+                if rule.trigger_piece_id not in settled_piece_ids
+                and rule.affected_piece_id not in settled_piece_ids
+            ]
 
         self.prune_stale_rules()
 

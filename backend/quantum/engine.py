@@ -103,7 +103,12 @@ class QuantumChessEngine:
         return bool(self._history)
 
     def undo_move(self) -> bool:
-        """Revert one committed move."""
+        """Revert one committed move.
+
+        Does nothing (returns False) on simulation engines created with
+        ``_record_history=False`` (e.g. via ``clone_for_simulation``), because
+        they keep no history snapshots.
+        """
         if not self._history:
             return False
         self.board = self._history.pop()
@@ -1222,6 +1227,7 @@ class QuantumChessEngine:
         piece.remove_square(source)
         piece.add_probability(target, probability)
         validate_piece(piece)
+        piece.has_moved = True
         if preexisting_target > EPSILON:
             events.append(
                 f"Implicit merge at {target.to_algebraic()} for {piece.piece_id}; "
@@ -1248,8 +1254,6 @@ class QuantumChessEngine:
         if piece.probability_at(target) > EPSILON:
             raise QuantumRuleError("Pass-through destination must be empty for the moving piece.")
 
-        piece.remove_square(source)
-
         if len(blockers) == 1:
             blocker_square, blocker_piece, q = blockers[0]
             pass_probability = source_probability * (1.0 - q)
@@ -1258,6 +1262,7 @@ class QuantumChessEngine:
                 [(target, pass_probability), (source, blocked_probability)],
                 minimum=MIN_BRANCH_PROBABILITY,
             )
+            piece.remove_square(source)
             piece.add_probability(target, pass_probability)
             piece.add_probability(source, blocked_probability)
             self.entanglement.register_pass_through_dependency(
@@ -1282,7 +1287,7 @@ class QuantumChessEngine:
                 [(target, pass_probability), (source, blocked_probability)],
                 minimum=MIN_BRANCH_PROBABILITY,
             )
-
+            piece.remove_square(source)
             piece.add_probability(target, pass_probability)
             piece.add_probability(source, blocked_probability)
             for blocker_square, blocker_piece, _ in blockers:
@@ -1330,7 +1335,13 @@ class QuantumChessEngine:
         events: List[str],
     ) -> None:
         """Apply collapse rule for one sampled observation."""
+        implied: List[Tuple[str, Position, bool]] = []
         if present:
+            implied = [
+                (piece.piece_id, former_square, False)
+                for former_square, probability in piece.branches.items()
+                if former_square != square and probability > EPSILON
+            ]
             piece.collapse_to(square)
             events.append(
                 f"Collapse: {piece.piece_id} fixed at {square.to_algebraic()} with probability 1.0."
@@ -1343,6 +1354,10 @@ class QuantumChessEngine:
                 events.append(
                     f"Collapse: removed branch {square.to_algebraic()} from {piece.piece_id} and normalized."
                 )
+                if len(piece.branches) == 1:
+                    only_square, only_probability = next(iter(piece.branches.items()))
+                    if only_probability >= 1.0 - EPSILON:
+                        implied.append((piece.piece_id, only_square, True))
 
         if not piece.is_eliminated():
             validate_piece(piece)
@@ -1353,8 +1368,11 @@ class QuantumChessEngine:
             trigger_piece_id=piece.piece_id,
             trigger_square=square,
             observed_present=present,
-            remove_branch=self._remove_branch_callback,
+            remove_branch=lambda pid, sq, reason: self._remove_branch_callback(
+                pid, sq, reason, events
+            ),
             events=events,
+            implied=implied,
         )
 
     def _observe_path_blockers(
@@ -1643,12 +1661,24 @@ class QuantumChessEngine:
         self._update_winner()
         return True
 
-    def _remove_branch_callback(self, piece_id: str, square: Position, reason: str) -> bool:
-        """Entanglement callback signature."""
-        events: List[str] = []
-        removed = self._remove_branch(piece_id, square, reason, events)
-        # Entanglement manager receives its own event line; no external propagation needed.
-        return removed
+    def _remove_branch_callback(
+        self,
+        piece_id: str,
+        square: Position,
+        reason: str,
+        events: Optional[List[str]] = None,
+    ) -> bool:
+        """Entanglement callback; refuses to remove a piece's last branch."""
+        piece = self.board.get_piece(piece_id)
+        if piece is None or piece.probability_at(square) <= EPSILON:
+            return False
+        other_mass = sum(
+            probability for sq, probability in piece.branches.items() if sq != square
+        )
+        if other_mass <= EPSILON:
+            return False
+        target_events = events if events is not None else []
+        return self._remove_branch(piece_id, square, reason, target_events)
 
     def _auto_promote_if_needed(self, piece_id: str, events: List[str]) -> Optional[str]:
         """Auto-promote pawn branches reaching back rank into a new queen identity."""
