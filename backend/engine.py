@@ -8,7 +8,7 @@ import copy
 class ChessEngine:
 	"""Chess game engine handling move validation and game logic."""
 	
-	def __init__(self, board: Optional[ChessBoard] = None, track_in_db: bool = False):
+	def __init__(self, board: Optional[ChessBoard] = None, track_in_db: bool = False, db=None):
 		self.board = board if board else ChessBoard()
 		self.promotion_pending = None  # (piece, position) for pawn promotion
 		self.board_states: List[ChessBoard] = []  # For undo functionality
@@ -17,8 +17,10 @@ class ChessEngine:
 		self.track_in_db = track_in_db
 		self.current_game_id: Optional[int] = None
 		if track_in_db:
-			from backend.database import get_database
-			self.db = get_database()
+			if db is None:
+				from backend.database import get_database
+				db = get_database()
+			self.db = db
 	
 	def get_legal_moves(self, piece: Piece) -> List[Position]:
 		"""Get all legal moves for a piece."""

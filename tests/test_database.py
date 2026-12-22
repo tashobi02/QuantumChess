@@ -3,6 +3,7 @@
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -21,9 +22,7 @@ def _make_test_db() -> tuple[TemporaryDirectory, GameDatabase]:
 
 def _make_tracked_engine(db: GameDatabase) -> ChessEngine:
 	"""Create a tracked engine wired to the provided database."""
-	engine = ChessEngine(track_in_db=True)
-	engine.db = db
-	return engine
+	return ChessEngine(track_in_db=True, db=db)
 
 
 def _play_fools_mate(engine: ChessEngine) -> None:
@@ -49,6 +48,17 @@ def test_database_initialization() -> None:
 		assert stats["saved_games"] == 0
 		assert stats["players"] == 0
 		assert stats["total_moves"] == 0
+	finally:
+		temp_dir.cleanup()
+
+
+def test_engine_with_injected_db_never_opens_the_shared_database() -> None:
+	"""A caller that passes db= must not touch the process-wide database."""
+	temp_dir, db = _make_test_db()
+	try:
+		with patch("backend.database.get_database", side_effect=AssertionError("shared database opened")):
+			engine = ChessEngine(track_in_db=True, db=db)
+		assert engine.db is db
 	finally:
 		temp_dir.cleanup()
 
@@ -163,6 +173,10 @@ def run_all_tests():
 	try:
 		print("Testing database initialization...")
 		test_database_initialization()
+		print("  PASS")
+
+		print("Testing injected database isolation...")
+		test_engine_with_injected_db_never_opens_the_shared_database()
 		print("  PASS")
 
 		print("Testing game tracking and move flags...")
