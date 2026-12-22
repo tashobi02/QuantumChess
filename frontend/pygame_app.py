@@ -827,7 +827,7 @@ class GameSetupScreen:
 							return config
 					elif event.key == pygame.K_BACKSPACE:
 						self.seed_text = self.seed_text[:-1]
-					elif event.unicode.isdigit():
+					elif event.unicode.isdigit() and len(self.seed_text) < 18:
 						self.seed_text += event.unicode
 
 			elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
