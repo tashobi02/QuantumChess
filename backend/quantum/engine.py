@@ -1353,7 +1353,9 @@ class QuantumChessEngine:
             trigger_piece_id=piece.piece_id,
             trigger_square=square,
             observed_present=present,
-            remove_branch=self._remove_branch_callback,
+            remove_branch=lambda pid, sq, reason: self._remove_branch_callback(
+                pid, sq, reason, events
+            ),
             events=events,
         )
 
@@ -1643,12 +1645,24 @@ class QuantumChessEngine:
         self._update_winner()
         return True
 
-    def _remove_branch_callback(self, piece_id: str, square: Position, reason: str) -> bool:
-        """Entanglement callback signature."""
-        events: List[str] = []
-        removed = self._remove_branch(piece_id, square, reason, events)
-        # Entanglement manager receives its own event line; no external propagation needed.
-        return removed
+    def _remove_branch_callback(
+        self,
+        piece_id: str,
+        square: Position,
+        reason: str,
+        events: Optional[List[str]] = None,
+    ) -> bool:
+        """Entanglement callback; refuses to remove a piece's last branch."""
+        piece = self.board.get_piece(piece_id)
+        if piece is None or piece.probability_at(square) <= EPSILON:
+            return False
+        other_mass = sum(
+            probability for sq, probability in piece.branches.items() if sq != square
+        )
+        if other_mass <= EPSILON:
+            return False
+        target_events = events if events is not None else []
+        return self._remove_branch(piece_id, square, reason, target_events)
 
     def _auto_promote_if_needed(self, piece_id: str, events: List[str]) -> Optional[str]:
         """Auto-promote pawn branches reaching back rank into a new queen identity."""

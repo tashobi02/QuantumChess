@@ -767,3 +767,163 @@ def test_promotion_replaces_pawn_with_queen_and_transfers_links() -> None:
     assert promoted.probability_at(Position.from_algebraic("b7")) == 0.5
     assert any(rule.affected_piece_id == promoted.piece_id for rule in board.entanglement_rules)
     assert pawn.piece_id == "wp"
+
+
+def test_entanglement_link_does_not_delete_settled_piece_on_later_capture() -> None:
+    board = _empty_board()
+    rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    _add_piece(board, PieceType.BISHOP, Color.WHITE, "b1", piece_id="wb1")
+    knight = _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("c3"): 0.5,
+        },
+    )
+    _add_piece(
+        board,
+        PieceType.BISHOP,
+        Color.BLACK,
+        "a6",
+        piece_id="bb1",
+        branches={
+            Position.from_algebraic("a6"): 0.5,
+            Position.from_algebraic("h6"): 0.5,
+        },
+    )
+    _add_piece(board, PieceType.PAWN, Color.BLACK, "a7", piece_id="bp1")
+    _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board, sampler=ScriptedSampler([True, True, True, True]))
+
+    move = engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4"))
+    assert move.success
+    assert rook.probability_at(Position.from_algebraic("a4")) == 0.5
+    assert rook.probability_at(Position.from_algebraic("a1")) == 0.5
+    assert len(board.entanglement_rules) == 2
+
+    # Observe the rook present at a4 via a blocked capture attempt so it stays settled at a4.
+    board.turn = Color.WHITE
+    blocked_capture = engine.capture("wr1", Position.from_algebraic("a4"), Position.from_algebraic("a7"))
+    assert blocked_capture.success
+    assert blocked_capture.capture_succeeded is False
+    assert rook.probability_at(Position.from_algebraic("a4")) == 1.0
+    assert not any(
+        rule.trigger_piece_id == "wr1" or rule.affected_piece_id == "wr1"
+        for rule in board.entanglement_rules
+    )
+
+    # Capturing the knight on a2 must not eliminate the already-settled rook on a4.
+    board.turn = Color.WHITE
+    knight_capture = engine.capture("wb1", Position.from_algebraic("b1"), Position.from_algebraic("a2"))
+    assert knight_capture.success
+    assert knight_capture.capture_succeeded is True
+    assert knight.is_eliminated()
+    assert not rook.is_eliminated()
+    assert rook.probability_at(Position.from_algebraic("a4")) == 1.0
+    engine.validate_state()
+
+
+def test_entanglement_callback_refuses_last_branch_and_logs_real_removals() -> None:
+    # Part A: callback refuses to remove a piece's last remaining branch even if a link exists.
+    board = _empty_board()
+    rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a4", piece_id="wr1")
+    knight = _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("c3"): 0.5,
+        },
+    )
+    board.entanglement_rules.append(
+        EntanglementRule(
+            trigger_piece_id="bn1",
+            trigger_square=Position.from_algebraic("a2"),
+            trigger_present=True,
+            affected_piece_id="wr1",
+            affected_square=Position.from_algebraic("a4"),
+            reason="manual last-branch guard test",
+        )
+    )
+    engine = QuantumChessEngine(board)
+
+    events: List[str] = []
+    engine._apply_observation(knight, Position.from_algebraic("a2"), True, events)
+    assert not rook.is_eliminated()
+    assert rook.probability_at(Position.from_algebraic("a4")) == 1.0
+
+    # Part B: legitimate entanglement removal logs into the caller's events list.
+    board2 = _empty_board()
+    rook2 = _add_piece(board2, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    knight2 = _add_piece(
+        board2,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("c3"): 0.5,
+        },
+    )
+    engine2 = QuantumChessEngine(board2)
+    assert engine2.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+
+    events2: List[str] = []
+    engine2._apply_observation(knight2, Position.from_algebraic("a2"), True, events2)
+    assert rook2.probability_at(Position.from_algebraic("a4")) == 0.0
+    assert rook2.probability_at(Position.from_algebraic("a1")) == 1.0
+    assert any("Removed wr1@a4" in entry for entry in events2)
+
+
+def test_stale_link_dropped_when_piece_settles_cannot_fire_after_new_pass_through() -> None:
+    board = _empty_board()
+    rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    knight = _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("c3"): 0.5,
+        },
+    )
+    _add_piece(
+        board,
+        PieceType.BISHOP,
+        Color.BLACK,
+        "a5",
+        piece_id="bb1",
+        branches={
+            Position.from_algebraic("a5"): 0.5,
+            Position.from_algebraic("h5"): 0.5,
+        },
+    )
+    engine = QuantumChessEngine(board)
+
+    assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+    events: List[str] = []
+    engine._apply_observation(rook, Position.from_algebraic("a4"), True, events)
+    assert rook.probability_at(Position.from_algebraic("a4")) == 1.0
+
+    # Rook passes through a different blocker, gaining a second branch at a7.
+    board.turn = Color.WHITE
+    assert engine.classical_move("wr1", Position.from_algebraic("a4"), Position.from_algebraic("a7")).success
+    assert rook.probability_at(Position.from_algebraic("a4")) == 0.5
+    assert rook.probability_at(Position.from_algebraic("a7")) == 0.5
+
+    # Observing the old knight must not remove the rook's a4 branch.
+    events2: List[str] = []
+    engine._apply_observation(knight, Position.from_algebraic("a2"), True, events2)
+    assert rook.probability_at(Position.from_algebraic("a4")) == 0.5
+    assert rook.probability_at(Position.from_algebraic("a7")) == 0.5

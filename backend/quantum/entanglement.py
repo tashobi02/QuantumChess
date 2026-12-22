@@ -123,6 +123,21 @@ class EntanglementManager:
                     if only_probability >= 1.0 - EPSILON:
                         queue.append((rule.affected_piece_id, only_square, True))
 
+        # Drop links involving pieces settled down to a single branch during this
+        # observation so stale rules cannot fire later (e.g. after a new pass-through).
+        settled_piece_ids: Set[str] = set()
+        for piece_id, _, _ in processed:
+            piece = self.board.get_piece(piece_id)
+            if piece is not None and len(piece.branches) == 1:
+                settled_piece_ids.add(piece_id)
+        if settled_piece_ids:
+            self.board.entanglement_rules = [
+                rule
+                for rule in self.board.entanglement_rules
+                if rule.trigger_piece_id not in settled_piece_ids
+                and rule.affected_piece_id not in settled_piece_ids
+            ]
+
         self.prune_stale_rules()
 
     def transfer_piece_links(self, old_piece_id: str, new_piece_id: str) -> None:
