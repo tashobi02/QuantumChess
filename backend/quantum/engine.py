@@ -1330,7 +1330,13 @@ class QuantumChessEngine:
         events: List[str],
     ) -> None:
         """Apply collapse rule for one sampled observation."""
+        implied: List[Tuple[str, Position, bool]] = []
         if present:
+            implied = [
+                (piece.piece_id, former_square, False)
+                for former_square, probability in piece.branches.items()
+                if former_square != square and probability > EPSILON
+            ]
             piece.collapse_to(square)
             events.append(
                 f"Collapse: {piece.piece_id} fixed at {square.to_algebraic()} with probability 1.0."
@@ -1343,6 +1349,10 @@ class QuantumChessEngine:
                 events.append(
                     f"Collapse: removed branch {square.to_algebraic()} from {piece.piece_id} and normalized."
                 )
+                if len(piece.branches) == 1:
+                    only_square, only_probability = next(iter(piece.branches.items()))
+                    if only_probability >= 1.0 - EPSILON:
+                        implied.append((piece.piece_id, only_square, True))
 
         if not piece.is_eliminated():
             validate_piece(piece)
@@ -1357,6 +1367,7 @@ class QuantumChessEngine:
                 pid, sq, reason, events
             ),
             events=events,
+            implied=implied,
         )
 
     def _observe_path_blockers(

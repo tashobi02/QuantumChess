@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, List, Set, Tuple
+from typing import Callable, List, Sequence, Set, Tuple
 
 from backend.quantum.board import QuantumBoard
 from backend.quantum.constants import EPSILON
@@ -72,9 +72,13 @@ class EntanglementManager:
         observed_present: bool,
         remove_branch: Callable[[str, Position, str], bool],
         events: List[str],
+        implied: Sequence[tuple[str, Position, bool]] = (),
     ) -> None:
         """Apply rules from one observation, including chain cascades."""
-        queue: List[Tuple[str, Position, bool]] = [(trigger_piece_id, trigger_square, observed_present)]
+        queue: List[Tuple[str, Position, bool]] = [
+            (trigger_piece_id, trigger_square, observed_present),
+            *implied,
+        ]
         processed: Set[Tuple[str, Position, bool]] = set()
 
         while queue:

@@ -927,3 +927,73 @@ def test_stale_link_dropped_when_piece_settles_cannot_fire_after_new_pass_throug
     engine._apply_observation(knight, Position.from_algebraic("a2"), True, events2)
     assert rook.probability_at(Position.from_algebraic("a4")) == 0.5
     assert rook.probability_at(Position.from_algebraic("a7")) == 0.5
+
+
+def test_observation_present_implies_absence_on_other_former_squares() -> None:
+    board = _empty_board()
+    rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    _add_piece(board, PieceType.BISHOP, Color.WHITE, "b2", piece_id="wb1")
+    knight = _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("c3"): 0.5,
+        },
+    )
+    _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board, sampler=ScriptedSampler([True, True]))
+
+    assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+    assert rook.probability_at(Position.from_algebraic("a1")) == 0.5
+    assert rook.probability_at(Position.from_algebraic("a4")) == 0.5
+
+    # Observing the knight present on c3 implies it was absent on a2, settling the rook at a4.
+    board.turn = Color.WHITE
+    outcome = engine.capture("wb1", Position.from_algebraic("b2"), Position.from_algebraic("c3"))
+    assert outcome.success
+    assert outcome.capture_succeeded is True
+    assert knight.is_eliminated()
+    assert rook.probability_at(Position.from_algebraic("a4")) == 1.0
+    assert rook.probability_at(Position.from_algebraic("a1")) == 0.0
+    assert len(rook.branches) == 1
+    engine.validate_state()
+
+
+def test_observation_absent_with_one_branch_left_implies_presence_on_remaining_square() -> None:
+    board = _empty_board()
+    rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    _add_piece(board, PieceType.BISHOP, Color.WHITE, "b2", piece_id="wb1")
+    knight = _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("c3"): 0.5,
+        },
+    )
+    _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board, sampler=ScriptedSampler([True, False]))
+
+    assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+    assert rook.probability_at(Position.from_algebraic("a1")) == 0.5
+    assert rook.probability_at(Position.from_algebraic("a4")) == 0.5
+
+    # Observing the knight absent from c3 leaves only a2, implying knight present at a2 and settling rook at a1.
+    board.turn = Color.WHITE
+    outcome = engine.capture("wb1", Position.from_algebraic("b2"), Position.from_algebraic("c3"))
+    assert outcome.success
+    assert outcome.capture_succeeded is False
+    assert knight.probability_at(Position.from_algebraic("a2")) == 1.0
+    assert rook.probability_at(Position.from_algebraic("a1")) == 1.0
+    assert rook.probability_at(Position.from_algebraic("a4")) == 0.0
+    assert len(rook.branches) == 1
+    engine.validate_state()
