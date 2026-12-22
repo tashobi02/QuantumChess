@@ -1222,6 +1222,7 @@ class QuantumChessEngine:
         piece.remove_square(source)
         piece.add_probability(target, probability)
         validate_piece(piece)
+        piece.has_moved = True
         if preexisting_target > EPSILON:
             events.append(
                 f"Implicit merge at {target.to_algebraic()} for {piece.piece_id}; "

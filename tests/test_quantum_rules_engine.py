@@ -997,3 +997,110 @@ def test_observation_absent_with_one_branch_left_implies_presence_on_remaining_s
     assert rook.probability_at(Position.from_algebraic("a4")) == 0.0
     assert len(rook.branches) == 1
     engine.validate_state()
+
+
+def test_king_cannot_castle_after_capturing_on_d1() -> None:
+    board = _empty_board()
+    king = _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr_a")
+    _add_piece(board, PieceType.ROOK, Color.WHITE, "h1", piece_id="wr_h")
+    _add_piece(board, PieceType.PAWN, Color.BLACK, "d1", piece_id="bp1")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board, sampler=ScriptedSampler([True, True]))
+
+    capture_outcome = engine.capture("wk", Position.from_algebraic("e1"), Position.from_algebraic("d1"))
+    assert capture_outcome.success
+    assert capture_outcome.capture_succeeded is True
+    assert king.probability_at(Position.from_algebraic("d1")) == 1.0
+    assert king.has_moved is True
+
+    board.turn = Color.WHITE
+    regular = engine.legal_regular_targets("wk", Position.from_algebraic("d1"))
+    assert Position.from_algebraic("f1") not in regular["moves"]
+    assert Position.from_algebraic("b1") not in regular["moves"]
+    assert not engine.classical_move("wk", Position.from_algebraic("d1"), Position.from_algebraic("f1")).success
+
+    split_targets = engine.legal_split_targets("wk", Position.from_algebraic("d1"))
+    assert Position.from_algebraic("f1") not in split_targets
+    assert not engine.split_move(
+        "wk",
+        Position.from_algebraic("d1"),
+        Position.from_algebraic("f1"),
+        Position.from_algebraic("e1"),
+    ).success
+
+    # Even if a king on a non-home square has has_moved=False, castling geometry must reject it.
+    off_home_white = _empty_board(turn=Color.WHITE)
+    _add_piece(off_home_white, PieceType.KING, Color.WHITE, "d1", piece_id="wk", has_moved=False)
+    _add_piece(off_home_white, PieceType.ROOK, Color.WHITE, "h1", piece_id="wr_h", has_moved=False)
+    _add_piece(off_home_white, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    white_engine = QuantumChessEngine(off_home_white)
+    assert Position.from_algebraic("f1") not in white_engine.legal_regular_targets("wk", Position.from_algebraic("d1"))["moves"]
+    assert not white_engine.classical_move("wk", Position.from_algebraic("d1"), Position.from_algebraic("f1")).success
+    assert Position.from_algebraic("f1") not in white_engine.legal_split_targets("wk", Position.from_algebraic("d1"))
+
+    off_home_black = _empty_board(turn=Color.BLACK)
+    _add_piece(off_home_black, PieceType.KING, Color.BLACK, "d8", piece_id="bk", has_moved=False)
+    _add_piece(off_home_black, PieceType.ROOK, Color.BLACK, "h8", piece_id="br_h", has_moved=False)
+    _add_piece(off_home_black, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    black_engine = QuantumChessEngine(off_home_black)
+    assert Position.from_algebraic("f8") not in black_engine.legal_regular_targets("bk", Position.from_algebraic("d8"))["moves"]
+    assert not black_engine.classical_move("bk", Position.from_algebraic("d8"), Position.from_algebraic("f8")).success
+    assert Position.from_algebraic("f8") not in black_engine.legal_split_targets("bk", Position.from_algebraic("d8"))
+
+
+def test_normal_and_split_castling_work_for_both_colors() -> None:
+    # White normal kingside castling.
+    board_wk = _empty_board(turn=Color.WHITE)
+    wk = _add_piece(board_wk, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    wr_h = _add_piece(board_wk, PieceType.ROOK, Color.WHITE, "h1", piece_id="wr_h")
+    _add_piece(board_wk, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    eng_wk = QuantumChessEngine(board_wk)
+    assert eng_wk.classical_move("wk", Position.from_algebraic("e1"), Position.from_algebraic("g1")).success
+    assert wk.probability_at(Position.from_algebraic("g1")) == 1.0
+    assert wr_h.probability_at(Position.from_algebraic("f1")) == 1.0
+
+    # Black normal kingside and queenside castling.
+    board_bk = _empty_board(turn=Color.BLACK)
+    bk = _add_piece(board_bk, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    br_h = _add_piece(board_bk, PieceType.ROOK, Color.BLACK, "h8", piece_id="br_h")
+    _add_piece(board_bk, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    eng_bk = QuantumChessEngine(board_bk)
+    assert Position.from_algebraic("g8") in eng_bk.legal_regular_targets("bk", Position.from_algebraic("e8"))["moves"]
+    assert eng_bk.classical_move("bk", Position.from_algebraic("e8"), Position.from_algebraic("g8")).success
+    assert bk.probability_at(Position.from_algebraic("g8")) == 1.0
+    assert br_h.probability_at(Position.from_algebraic("f8")) == 1.0
+
+    board_bq = _empty_board(turn=Color.BLACK)
+    bk_q = _add_piece(board_bq, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    br_a = _add_piece(board_bq, PieceType.ROOK, Color.BLACK, "a8", piece_id="br_a")
+    _add_piece(board_bq, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    eng_bq = QuantumChessEngine(board_bq)
+    assert Position.from_algebraic("c8") in eng_bq.legal_regular_targets("bk", Position.from_algebraic("e8"))["moves"]
+    assert eng_bq.classical_move("bk", Position.from_algebraic("e8"), Position.from_algebraic("c8")).success
+    assert bk_q.probability_at(Position.from_algebraic("c8")) == 1.0
+    assert br_a.probability_at(Position.from_algebraic("d8")) == 1.0
+
+    # Black split castling (one-sided) and White split castling.
+    board_bs = _empty_board(turn=Color.BLACK)
+    bk_s = _add_piece(board_bs, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    br_s = _add_piece(board_bs, PieceType.ROOK, Color.BLACK, "h8", piece_id="br_h")
+    _add_piece(board_bs, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    eng_bs = QuantumChessEngine(board_bs)
+    assert Position.from_algebraic("g8") in eng_bs.legal_split_targets("bk", Position.from_algebraic("e8"))
+    assert eng_bs.split_move("bk", Position.from_algebraic("e8"), Position.from_algebraic("g8"), Position.from_algebraic("d8")).success
+    assert bk_s.probability_at(Position.from_algebraic("g8")) == 0.5
+    assert bk_s.probability_at(Position.from_algebraic("d8")) == 0.5
+    assert br_s.probability_at(Position.from_algebraic("h8")) == 0.5
+    assert br_s.probability_at(Position.from_algebraic("f8")) == 0.5
+
+    board_ws = _empty_board(turn=Color.WHITE)
+    wk_s = _add_piece(board_ws, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    wr_s = _add_piece(board_ws, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr_a")
+    _add_piece(board_ws, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    eng_ws = QuantumChessEngine(board_ws)
+    assert eng_ws.split_move("wk", Position.from_algebraic("e1"), Position.from_algebraic("c1"), Position.from_algebraic("f1")).success
+    assert wk_s.probability_at(Position.from_algebraic("c1")) == 0.5
+    assert wk_s.probability_at(Position.from_algebraic("f1")) == 0.5
+    assert wr_s.probability_at(Position.from_algebraic("a1")) == 0.5
+    assert wr_s.probability_at(Position.from_algebraic("d1")) == 0.5
