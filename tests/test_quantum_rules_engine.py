@@ -1104,3 +1104,86 @@ def test_normal_and_split_castling_work_for_both_colors() -> None:
     assert wk_s.probability_at(Position.from_algebraic("f1")) == 0.5
     assert wr_s.probability_at(Position.from_algebraic("a1")) == 0.5
     assert wr_s.probability_at(Position.from_algebraic("d1")) == 0.5
+
+
+def test_failed_single_blocker_pass_through_on_simulation_clone_leaves_board_unchanged() -> None:
+    board = _empty_board()
+    _add_piece(
+        board,
+        PieceType.ROOK,
+        Color.WHITE,
+        "a1",
+        piece_id="wr1",
+        branches={
+            Position.from_algebraic("a1"): 0.5,
+            Position.from_algebraic("g1"): 0.5,
+        },
+    )
+    _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.8,
+            Position.from_algebraic("c3"): 0.2,
+        },
+    )
+    _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+    clone = engine.clone_for_simulation(ScriptedSampler([]))
+    before = clone.board.copy()
+
+    outcome = clone.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4"))
+    assert outcome.success is False
+    assert clone.board == before
+    clone.validate_state()
+
+
+def test_failed_multi_blocker_pass_through_on_simulation_clone_leaves_board_unchanged() -> None:
+    board = _empty_board()
+    _add_piece(
+        board,
+        PieceType.ROOK,
+        Color.WHITE,
+        "a1",
+        piece_id="wr1",
+        branches={
+            Position.from_algebraic("a1"): 0.5,
+            Position.from_algebraic("g1"): 0.5,
+        },
+    )
+    _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("c3"): 0.5,
+        },
+    )
+    _add_piece(
+        board,
+        PieceType.BISHOP,
+        Color.BLACK,
+        "a3",
+        piece_id="bb1",
+        branches={
+            Position.from_algebraic("a3"): 0.6,
+            Position.from_algebraic("h3"): 0.4,
+        },
+    )
+    _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+    clone = engine.clone_for_simulation(ScriptedSampler([]))
+    before = clone.board.copy()
+
+    outcome = clone.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a5"))
+    assert outcome.success is False
+    assert clone.board == before
+    clone.validate_state()

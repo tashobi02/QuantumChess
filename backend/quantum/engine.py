@@ -103,7 +103,12 @@ class QuantumChessEngine:
         return bool(self._history)
 
     def undo_move(self) -> bool:
-        """Revert one committed move."""
+        """Revert one committed move.
+
+        Does nothing (returns False) on simulation engines created with
+        ``_record_history=False`` (e.g. via ``clone_for_simulation``), because
+        they keep no history snapshots.
+        """
         if not self._history:
             return False
         self.board = self._history.pop()
@@ -1249,8 +1254,6 @@ class QuantumChessEngine:
         if piece.probability_at(target) > EPSILON:
             raise QuantumRuleError("Pass-through destination must be empty for the moving piece.")
 
-        piece.remove_square(source)
-
         if len(blockers) == 1:
             blocker_square, blocker_piece, q = blockers[0]
             pass_probability = source_probability * (1.0 - q)
@@ -1259,6 +1262,7 @@ class QuantumChessEngine:
                 [(target, pass_probability), (source, blocked_probability)],
                 minimum=MIN_BRANCH_PROBABILITY,
             )
+            piece.remove_square(source)
             piece.add_probability(target, pass_probability)
             piece.add_probability(source, blocked_probability)
             self.entanglement.register_pass_through_dependency(
@@ -1283,7 +1287,7 @@ class QuantumChessEngine:
                 [(target, pass_probability), (source, blocked_probability)],
                 minimum=MIN_BRANCH_PROBABILITY,
             )
-
+            piece.remove_square(source)
             piece.add_probability(target, pass_probability)
             piece.add_probability(source, blocked_probability)
             for blocker_square, blocker_piece, _ in blockers:
