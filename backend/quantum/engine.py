@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Protocol, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Protocol, Sequence, Set, Tuple
 
 from backend.quantum.board import QuantumBoard
 from backend.quantum.constants import EPSILON, KING_MIN_SPLIT_RESULT, MIN_BRANCH_PROBABILITY
@@ -22,7 +22,7 @@ from backend.quantum.invariants import (
     remove_branch_and_normalize,
     validate_piece,
 )
-from backend.quantum.models import MoveOutcome, QuantumPiece
+from backend.quantum.models import EntanglementRule, MoveOutcome, QuantumPiece
 from backend.state import Color, PieceType, Position
 
 
@@ -216,9 +216,7 @@ class QuantumChessEngine:
                     continue
                 # This destination branch cannot be merged with another split branch,
                 # so its pass probability must independently satisfy the minimum.
-                pass_probability = source_probability / 2.0
-                for _, _, blocker_probability in blockers:
-                    pass_probability *= 1.0 - blocker_probability
+                pass_probability = (source_probability / 2.0) * self._path_clear_probability(blockers)
                 if pass_probability < MIN_BRANCH_PROBABILITY - EPSILON:
                     continue
 
@@ -492,7 +490,7 @@ class QuantumChessEngine:
                 return MoveOutcome(False, "King split branches must each be at least 25%.")
 
         try:
-            split_additions, split_dependencies, split_events = self._plan_split_distribution(
+            split_additions, split_rules, split_events = self._plan_split_distribution(
                 piece,
                 source,
                 target_a,
@@ -506,15 +504,8 @@ class QuantumChessEngine:
             piece.remove_square(source)
             for destination, probability in split_additions:
                 piece.add_probability(destination, probability)
-            for blocker_piece_id, blocker_square, pass_square, blocked_square, include_absent in split_dependencies:
-                self.entanglement.register_pass_through_dependency(
-                    blocker_piece_id=blocker_piece_id,
-                    blocker_square=blocker_square,
-                    mover_piece_id=piece.piece_id,
-                    pass_square=pass_square,
-                    blocked_square=blocked_square,
-                    include_absent=include_absent,
-                )
+            self.entanglement.drop_branch_links(piece.piece_id, source)
+            self.entanglement.register_rules(split_rules)
             piece.has_moved = True
             validate_piece(piece)
         except QuantumRuleError as exc:
@@ -596,6 +587,8 @@ class QuantumChessEngine:
             piece.add_probability(target, p_a + p_b)
             piece.has_moved = True
             validate_piece(piece)
+            self.entanglement.drop_branch_links(piece.piece_id, source_a)
+            self.entanglement.drop_branch_links(piece.piece_id, source_b)
         except QuantumRuleError as exc:
             self.undo_move()
             return MoveOutcome(False, str(exc))
@@ -853,6 +846,8 @@ class QuantumChessEngine:
         rook.has_moved = True
         validate_piece(king)
         validate_piece(rook)
+        self.entanglement.retarget_branch(king.piece_id, source, target)
+        self.entanglement.retarget_branch(rook.piece_id, rook_source, rook_target)
         events.append(
             f"Castled king {source.to_algebraic()}->{target.to_algebraic()} and rook "
             f"{rook_source.to_algebraic()}->{rook_target.to_algebraic()}."
@@ -952,6 +947,17 @@ class QuantumChessEngine:
         rook.has_moved = True
         validate_piece(king)
         validate_piece(rook)
+        self.entanglement.drop_branch_links(king.piece_id, source)
+        self.entanglement.drop_branch_links(rook.piece_id, rook_source)
+        self.entanglement.register_paired_branches(
+            piece_a_id=king.piece_id,
+            piece_a_primary=castling_target,
+            piece_a_secondary=other_target,
+            piece_b_id=rook.piece_id,
+            piece_b_primary=rook_target,
+            piece_b_secondary=rook_source,
+            reason="split castling",
+        )
         events.append(
             f"Split-castled king into {castling_target.to_algebraic()} and {other_target.to_algebraic()} "
             f"with rook split between {rook_source.to_algebraic()} and {rook_target.to_algebraic()}."
@@ -1047,6 +1053,36 @@ class QuantumChessEngine:
         validate_piece(king)
         validate_piece(rook_a)
         validate_piece(rook_b)
+        self.entanglement.drop_branch_links(king.piece_id, source)
+        self.entanglement.drop_branch_links(rook_a.piece_id, rook_source_a)
+        self.entanglement.drop_branch_links(rook_b.piece_id, rook_source_b)
+        self.entanglement.register_paired_branches(
+            piece_a_id=king.piece_id,
+            piece_a_primary=target_a,
+            piece_a_secondary=target_b,
+            piece_b_id=rook_a.piece_id,
+            piece_b_primary=rook_target_a,
+            piece_b_secondary=rook_source_a,
+            reason="split castling",
+        )
+        self.entanglement.register_paired_branches(
+            piece_a_id=king.piece_id,
+            piece_a_primary=target_b,
+            piece_a_secondary=target_a,
+            piece_b_id=rook_b.piece_id,
+            piece_b_primary=rook_target_b,
+            piece_b_secondary=rook_source_b,
+            reason="split castling",
+        )
+        self.entanglement.register_paired_branches(
+            piece_a_id=rook_a.piece_id,
+            piece_a_primary=rook_target_a,
+            piece_a_secondary=rook_source_a,
+            piece_b_id=rook_b.piece_id,
+            piece_b_primary=rook_source_b,
+            piece_b_secondary=rook_target_b,
+            reason="split castling",
+        )
         events.append(
             f"Split-castled king to {target_a.to_algebraic()} and {target_b.to_algebraic()} with rooks "
             f"{rook_source_a.to_algebraic()}|{rook_target_a.to_algebraic()} and "
@@ -1088,7 +1124,7 @@ class QuantumChessEngine:
         target_b: Position,
     ) -> Tuple[
         List[Tuple[Position, float]],
-        List[Tuple[str, Position, Position, Position, bool]],
+        List[EntanglementRule],
         List[str],
     ]:
         """Build the full split outcome (including blocker interactions) without mutating state."""
@@ -1099,22 +1135,27 @@ class QuantumChessEngine:
             )
         split_probability = source_probability / 2.0
 
-        additions_a, dependencies_a, events_a = self._split_path_distribution(
+        additions_a, blockers_a, events_a = self._split_path_distribution(
             piece,
             source,
             target_a,
             split_probability,
         )
-        additions_b, dependencies_b, events_b = self._split_path_distribution(
+        additions_b, blockers_b, events_b = self._split_path_distribution(
             piece,
             source,
             target_b,
             split_probability,
         )
 
+        rules = self._build_pass_through_rules(
+            piece,
+            source,
+            [(target_a, blockers_a), (target_b, blockers_b)],
+        )
         additions = additions_a + additions_b
         self._validate_split_distribution(piece, source, additions)
-        return additions, dependencies_a + dependencies_b, events_a + events_b
+        return additions, rules, events_a + events_b
 
     def _split_path_distribution(
         self,
@@ -1124,10 +1165,10 @@ class QuantumChessEngine:
         split_probability: float,
     ) -> Tuple[
         List[Tuple[Position, float]],
-        List[Tuple[str, Position, Position, Position, bool]],
+        List[Tuple[Position, QuantumPiece, float]],
         List[str],
     ]:
-        """Return one split-branch distribution and entanglement dependencies for source->target."""
+        """Return one split-branch distribution and path blockers for source->target."""
         blockers = self._path_blockers(piece, source, target)
         if not blockers:
             return [(target, split_probability)], [], []
@@ -1141,44 +1182,136 @@ class QuantumChessEngine:
                 "Pass-through move requires an empty destination square for branch bookkeeping."
             )
 
-        if len(blockers) == 1:
-            blocker_square, blocker_piece, q = blockers[0]
-            pass_probability = split_probability * (1.0 - q)
-            blocked_probability = split_probability * q
-            return (
-                [(target, pass_probability), (source, blocked_probability)],
-                [(blocker_piece.piece_id, blocker_square, target, source, True)],
-                [
-                    (
-                        f"Split path {source.to_algebraic()}->{target.to_algebraic()} over "
-                        f"{blocker_piece.piece_id}@{blocker_square.to_algebraic()}: "
-                        f"pass={pass_probability:.3f}, blocked={blocked_probability:.3f}."
-                    )
-                ],
-            )
-
-        running_probability = split_probability
-        dependencies: List[Tuple[str, Position, Position, Position, bool]] = []
-        for blocker_square, blocker_piece, q in blockers:
-            running_probability = running_probability * (1.0 - q)
-            # A single blocker being absent is insufficient to infer "not blocked"
-            # when multiple blockers exist. Keep only present-state dependency.
-            dependencies.append((blocker_piece.piece_id, blocker_square, target, source, False))
-
-        pass_probability = running_probability
+        clear_probability = self._path_clear_probability(blockers)
+        pass_probability = split_probability * clear_probability
         blocked_probability = split_probability - pass_probability
+
+        if len(blockers) == 1:
+            blocker_square, blocker_piece, _ = blockers[0]
+            event_text = (
+                f"Split path {source.to_algebraic()}->{target.to_algebraic()} over "
+                f"{blocker_piece.piece_id}@{blocker_square.to_algebraic()}: "
+                f"pass={pass_probability:.3f}, blocked={blocked_probability:.3f}."
+            )
+        else:
+            event_text = (
+                f"Split path {source.to_algebraic()}->{target.to_algebraic()} crossed "
+                f"{len(blockers)} blocker(s): pass={pass_probability:.3f}, "
+                f"blocked={blocked_probability:.3f}."
+            )
 
         return (
             [(target, pass_probability), (source, blocked_probability)],
-            dependencies,
-            [
-                (
-                    f"Split path {source.to_algebraic()}->{target.to_algebraic()} crossed "
-                    f"{len(blockers)} blocker(s): pass={pass_probability:.3f}, "
-                    f"blocked={blocked_probability:.3f}."
-                )
-            ],
+            blockers,
+            [event_text],
         )
+
+    def _path_clear_probability(
+        self,
+        blockers: Sequence[Tuple[Position, QuantumPiece, float]],
+    ) -> float:
+        """Return probability that a path with `blockers` is clear.
+
+        Branches of the same piece are mutually exclusive (1 - sum(q));
+        distinct blocking pieces are multiplied as independent blockers.
+        """
+        totals_by_piece: Dict[str, float] = {}
+        for _, blocker_piece, q in blockers:
+            totals_by_piece[blocker_piece.piece_id] = (
+                totals_by_piece.get(blocker_piece.piece_id, 0.0) + q
+            )
+        clear_probability = 1.0
+        for total_q in totals_by_piece.values():
+            clear_probability *= max(0.0, 1.0 - total_q)
+        return clear_probability
+
+    def _build_pass_through_rules(
+        self,
+        piece: QuantumPiece,
+        source: Position,
+        paths: Sequence[Tuple[Position, Sequence[Tuple[Position, QuantumPiece, float]]]],
+    ) -> List[EntanglementRule]:
+        """Build entanglement rules for one or two pass-through paths sharing `source`."""
+        rules: List[EntanglementRule] = []
+        all_pieces: Dict[str, QuantumPiece] = {}
+        all_blocker_squares: Set[Tuple[str, Position]] = set()
+
+        for pass_square, blockers in paths:
+            if not blockers:
+                continue
+            by_piece: Dict[str, Tuple[QuantumPiece, List[Position]]] = {}
+            for blocker_square, blocker_piece, _ in blockers:
+                all_pieces[blocker_piece.piece_id] = blocker_piece
+                all_blocker_squares.add((blocker_piece.piece_id, blocker_square))
+                if blocker_piece.piece_id not in by_piece:
+                    by_piece[blocker_piece.piece_id] = (blocker_piece, [])
+                by_piece[blocker_piece.piece_id][1].append(blocker_square)
+
+            for blocker_id, (blocker_piece, on_path_squares) in by_piece.items():
+                for blocker_square in on_path_squares:
+                    rules.append(
+                        EntanglementRule(
+                            trigger_piece_id=blocker_id,
+                            trigger_square=blocker_square,
+                            trigger_present=True,
+                            affected_piece_id=piece.piece_id,
+                            affected_square=pass_square,
+                            reason="pass-through blocker present",
+                        )
+                    )
+                # When one piece blocks 2+ squares on this path and has only one off-path
+                # branch, absence at that off-path branch forces the piece onto this path.
+                if len(on_path_squares) >= 2:
+                    on_path_set = set(on_path_squares)
+                    off_path_squares = [
+                        sq
+                        for sq, prob in blocker_piece.branches.items()
+                        if prob > EPSILON and sq not in on_path_set
+                    ]
+                    if len(off_path_squares) == 1:
+                        rules.append(
+                            EntanglementRule(
+                                trigger_piece_id=blocker_id,
+                                trigger_square=off_path_squares[0],
+                                trigger_present=False,
+                                affected_piece_id=piece.piece_id,
+                                affected_square=pass_square,
+                                reason="pass-through blocker off-path absent",
+                            )
+                        )
+
+        # Removing the source branch is only sound when a single blocker piece accounts
+        # for all blocked mass deposited at `source`.
+        if len(all_pieces) == 1:
+            sole_piece_id, sole_piece = next(iter(all_pieces.items()))
+            sole_squares = [sq for pid, sq in all_blocker_squares if pid == sole_piece_id]
+            if len(sole_squares) == 1:
+                rules.append(
+                    EntanglementRule(
+                        trigger_piece_id=sole_piece_id,
+                        trigger_square=sole_squares[0],
+                        trigger_present=False,
+                        affected_piece_id=piece.piece_id,
+                        affected_square=source,
+                        reason="pass-through blocker absent",
+                    )
+                )
+            elif len(sole_squares) >= 2:
+                sole_set = set(sole_squares)
+                for off_sq, prob in sole_piece.branches.items():
+                    if prob > EPSILON and off_sq not in sole_set:
+                        rules.append(
+                            EntanglementRule(
+                                trigger_piece_id=sole_piece_id,
+                                trigger_square=off_sq,
+                                trigger_present=True,
+                                affected_piece_id=piece.piece_id,
+                                affected_square=source,
+                                reason="pass-through blocker off-path present",
+                            )
+                        )
+
+        return rules
 
     def _validate_split_distribution(
         self,
@@ -1196,7 +1329,9 @@ class QuantumChessEngine:
 
         for square, probability in additions:
             if probability <= EPSILON:
-                continue
+                raise QuantumRuleError(
+                    f"Non-positive branch probability for {piece.piece_id} at {square.to_algebraic()}."
+                )
             prospective[square] = prospective.get(square, 0.0) + probability
 
         candidate = QuantumPiece(
@@ -1229,11 +1364,14 @@ class QuantumChessEngine:
         validate_piece(piece)
         piece.has_moved = True
         if preexisting_target > EPSILON:
+            self.entanglement.drop_branch_links(piece.piece_id, source)
+            self.entanglement.drop_branch_links(piece.piece_id, target)
             events.append(
                 f"Implicit merge at {target.to_algebraic()} for {piece.piece_id}; "
                 f"combined probability is now {piece.probability_at(target):.3f}."
             )
         else:
+            self.entanglement.retarget_branch(piece.piece_id, source, target)
             events.append(
                 f"Moved branch of {piece.piece_id} from {source.to_algebraic()} to {target.to_algebraic()}."
             )
@@ -1254,52 +1392,26 @@ class QuantumChessEngine:
         if piece.probability_at(target) > EPSILON:
             raise QuantumRuleError("Pass-through destination must be empty for the moving piece.")
 
+        clear_probability = self._path_clear_probability(blockers)
+        pass_probability = source_probability * clear_probability
+        blocked_probability = source_probability - pass_probability
+        check_new_branch_probabilities(
+            [(target, pass_probability), (source, blocked_probability)],
+            minimum=MIN_BRANCH_PROBABILITY,
+        )
+        piece.remove_square(source)
+        piece.add_probability(target, pass_probability)
+        piece.add_probability(source, blocked_probability)
+        self.entanglement.drop_branch_links(piece.piece_id, source)
+        self.entanglement.register_rules(
+            self._build_pass_through_rules(piece, source, [(target, blockers)])
+        )
         if len(blockers) == 1:
-            blocker_square, blocker_piece, q = blockers[0]
-            pass_probability = source_probability * (1.0 - q)
-            blocked_probability = source_probability * q
-            check_new_branch_probabilities(
-                [(target, pass_probability), (source, blocked_probability)],
-                minimum=MIN_BRANCH_PROBABILITY,
-            )
-            piece.remove_square(source)
-            piece.add_probability(target, pass_probability)
-            piece.add_probability(source, blocked_probability)
-            self.entanglement.register_pass_through_dependency(
-                blocker_piece_id=blocker_piece.piece_id,
-                blocker_square=blocker_square,
-                mover_piece_id=piece.piece_id,
-                pass_square=target,
-                blocked_square=source,
-            )
             events.append(
                 f"Single-blocker pass-through split for {piece.piece_id}: "
                 f"pass={pass_probability:.3f}, blocked={blocked_probability:.3f}."
             )
         else:
-            running_probability = source_probability
-            for blocker_square, blocker_piece, q in blockers:
-                running_probability = running_probability * (1.0 - q)
-
-            pass_probability = running_probability
-            blocked_probability = source_probability - pass_probability
-            check_new_branch_probabilities(
-                [(target, pass_probability), (source, blocked_probability)],
-                minimum=MIN_BRANCH_PROBABILITY,
-            )
-            piece.remove_square(source)
-            piece.add_probability(target, pass_probability)
-            piece.add_probability(source, blocked_probability)
-            for blocker_square, blocker_piece, _ in blockers:
-                self.entanglement.register_pass_through_dependency(
-                    blocker_piece_id=blocker_piece.piece_id,
-                    blocker_square=blocker_square,
-                    mover_piece_id=piece.piece_id,
-                    pass_square=target,
-                    blocked_square=source,
-                    include_absent=False,
-                )
-
             events.append(
                 f"Multi-blocker pass-through split for {piece.piece_id}: "
                 f"pass={pass_probability:.3f}, blocked={blocked_probability:.3f}."
@@ -1457,19 +1569,7 @@ class QuantumChessEngine:
             return False
 
         source_probability = piece.probability_at(source)
-        if len(blockers) == 1:
-            q = blockers[0][2]
-            pass_probability = source_probability * (1.0 - q)
-            blocked_probability = source_probability * q
-            return (
-                pass_probability >= MIN_BRANCH_PROBABILITY - EPSILON
-                and blocked_probability >= MIN_BRANCH_PROBABILITY - EPSILON
-            )
-
-        running_probability = source_probability
-        for _, _, q in blockers:
-            running_probability = running_probability * (1.0 - q)
-        pass_probability = running_probability
+        pass_probability = source_probability * self._path_clear_probability(blockers)
         blocked_probability = source_probability - pass_probability
         return (
             pass_probability >= MIN_BRANCH_PROBABILITY - EPSILON
@@ -1497,11 +1597,11 @@ class QuantumChessEngine:
             return False
 
         # Sliding captures can only be attempted if the path has a non-zero
-        # chance to be clear. A blocker branch with p=1.0 makes the attempt
-        # impossible and should not be advertised as a legal target.
+        # chance to be clear (including when one piece spans multiple path
+        # squares whose probabilities sum to 1).
         if is_sliding_piece(piece.piece_type):
             blockers = self._path_blockers(piece, source, target)
-            if blockers and any(probability >= 1.0 - EPSILON for _, _, probability in blockers):
+            if blockers and self._path_clear_probability(blockers) <= EPSILON:
                 return False
 
         return True

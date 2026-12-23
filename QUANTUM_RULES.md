@@ -271,9 +271,11 @@ If either branch would fall below $p_{\min}$, the pass-through move is **illegal
 
 ### Multiple Blockers
 
-If $\alpha$ must pass through $n$ squares $m_1, m_2, \ldots, m_n$ occupied by pieces $\beta_1, \beta_2, \ldots, \beta_n$ with respective probabilities $q_1, q_2, \ldots, q_n$, the probability of the branch that successfully reaches $d$ is:
+If $\alpha$ must pass through intermediate squares $M = \{m_1, m_2, \ldots, m_n\}$ occupied by a set of distinct blocking pieces $B$, branches of the **same** piece are mutually exclusive rather than independent, so piece $\beta \in B$ leaves the path clear with probability $\max\!\left(0,\ 1 - \sum_{m \in M} P(\beta \in m)\right)$. Multiplying over distinct blocking pieces gives:
 
-$$p_\alpha^{\,\text{pass}} = p_\alpha \cdot \prod_{k=1}^{n} (1 - q_k)$$
+$$p_\alpha^{\,\text{pass}} = p_\alpha \cdot \prod_{\beta \in B} \max\!\left(0,\ 1 - \sum_{m \in M} P(\beta \in m)\right)$$
+
+For example, if one piece occupies two path squares with probabilities $0.5$ and $0.5$, its clear probability is $1 - (0.5 + 0.5) = 0$ and the move is illegal; if it occupies two path squares with $0.25$ and $0.25$ (and $0.5$ off the path), its clear probability is $1 - (0.25 + 0.25) = 0.5$. When every occupied square on the path belongs to a distinct piece $\beta_k$ with probability $q_k$, this reduces to $p_\alpha \cdot \prod_{k=1}^{n} (1 - q_k)$.
 
 In the current engine, all non-passing mass is aggregated back to the **source** branch (not split into per-blocker intermediate branches):
 
@@ -330,13 +332,33 @@ $$O_\beta = 1\ (\beta \text{ is at } m) \implies \text{remove pass branch at des
 
 $$O_\beta = 0\ (\beta \text{ is not at } m) \implies \text{remove blocked branch at source}$$
 
-For **multi-blocker** pass-through, the engine registers only present-state dependencies for each blocker:
+When a pass-through or **split move** is blocked by **different pieces**, the engine registers only present-state dependencies for each blocked square (except for the per-path off-path-absent rule below if one of those pieces blocks two or more squares of the same path):
 
 $$O_{\beta_k}=1 \implies \text{remove pass branch at destination}$$
 
-while $O_{\beta_k}=0$ does not by itself prove the path was clear (other blockers may still block).
+while $O_{\beta_k}=0$ does not remove the source branch because another blocking piece may still have contributed blocked mass there. When only one split path is blocked by a single blocker on one square, or both split paths cross the same blocker on the same square, both present- and absent-state dependencies are registered.
+
+When a **single piece blocks two or more squares**, the engine registers $O_\beta=1$ at each blocked square to remove that path's pass branch (and does not register on-path $O_\beta=0$ to remove the source branch), plus two off-path rules:
+
+- **Off-path absent removes the pass branch:** when a piece blocks two or more squares of that same path and has exactly one branch off that path, observing that off-path branch absent ($O_\beta=0$) removes that path's pass branch.
+- **Off-path present removes the source branch:** when one piece accounts for every blocker of the move and blocks two or more squares (on one path or over both split paths), observing any branch of that piece outside those blocked squares present ($O_\beta=1$) removes the source branch.
 
 Whenever one of these removals occurs, global normalisation of the affected piece follows.
+
+**Tracking moved branches.** Links store piece IDs and squares. When a linked branch (trigger or affected) relocates intact to an empty square (classical move, castling, capture relocation, or pawn promotion), its links follow it to the new square (and new promoted ID). When a linked branch splits, divides via pass-through, or merges onto a square where the same piece already has a branch, links referencing that branch are dropped so stale rules cannot remove unrelated mass.
+
+**Split-castling entanglement.** Split castling registers two-way links between the king and the castling rook(s) so that observing any of them settles the partner(s) into matching positions:
+
+$$\text{king} \in t_{\text{castle}} \iff \text{rook} \in r_{\text{castle}}, \qquad \text{king} \in t_{\text{other}} \iff \text{rook} \in r_{\text{source}}$$
+
+In dual split-castling (queen-side + king-side), both rooks are linked both to the king and to each other so that one side castling settles the opposite rook at its starting square.
+
+**Model limits (one-way conditional links).** Pass-through links are one-way conditional branch-removal rules with per-piece renormalisation rather than a full joint whole-board state table:
+
+- **One-way updates:** observing the moving piece of a pass-through does not update the blocker's probability distribution (unlike split castling, which registers symmetric king–rook links).
+- **Exact probabilities:** when the pieces are not yet linked by an earlier move, observing a blocker reproduces exact joint conditional probabilities for a whole piece over a single blocker on one square (a move that is not a split, or a split whose two paths both cross that same square, when that square is observed or the blocker collapses), and for a whole piece in a move that is not a split, with one blocker on multiple squares of its path when observed present on the path, or present or absent at its single off-path square (or present at any off-path square). Split castling reproduces exact joint probabilities when observing either the king or the rook(s) while their links are intact.
+- **Approximate weights:** when multiple blockers share a source branch, a blocker is observed absent on one of several blocked squares of a path, or the moving piece holds other unrelated branches, renormalised weights can differ from exact joint odds. For example, after a split over two independent 50% blockers, observing one absent leaves the source at $\frac{1}{2}$ and each destination at $\frac{1}{4}$ instead of exact odds $\frac{1}{2}, \frac{1}{4}, \frac{1}{4}$ (clear destination, other destination, source); and for one blocker at `a2` ($\frac{1}{4}$), `a3` ($\frac{1}{4}$), `h8` ($\frac{1}{2}$), observing `a2` absent leaves the mover at $\frac{1}{2}/\frac{1}{2}$ instead of $\frac{2}{3}/\frac{1}{3}$.
+- **Possible squares:** links never rule out a square that is still possible. When the pieces involved are not yet linked by an earlier move, one blocker observation right after the move also preserves the exact set of possible squares. Pieces that an earlier move already linked are still treated as independent, so an impossible square can appear or stay. The same can happen after several observations (for example, two blockers on one path both observed absent, leaving the source branch present), or after a split or merge drops links.
 
 **Entanglement chains.** Pieces can be entangled with multiple other pieces simultaneously. Observing one piece anywhere in the chain can cascade through all entangled pieces, causing large-scale board-state changes in a single step.
 
@@ -398,6 +420,7 @@ Implementation constraints for split-castling:
 - The non-castling destination cannot overlap the rook castling destination.
 - For one-sided split-castling, the second king branch cannot continue along the same castling line toward the rook.
 - Dual split-castling is allowed only on opposite sides (queen-side + king-side) and requires two distinct rooks.
+- The king and involved rook(s) are linked via two-way entanglement rules (see [Entanglement](#entanglement)), so observing either piece settles the matching castled or uncastled state.
 
 ---
 
