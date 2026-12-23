@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from backend import db_viewer
 from backend.ai import MatchConfig, SimulationRunner, build_controller
 from backend.ai.controllers import BOT_CATALOG, CONTROLLER_CATALOG
+from backend.ai.models import AgentIdentity
 from backend.database import GameDatabase
 from backend.state import Color
 
@@ -27,7 +28,7 @@ def test_quantum_bot_match_persists_actions_and_stats() -> None:
 	try:
 		runner = SimulationRunner(
 			MatchConfig(
-				white_controller_key="heuristic_v1",
+				white_controller_key="heuristic_v2",
 				black_controller_key="random_v1",
 				seed=23,
 				max_full_moves=2,
@@ -46,7 +47,7 @@ def test_quantum_bot_match_persists_actions_and_stats() -> None:
 		assert actions[0]["notation"] == result.action_records[0].notation
 
 		bot_names = {row["agent_name"] for row in db.get_quantum_bot_stats()}
-		assert "Heuristic Bot" in bot_names
+		assert "Heuristic Bot v2" in bot_names
 		assert "Random Bot" in bot_names
 	finally:
 		temp_dir.cleanup()
@@ -92,7 +93,7 @@ def _fill_database(db: GameDatabase) -> int:
 	game_id = db.start_game("Alice", "Bob")
 	db.complete_game(game_id, "white", "checkmate", total_moves=40, duration_seconds=240)
 	config = MatchConfig(
-		white_controller_key="heuristic_v1",
+		white_controller_key="heuristic_v2",
 		black_controller_key="random_v1",
 		seed=23,
 		max_full_moves=2,
@@ -184,7 +185,7 @@ def test_self_play_is_counted_separately_from_the_match_record() -> None:
 		assert random_stats["actions_total"] == self_play.total_plies
 		assert db.get_quantum_bot_leaderboard() == []
 
-		versus = _run_match("heuristic_v1", "random_v1", max_full_moves=1)
+		versus = _run_match("heuristic_v2", "random_v1", max_full_moves=1)
 		db.record_quantum_match(versus)
 
 		(random_stats,) = db.get_quantum_bot_stats("Random Bot")
@@ -202,7 +203,7 @@ def test_self_play_is_counted_separately_from_the_match_record() -> None:
 		)
 		leaders = {row["agent_name"]: row for row in db.get_quantum_bot_leaderboard()}
 		assert leaders["Random Bot"]["self_play_matches"] == 1
-		assert leaders["Heuristic Bot"]["self_play_matches"] == 0
+		assert leaders["Heuristic Bot v2"]["self_play_matches"] == 0
 	finally:
 		temp_dir.cleanup()
 
@@ -219,7 +220,7 @@ def test_each_move_time_limit_gets_its_own_bot_entry() -> None:
 	try:
 		for limit in (250, 500, 500):
 			db.record_quantum_match(
-				_run_match("heuristic_v1", "random_v1", max_full_moves=1, move_time_limit_ms=limit)
+				_run_match("heuristic_v2", "random_v1", max_full_moves=1, move_time_limit_ms=limit)
 			)
 		rows = db.get_quantum_bot_stats("Random Bot")
 		assert {row["version"]: row["matches_played"] for row in rows} == {
@@ -239,12 +240,12 @@ def test_bot_stats_screen_shows_self_play_apart_from_matches(monkeypatch, capsys
 		output = capsys.readouterr().out
 		assert "Matches: 0 | Won: 0 | Lost: 0 | Drawn: 0\n  Self-play matches (not counted above): 1\n" in output
 
-		db.record_quantum_match(_run_match("heuristic_v1", "random_v1", max_full_moves=1))
+		db.record_quantum_match(_run_match("heuristic_v2", "random_v1", max_full_moves=1))
 		db_viewer.show_bot_stats("Random Bot")
 		output = capsys.readouterr().out
 		assert "Matches: 1 | " in output
 		assert "Self-play matches (not counted above): 1\n" in output
-		db_viewer.show_bot_stats("Heuristic Bot")
+		db_viewer.show_bot_stats("Heuristic Bot v2")
 		assert "Self-play matches (not counted above): 0\n" in capsys.readouterr().out
 	finally:
 		temp_dir.cleanup()
@@ -254,7 +255,7 @@ def test_bot_leaderboard_labels_each_time_limit_and_stays_aligned(monkeypatch, c
 	temp_dir, db = _make_test_db()
 	monkeypatch.setattr(db_viewer, "get_database", lambda: db)
 	try:
-		result = _run_match("random_v1", "heuristic_v1", max_full_moves=1)
+		result = _run_match("random_v1", "heuristic_v2", max_full_moves=1)
 		# Every catalog bot at the longest GUI limit, plus one of them at a second limit.
 		bots = list(BOT_CATALOG)
 		entries = [(key, 1500) for key in bots] + [(bots[0], 500)]
@@ -280,6 +281,26 @@ def test_bot_leaderboard_labels_each_time_limit_and_stays_aligned(monkeypatch, c
 			assert row[wins_column - 1] == " " and row[wins_column].isdigit(), row
 			assert row[matches_column - 1] == " " and row[matches_column].isdigit(), row
 		assert set(separator) == {"-"} and len(separator) >= len(header.rstrip())
+	finally:
+		temp_dir.cleanup()
+
+
+def test_stored_rows_of_removed_bots_are_still_listed(monkeypatch, capsys) -> None:
+	temp_dir, db = _make_test_db()
+	monkeypatch.setattr(db_viewer, "get_database", lambda: db)
+	try:
+		result = _run_match("random_v1", "random_v1", max_full_moves=1)
+		removed = {"Heuristic Bot": "heuristic_v1", "MCTS Bot": "mcts_v1", "Hybrid Bot": "hybrid_v1"}
+		for name, strategy in removed.items():
+			result.white_agent = AgentIdentity(name=name, kind="bot", strategy_name=strategy, version="v1")
+			db.record_quantum_match(result)
+
+		db_viewer.show_bot_stats()
+		listed = capsys.readouterr().out
+		for name, strategy in removed.items():
+			assert f"{name} ({strategy} v1)" in listed
+			db_viewer.show_bot_stats(name)
+			assert "Matches: 1 | " in capsys.readouterr().out
 	finally:
 		temp_dir.cleanup()
 

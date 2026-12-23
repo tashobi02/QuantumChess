@@ -188,7 +188,7 @@ def _snapshot(db: GameDatabase, *tables: str) -> dict:
 
 def _quantum_result(seed: int):
 	config = MatchConfig(
-		white_controller_key="heuristic_v1",
+		white_controller_key="heuristic_v2",
 		black_controller_key="random_v1",
 		seed=seed,
 		max_full_moves=2,

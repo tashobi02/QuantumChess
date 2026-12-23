@@ -11,7 +11,6 @@ from backend.ai import build_controller, enumerate_legal_actions
 from backend.ai.controllers import (
     CONTROLLER_CATALOG,
     HeuristicV2BotController,
-    MCTSBotController,
 )
 from backend.ai.models import ActionKind, AgentIdentity, BotAction
 from backend.quantum.board import QuantumBoard
@@ -75,7 +74,7 @@ def test_heuristic_v2_same_seed_is_deterministic() -> None:
 
 @pytest.mark.parametrize(
     ("controller_cls", "reversal_penalty"),
-    [(HeuristicV2BotController, -1.8), (MCTSBotController, -0.9)],
+    [(HeuristicV2BotController, -1.8)],
 )
 def test_anti_repetition_adjustment_values(controller_cls, reversal_penalty) -> None:
     controller = controller_cls(color=Color.WHITE, agent_identity=_identity(), seed=1)
