@@ -2996,12 +2996,15 @@ class QuantumReplayScreen(QuantumGameScreen):
 			db = get_database()
 			found = db.get_recent_quantum_matches(limit=1, match_id=match_id)
 			if found:
-				self.rows = {row["ply_number"]: row for row in db.get_quantum_match_actions(match_id)}
-				last = max([found[0]["total_plies"], *self.rows])
+				for row in db.get_quantum_match_actions(match_id):
+					if row["ply_number"] in self.rows:
+						row["board_state_json"] = None  # two rows for one ply: show neither as the right one
+					self.rows[row["ply_number"]] = row
+				plies = range(1, max([found[0]["total_plies"], *self.rows]) + 1)
 				self.match = found[0]
 			else:
 				self.load_error = f"Match #{match_id} is no longer stored."
-		except (sqlite3.Error, TypeError) as error:  # TypeError: a ply count or number stored as text
+		except (sqlite3.Error, TypeError) as error:  # TypeError: a ply count or number that is no integer
 			traceback.print_exception(error)
 			self.load_error = f"Match #{match_id} cannot be read: the stored data is damaged."
 
@@ -3012,7 +3015,7 @@ class QuantumReplayScreen(QuantumGameScreen):
 			return
 		# Only the positions after each ply are stored; a ply without a row reads as None.
 		self.analysis_snapshots = [serialize_quantum_board(QuantumBoard())]
-		self.analysis_snapshots += [self.rows.get(ply, {}).get("board_state_json") for ply in range(1, last + 1)]
+		self.analysis_snapshots += [self.rows.get(ply, {}).get("board_state_json") for ply in plies]
 		self.names = {color: self.match[f"{color.value}_name"] or "Unknown player" for color in Color}
 		self.subtitle = "  •  ".join(
 			f"{color.value.capitalize()}: {PastRecordsScreen._agent_label(self.match, color.value)}"
@@ -3023,13 +3026,10 @@ class QuantumReplayScreen(QuantumGameScreen):
 		"""Show a stored position; one that cannot be read leaves the board empty."""
 		try:
 			super()._set_board_from_snapshot(snapshot)
-			# Damaged JSON of the right type can still load as no pieces or as impossible numbers.
-			self.position_readable = bool(self.engine.board.pieces) and all(
-				0 <= chance <= 1.001
-				for piece in self.engine.board.pieces.values()
-				for chance in piece.branches.values()
-			)
-		except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+			# Damaged JSON of the right type can still load as nothing on the board or as impossible numbers.
+			chances = [chance for piece in self.engine.board.pieces.values() for chance in piece.branches.values()]
+			self.position_readable = bool(chances) and all(0 <= chance <= 1.001 for chance in chances)
+		except (AttributeError, LookupError, OverflowError, TypeError, ValueError):
 			self.position_readable = False
 		if not self.position_readable:
 			super()._set_board_from_snapshot({})

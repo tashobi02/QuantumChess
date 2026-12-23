@@ -766,7 +766,7 @@ class GameDatabase:
                 for column in ("source_squares", "target_squares", "events_json", "board_state_json"):
                     try:
                         row[column] = json.loads(row[column])
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, RecursionError):
                         # One damaged value must not hide the rest of the match.
                         row[column] = None
             return rows

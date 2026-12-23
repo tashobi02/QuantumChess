@@ -1523,7 +1523,9 @@ def test_replay_shows_players_ply_action_and_the_result_at_the_end(make_display,
 	texts = set(rendered.values())
 	assert "White: Random Bot (v1/250ms)  •  Black: Random Bot (v1/250ms)" in texts
 	assert "Left/Right Step  •  Esc Back" in texts and "0/8" in texts
+	assert "Random Bot (White)" in texts  # the side to move
 	assert screen.status_message == "Ply 0/8 • starting position"
+	assert screen.mode_buttons["prev"].disabled and not screen.mode_buttons["next"].disabled
 
 	press(screen, pygame.K_RIGHT)
 	screen.draw()
@@ -1535,6 +1537,7 @@ def test_replay_shows_players_ply_action_and_the_result_at_the_end(make_display,
 		press(screen, pygame.K_RIGHT)
 	screen.draw()
 	assert screen.status_message == f"Ply 8/8 • White wins: king captured • Black: {actions[7]['notation']}"
+	assert screen.mode_buttons["next"].disabled and not screen.mode_buttons["prev"].disabled
 	assert "Game Over" not in rendered.values()
 
 
@@ -1584,6 +1587,10 @@ DETAILS = "some stored details are damaged"
 	("board_state_json", '{"move_number": Infinity}', UNREADABLE),
 	("board_state_json", KING % '"half"', UNREADABLE),
 	("board_state_json", KING % "1e999", UNREADABLE),
+	("board_state_json", '{"pieces": [{"piece_id": "k", "piece_type": "king", "color": "white", "origin": ""}]}', UNREADABLE),
+	("board_state_json", '{"pieces": [{"piece_id": "k", "piece_type": "king", "color": "white", "origin": "e1"}]}', UNREADABLE),
+	("board_state_json", (KING % "1").replace('{"e1"', '{"z9"'), UNREADABLE),
+	pytest.param("board_state_json", "[" * 200_000, UNREADABLE, id="nested too deeply"),
 	("source_squares", "x", DETAILS),
 	("target_squares", "x", DETAILS),
 	("events_json", "x", DETAILS),
@@ -1627,12 +1634,26 @@ def test_replay_names_a_ply_that_is_not_stored(make_display, lost):
 			assert shown(screen) == frames[ply], ply
 
 
+def test_replay_does_not_choose_between_two_rows_for_one_ply(make_display):
+	match_id, frames = played_match()
+	change_database("UPDATE quantum_match_actions SET ply_number = 2 WHERE ply_number = 7")
+	screen = open_replay(make_display, match_id)
+
+	for _ in range(2):
+		press(screen, pygame.K_RIGHT)
+	assert screen.status_message.endswith(UNREADABLE) and shown(screen)["pieces"] == []
+	press(screen, pygame.K_RIGHT)
+	assert shown(screen) == frames[3]
+
+
 @pytest.mark.parametrize("sql, message", [
 	("DELETE FROM quantum_matches WHERE id = ?", "is no longer stored"),
 	("UPDATE quantum_match_actions SET notation = CAST(x'ff' AS TEXT) WHERE match_id = ?", "cannot be read"),
 	("UPDATE quantum_matches SET total_plies = 'x' WHERE id = ?", "cannot be read"),
 	("UPDATE quantum_match_actions SET ply_number = 'x' WHERE match_id = ? AND ply_number = 2", "cannot be read"),
-], ids=["deleted", "undecodable", "text ply total", "text ply number"])
+	("UPDATE quantum_matches SET total_plies = 8.5 WHERE id = ?", "cannot be read"),
+	("UPDATE quantum_match_actions SET ply_number = 8.5 WHERE match_id = ? AND ply_number = 8", "cannot be read"),
+], ids=["deleted", "undecodable", "text ply total", "text ply number", "broken ply total", "broken ply number"])
 def test_replay_of_a_match_that_cannot_be_loaded_says_why(make_display, sql, message):
 	match_id, _ = played_match()
 	change_database(sql, match_id)
@@ -1653,7 +1674,8 @@ def test_quantum_replay_fits_the_window(make_display, rendered, panels, size, re
 	screen = open_at(make_display, size, resized, lambda surface: app.QuantumReplayScreen(
 		surface, match_id, app.AppSettings(sound_enabled=False)))
 
-	assert {"Back", "Prev", "Next"} <= set(assert_layout(screen, rendered, panels))
+	texts = assert_layout(screen, rendered, panels)
+	assert {"Back", "Prev", "Next"} <= set(texts) and any(text.startswith("White: W") for text in texts)
 	for _ in range(40):
 		press(screen, pygame.K_RIGHT)
 	texts = assert_layout(screen, rendered, panels)
