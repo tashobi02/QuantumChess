@@ -25,7 +25,8 @@ dist/
 Documentations/
 obi-agentic-workflow/
 
-# Player settings written by the app.
+# Player data and settings written by the app.
+/data/quantum_chess.db
 /data/settings.json
 
 # Local workflow demos, worktrees, and runtime artifacts.
