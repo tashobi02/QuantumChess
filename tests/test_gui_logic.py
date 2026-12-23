@@ -127,13 +127,15 @@ def _build(name, surface, monkeypatch):
 		target.selected_game_index = 0
 		target.view_button.disabled = False
 		observe = dict
-	else:
+	elif name == "replay":
 		monkeypatch.setattr(pygame_app, "get_database", lambda: _ReplayDb())
 		target = pygame_app.GameReplayScreen(surface, 1, settings)
 		target.current_move_index = 2
 		target._apply_moves_up_to_index()
 		target._update_button_states()
 		observe = lambda: {"move": target.current_move_index}
+	else:
+		raise ValueError(name)
 	return target, target.handle_events, observe
 
 
