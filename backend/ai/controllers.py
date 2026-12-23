@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import random
 import time
@@ -27,6 +28,7 @@ from backend.quantum.geometry import is_sliding_piece, is_valid_geometry, square
 from backend.state import PieceType, Position
 
 _MATERIAL_WEIGHT = 10.0
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -1509,7 +1511,7 @@ def build_controller(
     human_name: Optional[str] = None,
 ) -> Controller:
     """Instantiate a controller from the shared catalog."""
-    print(f"[INIT] build_controller key={key!r} color={color.value} move_time_limit_ms={move_time_limit_ms}")
+    logger.debug("[INIT] build_controller key=%r color=%s move_time_limit_ms=%s", key, color.value, move_time_limit_ms)
     definition = CONTROLLER_CATALOG[key]
     if definition.kind == "human":
         return HumanController(
