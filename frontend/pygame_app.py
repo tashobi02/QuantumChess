@@ -1,8 +1,9 @@
 import pygame
 from typing import Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
+import json
 from backend.ai import (
 	ActionKind,
 	BotAction,
@@ -24,9 +25,9 @@ import time
 
 _MOVE_DEBUG = False  # set True to print move/legality traces for validation debugging
 
+SETTINGS_PATH = Path(__file__).resolve().parent.parent / "data" / "settings.json"
+
 FONT_FILE_CANDIDATES = (
-	Path("/home/tashobi_02/.local/share/fonts/JetBrainsMonoNF/JetBrainsMonoNerdFontMono-Regular.ttf"),
-	Path("/home/tashobi_02/.local/share/fonts/JetBrainsMonoNF/JetBrainsMonoNerdFont-Regular.ttf"),
 	Path("/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf"),
 )
 FONT_NAME_CANDIDATES = (
@@ -151,6 +152,41 @@ class AppSettings:
 	board_name: str = "blue.png"
 	piece_set: str = "cburnett"
 	sound_enabled: bool = True
+	# Set by load(); settings built without a file are never written.
+	path: Optional[Path] = field(default=None, compare=False)
+
+	@classmethod
+	def load(cls, path: Path) -> "AppSettings":
+		"""Read the saved choices; anything missing or invalid keeps its default."""
+		settings = cls(path=path)
+		try:
+			saved = json.loads(path.read_text(encoding="utf-8"))
+		except (OSError, ValueError):
+			return settings
+		if not isinstance(saved, dict):
+			return settings
+		assets = get_asset_loader()
+		valid = {
+			"board_name": assets.list_available_boards(),
+			"piece_set": assets.list_available_piece_sets(),
+			"sound_enabled": [True, False],
+		}
+		for name, choices in valid.items():
+			value = saved.get(name)
+			if type(value) is type(getattr(settings, name)) and value in choices:
+				setattr(settings, name, value)
+		return settings
+
+	def save(self) -> None:
+		"""Write the choices to the settings file, if there is one."""
+		if self.path is None:
+			return
+		choices = {name: value for name, value in vars(self).items() if name != "path"}
+		try:
+			self.path.parent.mkdir(parents=True, exist_ok=True)
+			self.path.write_text(json.dumps(choices), encoding="utf-8")
+		except OSError as error:
+			print(f"Could not save settings: {error}")
 
 
 class Button:
@@ -627,6 +663,7 @@ class SettingsScreen:
 				return "menu"
 
 			if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+				before = replace(self.settings)
 				if self.back_button.is_clicked(event):
 					return "menu"
 				if self.sound_button.is_clicked(event):
@@ -644,6 +681,8 @@ class SettingsScreen:
 				elif self.piece_next_button.is_clicked(event):
 					self.piece_index = (self.piece_index + 1) % len(self.available_piece_sets)
 					self._refresh_labels()
+				if self.settings != before:
+					self.settings.save()
 
 		return None
 
@@ -3634,7 +3673,7 @@ def run_pygame_app() -> None:
 	clock = pygame.time.Clock()
 
 	# Shared application settings (used by game/replay/settings screens).
-	app_settings = AppSettings()
+	app_settings = AppSettings.load(SETTINGS_PATH)
 	available_boards = get_asset_loader().list_available_boards()
 	available_piece_sets = get_asset_loader().list_available_piece_sets()
 	if available_boards and app_settings.board_name not in available_boards:

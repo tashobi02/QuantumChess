@@ -234,3 +234,57 @@ def test_seed_box_accepts_only_ascii_digits(make_display) -> None:
 
 	assert setup.seed_text == "5"
 	assert setup._build_match_config().seed == 5
+
+
+def test_fonts_do_not_come_from_a_home_folder() -> None:
+	assert not [path for path in pygame_app.FONT_FILE_CANDIDATES if path.parts[1] == "home"]
+
+
+def test_settings_survive_saving_and_loading(tmp_path) -> None:
+	path = tmp_path / "data" / "settings.json"
+	settings = pygame_app.AppSettings.load(path)
+	assert settings == pygame_app.AppSettings()
+	assert not path.exists()
+
+	settings.board_name, settings.piece_set, settings.sound_enabled = "brown.png", "alpha", False
+	settings.save()
+
+	assert pygame_app.AppSettings.load(path) == settings
+
+
+@pytest.mark.parametrize("content", [b"{not json", b"\xff\xfe\x00", b"[1, 2]", b""])
+def test_corrupt_settings_file_loads_the_defaults(tmp_path, content) -> None:
+	path = tmp_path / "settings.json"
+	path.write_bytes(content)
+
+	assert pygame_app.AppSettings.load(path) == pygame_app.AppSettings()
+
+
+def test_invalid_settings_values_fall_back_one_by_one(tmp_path) -> None:
+	path = tmp_path / "settings.json"
+	path.write_text('{"board_name": "../nope.png", "piece_set": "alpha", "sound_enabled": "no", "extra": 1}')
+
+	assert pygame_app.AppSettings.load(path) == pygame_app.AppSettings(piece_set="alpha")
+
+
+def test_settings_that_cannot_be_written_do_not_crash(tmp_path) -> None:
+	pygame_app.AppSettings.load(tmp_path).save()  # the path is a directory
+
+
+def test_app_loads_the_settings_and_saves_a_change(make_display, monkeypatch, tmp_path) -> None:
+	path = tmp_path / "settings.json"
+	path.write_text('{"sound_enabled": false}')
+	monkeypatch.setattr(pygame_app, "SETTINGS_PATH", path)
+	surface = make_display()
+	open_settings = pygame_app.MainMenu(surface).buttons["settings"].rect.center
+	toggle_sound = pygame_app.SettingsScreen(surface, pygame_app.AppSettings()).sound_button.rect.center
+	frames = iter(
+		[[pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=pos)] for pos in (open_settings, toggle_sound)]
+		+ [[pygame.event.Event(pygame.QUIT)]]
+	)
+	monkeypatch.setattr(pygame.event, "get", lambda *a, **k: next(frames))
+	monkeypatch.setattr(pygame, "quit", lambda: None)  # cached fonts must outlive this test
+
+	pygame_app.run_pygame_app()
+
+	assert pygame_app.AppSettings.load(path).sound_enabled is True
