@@ -726,3 +726,357 @@ def test_match_and_setup_boards_and_panels_keep_their_place_at_1280x720(make_dis
 	assert match._right_panel_rect() == pygame.Rect(911, 88, 290, 536)
 	assert match.undo_button.rect == pygame.Rect(1019, match.undo_button.rect.y, 170, match.undo_button.rect.height)
 	assert setup.content_rect == pygame.Rect(260, 120, 760, 540)
+
+# --- bot thread (W3.6) ---
+import sqlite3
+import threading
+from contextlib import closing
+from dataclasses import replace
+
+from backend.ai.models import AgentIdentity, BotDecision
+
+
+class _GatedBot:
+	"""A bot whose search lasts until the test releases it."""
+
+	def __init__(self, choose=None, error=None):
+		self.agent_identity = AgentIdentity("Gated Bot", "bot", "gated")
+		self.choose = choose or (lambda actions: actions[0])
+		self.error = error
+		self.release = threading.Event()
+		self.started = threading.Event()
+		self.thread = None
+		self.calls = 0
+
+	def choose_action(self, engine, legal_actions):
+		self.calls += 1
+		self.thread = threading.current_thread()
+		enumerate_legal_actions(engine)  # search the engine it was given, as real bots do
+		self.started.set()
+		assert self.release.wait(5), "the screen waited for the search"
+		if self.error:
+			raise self.error
+		self.chosen = self.choose(legal_actions)
+		return BotDecision(self.chosen, 0.0, len(legal_actions), 1.0)
+
+	def finish(self) -> None:
+		"""Let the search end and wait until its thread is gone."""
+		self.release.set()
+		assert self.thread is not threading.main_thread()
+		self.thread.join(5)
+		assert not self.thread.is_alive()
+
+
+@pytest.fixture
+def gated_bot():
+	bots = []
+
+	def make(**kwargs):
+		bots.append(_GatedBot(**kwargs))
+		return bots[-1]
+
+	yield make
+	for bot in bots:  # never leave a search running after a test
+		bot.release.set()
+		if bot.thread not in (None, threading.main_thread()):
+			bot.thread.join(5)
+
+
+def bot_match(make_display, bot, color: str = "black"):
+	"""Open a match of a human against `bot`, which plays `color`."""
+	keys = {"white": "human", "black": "human", color: "random_v1"}
+	screen = match_screen(make_display(), **keys)
+	setattr(screen.runner, f"{color}_controller", bot)
+	return screen
+
+
+def start_search(screen, bot) -> None:
+	screen.handle_events([])
+	assert bot.started.wait(5)
+
+
+def white_opens(screen, bot) -> None:
+	"""Play one human move and let the black bot start thinking."""
+	screen._commit_action(screen.runner.available_actions()[0])
+	start_search(screen, bot)
+
+
+def run_frames(screen, count: int = 3) -> None:
+	for _ in range(count):
+		assert screen.handle_events([]) is None
+		screen.draw()
+
+
+def press_key(screen, key: int):
+	return screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=key)])
+
+
+def stored_matches() -> list:
+	"""Return (result_type, total_plies) of every stored quantum match."""
+	with closing(sqlite3.connect(database.get_database().db_path)) as connection:
+		return connection.execute("SELECT result_type, total_plies FROM quantum_matches").fetchall()
+
+
+def test_the_screen_keeps_running_while_a_bot_thinks(make_display, monkeypatch, gated_bot):
+	bot = gated_bot()
+	screen = bot_match(make_display, bot)
+	white_opens(screen, bot)
+	listed, listing = [], screen.runner.available_actions
+	monkeypatch.setattr(screen.runner, "available_actions", lambda **kwargs: listed.append(1) or listing(**kwargs))
+
+	run_frames(screen, 10)
+
+	assert bot.thread is not threading.main_thread()
+	assert len(screen.runner.action_records) == 1 and bot.calls == 1
+	assert "thinking" in screen.status_message
+	assert not listed  # listing every legal move in each frame would starve the search
+
+	screen.next_bot_turn_at_ms = pygame.time.get_ticks() + 60_000
+	bot.finish()
+	run_frames(screen)
+	assert len(screen.runner.action_records) == 1  # the bot delay still holds the move back
+	screen.next_bot_turn_at_ms = 0
+	run_frames(screen)
+	assert [record.action for record in screen.runner.action_records][1:] == [bot.chosen]
+	assert bot.calls == 1
+
+
+def test_the_search_thread_never_touches_the_live_board(make_display, gated_bot):
+	bot = gated_bot()
+	screen = bot_match(make_display, bot, "white")
+	live, users = screen.engine.board, set()
+
+	class Watched(type(live)):
+		def __getattribute__(self, name):
+			if self is live:
+				users.add(threading.current_thread())
+			return super().__getattribute__(name)
+
+	live.__class__ = Watched
+	start_search(screen, bot)
+	run_frames(screen)
+	bot.finish()
+	run_frames(screen)
+
+	assert len(screen.runner.action_records) == 1
+	assert users == {threading.main_thread()}
+
+
+@pytest.mark.parametrize("leave", ["escape", "end_key", "end_button"])
+def test_leaving_a_match_does_not_wait_and_drops_the_result(make_display, gated_bot, leave):
+	bot = gated_bot()
+	screen = bot_match(make_display, bot)
+	white_opens(screen, bot)
+
+	if leave == "escape":
+		assert press_key(screen, pygame.K_ESCAPE) == "menu"
+		screen.finalize_before_exit()  # what the app loop does next, and on window close
+	elif leave == "end_key":
+		press_key(screen, pygame.K_e)
+	else:
+		click(screen, screen.end_match_button.rect.center)
+
+	assert stored_matches() == [("aborted", 1)]  # stored while the search still runs
+	bot.finish()
+	run_frames(screen)
+	screen.finalize_before_exit()
+
+	assert len(screen.runner.action_records) == 1
+	assert stored_matches() == [("aborted", 1)]
+
+
+def test_a_new_match_waits_for_the_old_search_and_never_gets_its_result(make_display, gated_bot):
+	old_bot, new_bot = gated_bot(), gated_bot(choose=lambda actions: actions[-1])
+	old = bot_match(make_display, old_bot, "white")
+	start_search(old, old_bot)
+	old.finalize_before_exit()
+
+	new = bot_match(make_display, new_bot, "white")
+	run_frames(new)
+	assert not new_bot.started.wait(0.2)  # one search at a time
+
+	old_bot.finish()
+	start_search(new, new_bot)
+	assert not new.runner.action_records
+	new_bot.finish()
+	run_frames(new)
+
+	assert [record.action for record in new.runner.action_records] == [new_bot.chosen]
+	assert not old.runner.action_records and not stored_matches()
+
+
+@pytest.mark.parametrize("finishes_while_paused", [True, False])
+def test_pausing_keeps_the_search_and_applies_it_once_after_resuming(make_display, gated_bot, finishes_while_paused):
+	bot = gated_bot()
+	screen = bot_match(make_display, bot)
+	white_opens(screen, bot)
+	live = serialize_quantum_board(screen.engine.board)
+
+	press_key(screen, pygame.K_p)
+	press_key(screen, pygame.K_LEFT)
+	if finishes_while_paused:
+		bot.finish()
+	run_frames(screen)
+	assert screen.analysis_paused and len(screen.runner.action_records) == 1
+	press_key(screen, pygame.K_p)
+	assert serialize_quantum_board(screen.engine.board) == live  # move log and move number included
+	if not finishes_while_paused:
+		run_frames(screen)
+		bot.finish()
+	run_frames(screen, 5)
+
+	assert [record.action for record in screen.runner.action_records][1:] == [bot.chosen]
+	assert bot.calls == 1
+
+
+@pytest.mark.parametrize("color, moves", [("white", 0), ("black", 1)])
+def test_a_failing_search_aborts_the_match_with_a_message(make_display, gated_bot, color, moves):
+	bot = gated_bot(error=RuntimeError("search broke"))
+	screen = bot_match(make_display, bot, color)
+	white_opens(screen, bot) if moves else start_search(screen, bot)
+
+	bot.finish()
+	run_frames(screen)
+
+	assert screen.runner.result.result_type == "aborted"
+	assert "search broke" in screen.status_message
+	assert screen._winner_popup_message() == "Match aborted: the bot failed"  # the status bar is dimmed behind it
+	screen.finalize_before_exit()
+	assert stored_matches() == [("aborted", 1)] * moves  # a match without a move is not stored
+	assert bot.calls == 1
+
+
+def test_an_illegal_bot_action_loses_the_match_as_in_the_cli(make_display, gated_bot):
+	bot = gated_bot(choose=lambda actions: replace(actions[0], piece_id="no_such_piece"))
+	screen = bot_match(make_display, bot)
+	white_opens(screen, bot)
+
+	bot.finish()
+	run_frames(screen)
+
+	assert (screen.runner.result.result_type, screen.runner.result.winner) == ("illegal_action", Color.WHITE)
+	assert stored_matches() == [("illegal_action", 1)]
+	assert bot.calls == 1
+
+
+@pytest.mark.parametrize("kind", ["move", "error", "illegal move"])
+def test_a_result_for_another_position_is_dropped_and_searched_again(make_display, gated_bot, kind):
+	bot = gated_bot(**{
+		"move": {},
+		"error": {"error": RuntimeError("broken bot")},
+		"illegal move": {"choose": lambda actions: replace(actions[0], piece_id="missing")},
+	}[kind])
+	screen = bot_match(make_display, bot)
+	white_opens(screen, bot)
+	pawn = screen.engine.board.pieces_at(Position.from_algebraic("h7"))[0][0]
+	screen.engine.board.remove_piece(pawn.piece_id)
+
+	bot.finish()
+	bot.release.clear()  # hold the second search
+	bot.started.clear()
+	run_frames(screen)
+
+	assert bot.started.wait(5) and bot.calls == 2
+	assert len(screen.runner.action_records) == 1 and not screen.runner.match_finished
+	assert "thinking" in screen.status_message
+
+
+@pytest.fixture
+def clock(monkeypatch):
+	"""Replace pygame's millisecond clock with one that only the test moves."""
+	now = {"ms": 1000}
+	monkeypatch.setattr(pygame.time, "get_ticks", lambda: now["ms"])
+	return now
+
+
+@pytest.fixture
+def searching(make_display, monkeypatch, gated_bot, clock):
+	"""A match drawn once while its black bot searches, and the moves each later real draw showed."""
+	bot = gated_bot()
+	screen = bot_match(make_display, bot)
+	drawn, paint = [], app.draw_app_background  # every real draw starts with the background
+	monkeypatch.setattr(app, "draw_app_background",
+		lambda surface: drawn.append(len(screen.engine.board.move_log)) or paint(surface))
+	white_opens(screen, bot)
+	screen.draw()
+	return screen, bot, drawn
+
+
+def quiet_frames(screen, count: int = 1) -> None:
+	for _ in range(count):
+		screen.handle_events([])
+		screen.draw()
+
+
+def test_a_quiet_screen_is_redrawn_less_often_while_a_bot_searches(searching, clock):
+	screen, _, drawn = searching
+
+	quiet_frames(screen, 5)
+	clock["ms"] += app.BOT_SEARCH_REDRAW_MS - 1
+	quiet_frames(screen)
+	assert drawn == [1]
+
+	clock["ms"] += 1
+	quiet_frames(screen, 5)
+	assert drawn == [1, 1]
+
+
+@pytest.mark.parametrize("change", ["mouse", "key", "resize"])
+def test_input_and_resize_redraw_at_once_during_a_search(searching, make_display, change):
+	screen, _, drawn = searching
+
+	if change == "mouse":
+		screen.handle_events([pygame.event.Event(pygame.MOUSEMOTION, pos=(5, 5), rel=(1, 1), buttons=(0, 0, 0))])
+	elif change == "key":
+		press_key(screen, pygame.K_a)  # a key that changes nothing
+	else:
+		screen.resize(make_display((800, 600)))
+	screen.draw()
+	assert drawn == [1, 1]
+
+	quiet_frames(screen, 3)
+	assert drawn == [1, 1]
+
+
+def test_the_next_draw_after_a_search_is_real(searching, clock):
+	screen, bot, drawn = searching
+	screen.next_bot_turn_at_ms = clock["ms"] + 1000
+	quiet_frames(screen)
+	assert drawn == [1]
+
+	bot.finish()
+	quiet_frames(screen)
+	assert drawn == [1, 1]  # the search is over, although the bot delay still holds its move
+
+	screen.next_bot_turn_at_ms = clock["ms"]
+	quiet_frames(screen)
+	assert drawn == [1, 1, 2]  # the new position, without waiting for the clock
+
+
+def test_pause_resume_and_the_returning_thinking_message_redraw_at_once(searching):
+	screen, _, drawn = searching
+
+	press_key(screen, pygame.K_p)
+	screen.draw()
+	assert len(drawn) == 2 and "paused" in screen.status_message
+
+	press_key(screen, pygame.K_p)
+	screen.draw()
+	assert len(drawn) == 3 and "Resumed" in screen.status_message
+
+	quiet_frames(screen)  # no input, but "is thinking" replaces "Resumed"
+	assert len(drawn) == 4 and "thinking" in screen.status_message
+	quiet_frames(screen, 3)
+	assert len(drawn) == 4
+
+
+def test_ending_a_match_during_a_search_draws_the_result_popup(searching, monkeypatch):
+	screen, _, drawn = searching
+	popups, popup = [], screen._draw_winner_popup
+	monkeypatch.setattr(screen, "_draw_winner_popup",
+		lambda: popups.append(screen._winner_popup_message()) or popup())
+
+	click(screen, screen.end_match_button.rect.center)
+	screen.draw()
+
+	assert len(drawn) == 2 and popups == ["Draw by aborted"]
