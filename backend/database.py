@@ -711,6 +711,28 @@ class GameDatabase:
 
         return match_id
 
+    def get_recent_quantum_matches(self, limit: int = 10) -> List[Dict]:
+        """Return recent quantum matches with both agents, aborted ones included, newest first."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT
+                    q.id, q.start_time, q.end_time, q.duration_seconds, q.mode,
+                    q.winner, q.result_type, q.full_moves, q.total_plies,
+                    q.white_agent_id, q.black_agent_id,
+                    w.name AS white_name, w.version AS white_version,
+                    b.name AS black_name, b.version AS black_version
+                FROM quantum_matches q
+                LEFT JOIN agents w ON w.id = q.white_agent_id
+                LEFT JOIN agents b ON b.id = q.black_agent_id
+                ORDER BY q.end_time DESC, q.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
     def get_quantum_match_by_id(self, match_id: int) -> Optional[Dict]:
         """Return one quantum match row."""
         with self._get_connection() as conn:
@@ -724,7 +746,7 @@ class GameDatabase:
             return result
 
     def get_quantum_match_actions(self, match_id: int) -> List[Dict]:
-        """Return persisted ply records for one quantum match."""
+        """Return persisted ply records for one quantum match; an unreadable snapshot is None."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -740,7 +762,11 @@ class GameDatabase:
                 row["source_squares"] = json.loads(row["source_squares"])
                 row["target_squares"] = json.loads(row["target_squares"])
                 row["events_json"] = json.loads(row["events_json"])
-                row["board_state_json"] = json.loads(row["board_state_json"])
+                try:
+                    row["board_state_json"] = json.loads(row["board_state_json"])
+                except (ValueError, TypeError):
+                    # One damaged position must not hide the rest of the match.
+                    row["board_state_json"] = None
             return rows
 
     def get_quantum_bot_stats(self, agent_name: Optional[str] = None) -> List[Dict]:

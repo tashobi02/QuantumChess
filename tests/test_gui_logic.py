@@ -90,6 +90,9 @@ class _ReplayDb:
 	def get_recent_games(self, limit=50):
 		return []
 
+	def get_recent_quantum_matches(self, limit=50):
+		return []
+
 	def get_game_by_id(self, game_id):
 		return {"id": game_id, "total_moves": 4}
 
@@ -122,7 +125,7 @@ def _build(name, surface, monkeypatch):
 		}
 	elif name == "records":
 		monkeypatch.setattr(pygame_app, "get_database", lambda: _ReplayDb())
-		target = pygame_app.PastRecordsScreen(surface)
+		target = pygame_app.PastRecordsScreen(surface, view="classical")
 		target.games = [{"id": 7}]
 		target.selected_game_index = 0
 		target.view_button.disabled = False
@@ -1230,3 +1233,174 @@ def test_a_quiet_two_human_frame_stops_listing_moves_at_the_first_one(make_displ
 	run_frames(screen, 5)
 
 	assert asked == [1] * 5
+
+
+# --- past records (W5.3) ---
+
+from types import SimpleNamespace
+
+HUMAN = ("Player 1", "human", "")
+RANDOM = ("Random Bot", "bot", "v1")
+TIMED = ("Heuristic Bot v2", "bot", "v3/250ms")
+
+
+def stored_match(white=TIMED, black=RANDOM, winner=None, result_type="max_full_moves", plies=8,
+		end_time="2026-04-15T18:14:14.987038") -> int:
+	"""Store one quantum match row for two (name, kind, version) agents."""
+	db = database.get_database()
+	with db._get_connection() as conn:
+		cursor = conn.cursor()
+		ids = [db._ensure_agent(cursor, SimpleNamespace(name=name, kind=kind, version=version))
+			for name, kind, version in (white, black)]
+		cursor.execute(
+			"INSERT INTO quantum_matches (start_time, end_time, duration_seconds, seed, mode, white_agent_id,"
+			" black_agent_id, winner, result_type, full_moves, total_plies, final_board_state)"
+			" VALUES (?, ?, 0, 1, 'bot_vs_bot', ?, ?, ?, ?, ?, ?, '{}')",
+			(end_time, end_time, *ids, winner, result_type, (plies + 1) // 2, plies),
+		)
+		return cursor.lastrowid
+
+
+def press(screen, key: int):
+	return screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=key)])
+
+
+def first_row_pos(screen) -> tuple[int, int]:
+	return (screen.list_panel_x + 50, screen.list_panel_y + 70)
+
+
+def record_rows(screen, rendered, panels) -> list[list[str]]:
+	"""The texts drawn inside each fully visible list row, top row first."""
+	top = screen.list_panel_y + 60
+	rows: dict = {}
+	for text, rect in draw_frame(screen, rendered, panels):
+		if rect.y >= top and rect.bottom <= screen.list_panel_y + screen.list_panel_height:
+			rows.setdefault((rect.y - top) // screen.row_height, []).append(text)
+	return [sorted(rows[index]) for index in sorted(rows)]
+
+
+def test_records_screen_lists_stored_quantum_matches_newest_first(make_display, rendered, panels):
+	# Stored out of date order, with an old-style version that carries no time limit.
+	old_bot = ("Heuristic Bot", "bot", "v1")
+	self_play = stored_match(old_bot, old_bot, plies=4)
+	aborted = stored_match(HUMAN, TIMED, result_type="aborted", plies=10, end_time="2026-10-07T12:07:50.897022")
+	won = stored_match(TIMED, RANDOM, "black", "king_existence_zero", 28, "2026-05-01T09:05:00")
+	screen = open_at(make_display, (1280, 720), False, app.PastRecordsScreen)
+
+	assert record_rows(screen, rendered, panels) == [sorted(row) for row in (
+		[f"#{aborted}", "Player 1", "vs Heuristic Bot v2 (v3/250ms)", "Aborted", "not finished",
+			"10", "2026-10-07", "12:07"],
+		[f"#{won}", "Heuristic Bot v2 (v3/250ms)", "vs Random Bot (v1)", "Black wins", "king captured",
+			"28", "2026-05-01", "09:05"],
+		[f"#{self_play}", "Heuristic Bot (v1)", "Self-play (both sides)", "Draw", "move limit",
+			"4", "2026-04-15", "18:14"],
+	)]
+
+
+def test_records_screen_names_a_missing_agent(make_display, rendered, panels):
+	stored_match(("", "bot", ""), RANDOM, "white", "illegal_action")
+	screen = open_at(make_display, (1280, 720), False, app.PastRecordsScreen)
+
+	(row,) = record_rows(screen, rendered, panels)
+	assert {"Unknown player", "vs Random Bot (v1)", "White wins", "illegal move"} <= set(row)
+
+
+def test_records_screen_keeps_classical_games_one_key_or_click_away(make_display, rendered):
+	stored_match()
+	game_id = stored_game(OPENING, total_moves=4)
+	db_path = database.get_database().db_path
+	before = db_path.read_bytes()
+	screen = app.PastRecordsScreen(make_display())
+
+	# A quantum row can be selected, but nothing opens it yet.
+	click(screen, first_row_pos(screen))
+	assert screen.selected_game_index == 0 and screen.view_button.disabled
+	assert press(screen, pygame.K_RETURN) is None
+	assert click(screen, screen.view_button.rect.center) is None
+
+	press(screen, pygame.K_TAB)
+	assert screen.selected_game_index is None
+	screen.draw()
+	assert {"Winner", f"#{game_id}", "Player 1 vs Player 2"} <= set(rendered.values())
+	click(screen, first_row_pos(screen))
+	assert press(screen, pygame.K_RETURN) == f"replay:{game_id}"
+	assert click(screen, screen.view_button.rect.center) == f"replay:{game_id}"
+
+	click(screen, screen.toggle_button.rect.center)
+	assert screen.view == "quantum" and screen.selected_game_index is None and screen.view_button.disabled
+	assert press(screen, pygame.K_ESCAPE) == "menu"
+	assert db_path.read_bytes() == before
+
+
+def test_leaving_a_classical_replay_returns_to_the_classical_list(make_display, monkeypatch, tmp_path):
+	stored_game(OPENING, total_moves=4)
+	surface = make_display()
+	open_records = app.MainMenu(surface).buttons["past_records"].rect.center
+	row = first_row_pos(app.PastRecordsScreen(surface))
+	screens: list = []
+
+	class Spy(app.PastRecordsScreen):
+		def __init__(self, *args, **kwargs):
+			super().__init__(*args, **kwargs)
+			screens.append(self)
+
+	def pressed(pos):
+		return pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=pos)
+
+	def keyed(key):
+		return pygame.event.Event(pygame.KEYDOWN, key=key)
+
+	frames = iter([[event] for event in (pressed(open_records), keyed(pygame.K_TAB), pressed(row),
+		keyed(pygame.K_RETURN), keyed(pygame.K_ESCAPE), pygame.event.Event(pygame.QUIT))])
+	monkeypatch.setattr(app, "PastRecordsScreen", Spy)
+	monkeypatch.setattr(app, "SETTINGS_PATH", tmp_path / "settings.json")
+	monkeypatch.setattr(pygame.event, "get", lambda *a, **k: next(frames))
+	monkeypatch.setattr(pygame, "quit", lambda: None)  # cached fonts must outlive this test
+
+	app.run_pygame_app()
+
+	assert len(screens) == 2
+	assert screens[1].view == "classical"
+
+
+@at_every_size
+@created_or_resized
+def test_records_screen_fits_the_window(make_display, rendered, panels, size, resized):
+	screen = open_at(make_display, size, resized, app.PastRecordsScreen)
+	texts = assert_layout(screen, rendered, panels)
+	assert "No quantum matches yet. Play one from the main menu." in texts
+	press(screen, pygame.K_TAB)
+	assert "No classical games stored." in assert_layout(screen, rendered, panels)
+
+	longest = ("Heuristic Bot v2", "bot", "v3/1500ms")
+	stored_match(longest, ("W" * 60, "human", ""), result_type="no_legal_action", plies=400)
+	stored_match(longest, longest, "white", "king_existence_zero")
+	stored_match(HUMAN, longest, result_type="threefold_repetition")
+	database.get_database().complete_game(
+		database.get_database().start_game("W" * 60, "B" * 60), "white", "checkmate", 40, 3599)
+	screen = open_at(make_display, size, resized, app.PastRecordsScreen)
+	assert_layout(screen, rendered, panels)
+	press(screen, pygame.K_TAB)
+	assert_layout(screen, rendered, panels)
+
+
+def test_records_screen_scrolls_through_the_newest_fifty_matches(make_display, rendered, panels):
+	ids = [stored_match(end_time=f"2026-04-15T10:{minute:02d}:00") for minute in range(60)]
+	screen = open_at(make_display, (800, 600), False, app.PastRecordsScreen)
+	assert len(screen.games) == 50
+
+	click(screen, first_row_pos(screen))
+	for _ in range(60):
+		press(screen, pygame.K_DOWN)
+	rows = record_rows(screen, rendered, panels)
+	assert len(rows) == screen.visible_rows and f"#{ids[10]}" in rows[-1]
+	scroll_bar = screen.list_panel_x + screen.list_panel_width - 15
+	for text, rect in draw_frame(screen, rendered, panels):
+		if rect.y >= screen.list_panel_y + 60 and rect.bottom <= screen.list_panel_y + screen.list_panel_height:
+			assert rect.right <= scroll_bar, (text, rect)
+
+	# A taller window shows more rows, without leaving empty ones below the last match.
+	make_display((1920, 1080))
+	screen.resize(Recorder((1920, 1080)))
+	rows = record_rows(screen, rendered, panels)
+	assert len(rows) == screen.visible_rows and f"#{ids[10]}" in rows[-1]

@@ -1,5 +1,7 @@
 """Tests for quantum match persistence and derived bot analytics."""
 
+import json
+import sqlite3
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -305,6 +307,79 @@ def test_stored_rows_of_removed_bots_are_still_listed(monkeypatch, capsys) -> No
 		temp_dir.cleanup()
 
 
+def test_recent_quantum_matches_join_both_agents_newest_first() -> None:
+	temp_dir, db = _make_test_db()
+	try:
+		assert db.get_recent_quantum_matches(limit=10) == []
+		versus = db.record_quantum_match(
+			_run_match("heuristic_v2", "random_v1", max_full_moves=1, move_time_limit_ms=250)
+		)
+		aborted = db.record_quantum_match(
+			SimulationRunner(
+				MatchConfig(white_controller_key="human", black_controller_key="random_v1", seed=5)
+			).finalize_aborted()
+		)
+		self_play = db.record_quantum_match(_run_match("random_v1", "random_v1", max_full_moves=1))
+		# Stored order is not date order.
+		with db._get_connection() as conn:
+			for match_id, month in ((versus, 5), (aborted, 3), (self_play, 4)):
+				conn.execute(
+					"UPDATE quantum_matches SET end_time = ? WHERE id = ?",
+					(f"2026-0{month}-01T10:00:00", match_id),
+				)
+		before = db.db_path.read_bytes()
+
+		rows = db.get_recent_quantum_matches(limit=10)
+		assert [row["id"] for row in rows] == [versus, self_play, aborted]
+		newest = rows[0]
+		assert (newest["white_name"], newest["white_version"]) == ("Heuristic Bot v2", "v3/250ms")
+		assert (newest["black_name"], newest["black_version"]) == ("Random Bot", "v1/250ms")
+		assert (newest["total_plies"], newest["end_time"]) == (2, "2026-05-01T10:00:00")
+		assert rows[1]["white_agent_id"] == rows[1]["black_agent_id"]
+		assert (rows[2]["result_type"], rows[2]["winner"], rows[2]["white_name"]) == ("aborted", None, "Player 1")
+		assert [row["id"] for row in db.get_recent_quantum_matches(limit=2)] == [versus, self_play]
+		assert db.db_path.read_bytes() == before
+	finally:
+		temp_dir.cleanup()
+
+
+def test_recent_quantum_matches_keep_a_match_whose_agent_row_is_gone() -> None:
+	temp_dir, db = _make_test_db()
+	try:
+		match_id = db.record_quantum_match(_run_match("heuristic_v2", "random_v1", max_full_moves=1))
+		conn = sqlite3.connect(db.db_path)  # foreign keys are off on a plain connection
+		conn.execute("DELETE FROM agents WHERE name = 'Random Bot'")
+		conn.commit()
+		conn.close()
+
+		(row,) = db.get_recent_quantum_matches(limit=10)
+		assert (row["id"], row["white_name"], row["black_name"]) == (match_id, "Heuristic Bot v2", None)
+	finally:
+		temp_dir.cleanup()
+
+
+def test_quantum_match_actions_come_back_by_ply_with_unreadable_snapshots_as_none() -> None:
+	temp_dir, db = _make_test_db()
+	try:
+		result = _run_match("heuristic_v2", "random_v1", max_full_moves=2)
+		match_id = db.record_quantum_match(result)
+		with db._get_connection() as conn:
+			conn.execute(
+				"""UPDATE quantum_match_actions SET board_state_json = '{"turn": ' WHERE match_id = ? AND ply_number = 2""",
+				(match_id,),
+			)
+		before = db.db_path.read_bytes()
+
+		actions = db.get_quantum_match_actions(match_id)
+		assert [action["ply_number"] for action in actions] == [1, 2, 3, 4]
+		stored = [json.loads(json.dumps(record.board_state)) for record in result.action_records]
+		stored[1] = None
+		assert [action["board_state_json"] for action in actions] == stored
+		assert db.db_path.read_bytes() == before
+	finally:
+		temp_dir.cleanup()
+
+
 def run_all_tests():
 	"""Run the quantum database tests."""
 	test_quantum_bot_match_persists_actions_and_stats()
@@ -315,6 +390,9 @@ def run_all_tests():
 	test_quantum_match_starts_its_duration_before_it_ends()
 	test_self_play_is_counted_separately_from_the_match_record()
 	test_each_move_time_limit_gets_its_own_bot_entry()
+	test_recent_quantum_matches_join_both_agents_newest_first()
+	test_recent_quantum_matches_keep_a_match_whose_agent_row_is_gone()
+	test_quantum_match_actions_come_back_by_ply_with_unreadable_snapshots_as_none()
 	return True
 
 
