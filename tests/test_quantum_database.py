@@ -9,8 +9,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from backend import db_viewer
 from backend.ai import MatchConfig, SimulationRunner, build_controller
-from backend.ai.controllers import CONTROLLER_CATALOG
+from backend.ai.controllers import BOT_CATALOG, CONTROLLER_CATALOG
 from backend.database import GameDatabase
 from backend.state import Color
 
@@ -225,6 +226,60 @@ def test_each_move_time_limit_gets_its_own_bot_entry() -> None:
 			f"{base}/250ms": 1,
 			f"{base}/500ms": 2,
 		}
+	finally:
+		temp_dir.cleanup()
+
+
+def test_bot_stats_screen_shows_self_play_apart_from_matches(monkeypatch, capsys) -> None:
+	temp_dir, db = _make_test_db()
+	monkeypatch.setattr(db_viewer, "get_database", lambda: db)
+	try:
+		db.record_quantum_match(_run_match("random_v1", "random_v1", max_full_moves=1))
+		db_viewer.show_bot_stats("Random Bot")
+		output = capsys.readouterr().out
+		assert "Matches: 0 | Won: 0 | Lost: 0 | Drawn: 0\n  Self-play matches (not counted above): 1\n" in output
+
+		db.record_quantum_match(_run_match("heuristic_v1", "random_v1", max_full_moves=1))
+		db_viewer.show_bot_stats("Random Bot")
+		output = capsys.readouterr().out
+		assert "Matches: 1 | " in output
+		assert "Self-play matches (not counted above): 1\n" in output
+		db_viewer.show_bot_stats("Heuristic Bot")
+		assert "Self-play matches (not counted above): 0\n" in capsys.readouterr().out
+	finally:
+		temp_dir.cleanup()
+
+
+def test_bot_leaderboard_labels_each_time_limit_and_stays_aligned(monkeypatch, capsys) -> None:
+	temp_dir, db = _make_test_db()
+	monkeypatch.setattr(db_viewer, "get_database", lambda: db)
+	try:
+		result = _run_match("random_v1", "heuristic_v1", max_full_moves=1)
+		# Every catalog bot at the longest GUI limit, plus one of them at a second limit.
+		bots = list(BOT_CATALOG)
+		entries = [(key, 1500) for key in bots] + [(bots[0], 500)]
+		labels = []
+		for key, limit in entries:
+			opponent = bots[(bots.index(key) + 1) % len(bots)]
+			result.white_agent = build_controller(key, Color.WHITE, move_time_limit_ms=limit).agent_identity
+			result.black_agent = build_controller(opponent, Color.BLACK, move_time_limit_ms=1500).agent_identity
+			db.record_quantum_match(result)
+			definition = BOT_CATALOG[key]
+			labels.append(f"{definition.label} ({definition.strategy_name} {definition.version}/{limit}ms)")
+
+		db_viewer.show_bot_leaderboard(len(entries))
+		lines = capsys.readouterr().out.splitlines()
+		start = next(i for i, line in enumerate(lines) if line.startswith("Rank"))
+		header, separator = lines[start], lines[start + 1]
+		rows = [line for line in lines[start + 2:] if line]
+		bot_column, wins_column = header.index("Bot"), header.index("Wins")
+		matches_column = header.index("Matches")
+
+		assert sorted(row[bot_column:wins_column].rstrip() for row in rows) == sorted(labels)
+		for row in rows:
+			assert row[wins_column - 1] == " " and row[wins_column].isdigit(), row
+			assert row[matches_column - 1] == " " and row[matches_column].isdigit(), row
+		assert set(separator) == {"-"} and len(separator) >= len(header.rstrip())
 	finally:
 		temp_dir.cleanup()
 

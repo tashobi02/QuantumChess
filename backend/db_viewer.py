@@ -241,6 +241,7 @@ def show_bot_stats(agent_name: str = None):
 
 		print(f"{stats['agent_name']} ({stats['strategy_name']} {stats['version']})")
 		print(f"  Matches: {matches} | Won: {wins} | Lost: {losses} | Drawn: {draws}")
+		print(f"  Self-play matches (not counted above): {stats['self_play_matches']}")
 		print(f"  Win Rate: {win_rate:.1f}% | Avg Full Moves: {stats['average_full_moves']:.2f}")
 		print(f"  Actions: {stats['actions_total']} | Promotions: {stats['promotions']}")
 		print(
@@ -276,15 +277,19 @@ def show_bot_leaderboard(limit: int = 10):
 		print("No bot statistics found.\n")
 		return
 
-	print(f"{'Rank':<6} {'Bot':<24} {'Wins':<8} {'Matches':<9} {'Win Rate':<10}")
-	print("-" * 70)
+	bot_names = [
+		f"{stats['agent_name']} ({stats['strategy_name']} {stats['version']})" for stats in bots
+	]
+	# Sized to the rows shown: the CLI accepts any time limit, so a label has no fixed maximum.
+	width = max(24, *map(len, bot_names))
+	print(f"{'Rank':<6} {'Bot':<{width}} {'Wins':<8} {'Matches':<9} {'Win Rate':<10}")
+	print("-" * (width + 46))
 
-	for index, stats in enumerate(bots, 1):
+	for index, (stats, bot_name) in enumerate(zip(bots, bot_names), 1):
 		matches = stats['matches_played']
 		win_rate = (stats['matches_won'] / matches * 100.0) if matches else 0.0
-		bot_name = f"{stats['agent_name']} ({stats['strategy_name']})".strip()
 		print(
-			f"{index:<6} {bot_name:<24} {stats['matches_won']:<8} "
+			f"{index:<6} {bot_name:<{width}} {stats['matches_won']:<8} "
 			f"{matches:<9} {win_rate:>6.1f}%"
 		)
 
