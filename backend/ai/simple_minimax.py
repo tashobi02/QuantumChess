@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import random
 import time
 from dataclasses import dataclass
@@ -10,12 +11,15 @@ from typing import Optional
 from backend.ai.actions import apply_action, enumerate_legal_actions
 from backend.ai.evaluation import PIECE_VALUES, king_threat_from_actions, opponent_color
 from backend.ai.models import ActionKind, AgentIdentity, BotAction, BotDecision, Color
+# _BranchNeeded and _PrefixOutcomeSampler are unused here, but a test pins the names.
 from backend.ai.outcomes import _BranchNeeded, _PrefixOutcomeSampler, exact_action_outcomes
 from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
 from backend.quantum.geometry import is_sliding_piece, is_valid_geometry, squares_between
 from backend.quantum.models import QuantumPiece
 from backend.state import PieceType, Position
+
+logger = logging.getLogger(__name__)
 
 FIXED_SEARCH_DEPTH = 2
 MAX_TOTAL_BRANCHES = 20
@@ -29,7 +33,6 @@ _NEG_INF = float("-inf")
 _POS_INF = float("inf")
 _PROB_EPS = 1e-12
 MAX_STOCHASTIC_OUTCOMES = 24
-CLASSICAL_MAX_OUTCOMES = 2   # dual-branch cap: at most 2 outcomes in CLASSICAL_MODE
 
 # Per-type action caps for the top-level candidate selection.
 # MAX_REGULAR + MAX_SPLIT + MAX_MERGE must not exceed MAX_ACTIONS.
@@ -50,29 +53,15 @@ EV_WEIGHT = 0.7
 # never override a material advantage — it only breaks ties in equal positions.
 QUANTUM_BONUS_PER_BRANCH = 0.3
 
-# Blunder prevention: any evaluated action scoring below (best − BLUNDER_THRESHOLD)
-# is considered unsafe and excluded from all post-minimax override mechanisms.
-BLUNDER_THRESHOLD = 5.0
-
-# Trade filter: block a capture where the mover loses ≥ TRADE_FILTER_THRESHOLD
-# more than it gains, unless the minimax already justifies it via score.
-TRADE_FILTER_THRESHOLD = 2.0  # any piece taking a piece worth ≥2 less is flagged
-
 # Root-level tactical filter applied as the final override after all minimax logic.
 TACTICAL_CHECK_TOP_N    = 5    # number of top minimax actions to probe (1-ply)
 TACTICAL_LOSS_THRESHOLD = 2.0  # reject a move if opponent can gain this many pawn-units
 
 _SIMULATION_DEBUG = False  # assert simulation does not mutate the input engine
-_EV_DEBUG = False          # print per-action EV and probability-sum traces
-_EVAL_DEBUG = False        # print evaluation breakdowns at leaf nodes
-_RUNTIME_DEBUG = False     # trace bot identity, version, and final move at runtime
-_ACTIONS_DEBUG = False     # print per-type action counts before each search
 
 # Bump this tag whenever the algorithm changes — allows the runtime log to confirm
 # which exact version of the logic is executing.
 _VERSION_TAG = "simplemnmx_v2_ev+worstcase_blend"
-
-CLASSICAL_MODE = False     # dual-branch sampling: up to 2 outcomes, capture branch always included
 
 _CORE_CENTER = {
     "d4", "e4", "d5", "e5",
@@ -86,11 +75,7 @@ _INNER_RING_CENTER = {
 
 
 class _GreedySampler:
-    """Legacy single-outcome sampler — superseded by dual-branch in CLASSICAL_MODE.
-
-    Kept for reference.  Always picks the most-probable branch (probability >= 0.5).
-    No longer used by _simulate_outcomes; see the CLASSICAL_MODE dual-branch path.
-    """
+    """Single-outcome sampler for tactical probes: a branch happens when its probability >= 0.5."""
 
     def bernoulli(self, probability: float) -> bool:
         return probability >= 0.5
@@ -376,13 +361,13 @@ def _select_candidate_actions(
         key=lambda a: (-_quantum_action_priority(engine, a), a.short_label()),
     )[:MAX_MERGE]
 
-    if _ACTIONS_DEBUG:
-        print(
-            f"[ACTIONS] regular={len(selected_regular)}"
-            f" split={len(selected_split)}"
-            f" merge={len(selected_merge)}"
-            f" total={len(selected_regular) + len(selected_split) + len(selected_merge)}"
-        )
+    logger.debug(
+        "[ACTIONS] regular=%d split=%d merge=%d total=%d",
+        len(selected_regular),
+        len(selected_split),
+        len(selected_merge),
+        len(selected_regular) + len(selected_split) + len(selected_merge),
+    )
 
     # Interleave the top split early (after up to 3 captures) so at least one
     # split gets scored even when the time budget cuts the root loop short.
@@ -460,42 +445,6 @@ def _build_static_fallback_scores(
             score = _fallback_center_score(action.target)
         scores[action] = score
     return scores
-
-
-def _is_bad_trade_capture(
-    engine: QuantumChessEngine,
-    action: BotAction,
-    score: float,
-    minimax_best: float,
-) -> bool:
-    """True when a higher-value piece captures a lower-value piece that is defended.
-
-    Blocks any capture where:
-      1. moving_value >= captured_value + TRADE_FILTER_THRESHOLD  (attacker worth more)
-      2. score < minimax_best - 0.5                               (minimax sees the loss)
-
-    The near-zero score tolerance (0.5) makes this effectively absolute: a genuinely
-    good free capture always scores very close to the minimax best, while capturing a
-    defended piece scores much worse once the retake is seen.
-    """
-    if not action.is_capture:
-        return False
-    if score >= minimax_best - 0.5:
-        return False  # minimax scores this almost as good as best — allow it
-
-    moving = engine.board.get_piece(action.piece_id)
-    if moving is None:
-        return False
-    mv = PIECE_VALUES.get(moving.piece_type, 0.0)
-
-    cap_sq = _capture_square(engine, action)
-    opp    = opponent_color(moving.color)
-    cv = max(
-        (PIECE_VALUES.get(p.piece_type, 0.0) * prob
-         for p, prob in engine.board.pieces_at(cap_sq) if p.color == opp),
-        default=0.0,
-    )
-    return mv >= cv + TRADE_FILTER_THRESHOLD
 
 
 def count_quantum_pieces(engine: QuantumChessEngine, color: Color) -> int:
@@ -784,7 +733,7 @@ def _tactical_override(
             continue
         _kc_opp = enumerate_legal_actions(_kc_probe, color=opp)
         if not king_threat_from_actions(_kc_probe, _kc_opp, defender_color=color) > 0.0:
-            print(f"[TACTICAL] opponent king captured: {_kc.short_label()} (p={_kc_prob:.2f})")
+            logger.debug("[TACTICAL] opponent king captured: %s (p=%.2f)", _kc.short_label(), _kc_prob)
             return _kc
 
     # ── Anti-blunder pre-filter ───────────────────────────────────────────
@@ -801,7 +750,7 @@ def _tactical_override(
         ]
         if _safe_scored:
             _repl = max(_safe_scored, key=lambda x: (x[1], x[0].short_label()))[0]
-            print(f"[TACTICAL] anti-blunder: {current_best.short_label()} -> {_repl.short_label()}")
+            logger.debug("[TACTICAL] anti-blunder: %s -> %s", current_best.short_label(), _repl.short_label())
             current_best = _repl
 
     # ── Build ordered probe list ──────────────────────────────────────────
@@ -912,7 +861,7 @@ def _tactical_override(
         ]
         if _attacker_captures:
             chosen = max(_attacker_captures, key=lambda a: (action_worst_scores.get(a, _NEG_INF), a.short_label()))
-            print(f"[TACTICAL] king safety - capturing attacker: {chosen.short_label()}")
+            logger.debug("[TACTICAL] king safety - capturing attacker: %s", chosen.short_label())
             return chosen
 
         # Priority 1b — Split the king (enters superposition, harder to target)
@@ -924,13 +873,13 @@ def _tactical_override(
         ]
         if king_splits:
             chosen = max(king_splits, key=lambda a: (action_worst_scores.get(a, _NEG_INF), a.short_label()))
-            print(f"[TACTICAL] king safety override (split): {chosen.short_label()}")
+            logger.debug("[TACTICAL] king safety override (split): %s", chosen.short_label())
             return chosen
 
         # Priority 1c — Any other safe move (block or king move)
         if king_safe:
             chosen = max(king_safe, key=lambda a: (action_worst_scores.get(a, _NEG_INF), a.short_label()))
-            print(f"[TACTICAL] king safety override: {chosen.short_label()}")
+            logger.debug("[TACTICAL] king safety override: %s", chosen.short_label())
             return chosen
 
         # No king-safe move found in the probed set — keep minimax result
@@ -940,9 +889,9 @@ def _tactical_override(
     free_caps = [a for a in results if results[a]["is_free_cap"] and _safe(a)]
     if free_caps:
         chosen = max(free_caps, key=lambda a: (results[a]["free_cap_val"], a.short_label()))
-        print(
-            f"[TACTICAL] free capture selected: {chosen.short_label()}"
-            f"  (val={results[chosen]['free_cap_val']:.1f})"
+        logger.debug(
+            "[TACTICAL] free capture selected: %s  (val=%.1f)",
+            chosen.short_label(), results[chosen]["free_cap_val"],
         )
         return chosen
 
@@ -954,9 +903,9 @@ def _tactical_override(
             if safe_alts:
                 chosen = max(safe_alts, key=lambda a: (action_worst_scores.get(a, _NEG_INF), a.short_label()))
                 reason = "exposes king" if cur["king_exp"] else f"hanging loss {cur['worst_loss']:.1f}"
-                print(
-                    f"[TACTICAL] rejecting {current_best.short_label()}"
-                    f" ({reason}) → {chosen.short_label()}"
+                logger.debug(
+                    "[TACTICAL] rejecting %s (%s) → %s",
+                    current_best.short_label(), reason, chosen.short_label(),
                 )
                 return chosen
 
@@ -1017,14 +966,10 @@ def evaluate_classical(state: QuantumChessEngine, color: Color) -> float:
 
     score = 10.0 * (my_material - opp_material) + (my_qbonus - opp_qbonus)
 
-    if _EVAL_DEBUG:
-        print(
-            f"[EVAL] mat_me={my_material:.1f} mat_opp={opp_material:.1f}"
-            f" qbonus_me={my_qbonus:.2f} qbonus_opp={opp_qbonus:.2f}"
-            f" => {score:.3f}"
-        )
-        if my_qbonus > 0 or opp_qbonus > 0:
-            print(f"[QBONUS] my={my_qbonus:.2f}  opp={opp_qbonus:.2f}  net={my_qbonus - opp_qbonus:.2f}")
+    logger.debug(
+        "[EVAL] mat_me=%.1f mat_opp=%.1f qbonus_me=%.2f qbonus_opp=%.2f => %.3f",
+        my_material, opp_material, my_qbonus, opp_qbonus, score,
+    )
 
     return score
 
@@ -1039,9 +984,7 @@ class SplitMindBotController:
     max_move_time_ms: Optional[int] = None
 
     def __post_init__(self) -> None:
-        self._rng = random.Random(self.seed)
-        # Use a separately-seeded RNG for opening selection so that the
-        # injection _rng sequence is unaffected by adding the opening book.
+        # Opening selection uses a seed derived from the controller seed.
         _book_seed = (self.seed * 6364136223846793005 + 1) if self.seed is not None else None
         self._selected_opening_index: int = random.Random(_book_seed).randrange(
             len(_OPENING_BOOK)
@@ -1060,11 +1003,10 @@ class SplitMindBotController:
         # main minimax setup) can reference it without UnboundLocalError.
         opponent = opponent_color(self.color)
 
-        if _RUNTIME_DEBUG:
-            print(f"[BOT] SimpleMinimaxBotController.choose_action CALLED")
-            print(f"[BOT] FILE: {_VERSION_TAG}")
-            print(f"[BOT] color={self.color.value}  CLASSICAL_MODE={CLASSICAL_MODE}  EV_WEIGHT={EV_WEIGHT}")
-            print(f"[BOT] legal_actions={len(legal_actions)}  max_move_time_ms={self.max_move_time_ms}")
+        logger.debug(
+            "[BOT] %s color=%s EV_WEIGHT=%s legal_actions=%d max_move_time_ms=%s",
+            _VERSION_TAG, self.color.value, EV_WEIGHT, len(legal_actions), self.max_move_time_ms,
+        )
 
         # ── Opening book ──────────────────────────────────────────────────────
         # Compute the ply index for this controller's color, then try to play
@@ -1078,7 +1020,7 @@ class SplitMindBotController:
             _book_move_str = _opening[_ply_index]
             _book_action = _parse_opening_move_str(_book_move_str, list(legal_actions))
             if _book_action is not None:
-                print(f"[OPENING] {_book_move_str}  (opening {self._selected_opening_index + 1}, ply {_ply_index})")
+                logger.debug("[OPENING] %s  (opening %d, ply %d)", _book_move_str, self._selected_opening_index + 1, _ply_index)
                 return BotDecision(
                     action=_book_action,
                     chosen_score=None,
@@ -1093,9 +1035,9 @@ class SplitMindBotController:
                     },
                 )
             else:
-                print(
-                    f"[OPENING] fallback — '{_book_move_str}' not legal at ply {_ply_index}"
-                    f"  (opening {self._selected_opening_index + 1})"
+                logger.debug(
+                    "[OPENING] fallback — '%s' not legal at ply %d  (opening %d)",
+                    _book_move_str, _ply_index, self._selected_opening_index + 1,
                 )
         # ─────────────────────────────────────────────────────────────────────
 
@@ -1129,7 +1071,7 @@ class SplitMindBotController:
                 return False
             if not timeout_triggered:
                 timeout_triggered = True
-                print("SimpleMinimax timeout triggered")
+                logger.debug("SimpleMinimax timeout triggered")
             return True
 
         candidate_actions = _select_candidate_actions(engine, list(legal_actions))
@@ -1137,10 +1079,10 @@ class SplitMindBotController:
             # Only reachable if legal_actions was empty — already guarded upstream.
             regular_only = [a for a in legal_actions if a.action_kind == ActionKind.REGULAR]
             fallback_action = _select_fallback_action(regular_only) if regular_only else legal_actions[0]
-            print("Fallback move used")
-            if _RUNTIME_DEBUG:
-                print(f"[OVERRIDE] fallback triggered: no_candidate_actions")
-                print(f"[BOT] FINAL CHOICE: {fallback_action.short_label()}  score=None  (fallback)")
+            logger.debug(
+                "[OVERRIDE] fallback triggered: no_candidate_actions; FINAL CHOICE: %s  score=None",
+                fallback_action.short_label(),
+            )
             decision_debug = self._build_decision_debug(
                 action=fallback_action,
                 score=None,
@@ -1156,7 +1098,6 @@ class SplitMindBotController:
                 decision_time_ms=(time.perf_counter() - start) * 1000.0,
                 diagnostics={
                     "search_mode": "simple_minimax_2ply",
-                    "classical_mode": CLASSICAL_MODE,
                     "eval_function": "evaluate_classical",
                     "depth": FIXED_SEARCH_DEPTH,
                     "deterministic": not timeout_triggered,
@@ -1184,9 +1125,9 @@ class SplitMindBotController:
             if not first_outcomes:
                 continue
 
-            if _EV_DEBUG:
+            if logger.isEnabledFor(logging.DEBUG):
                 prob_sum = sum(p for p, _ in first_outcomes)
-                print(f"[PROB] {action.short_label()} outcomes={len(first_outcomes)} sum={prob_sum:.8f}")
+                logger.debug("[PROB] %s outcomes=%d sum=%.8f", action.short_label(), len(first_outcomes), prob_sum)
 
             expected_worst_score = 0.0
             expected_pre_score = 0.0
@@ -1272,13 +1213,10 @@ class SplitMindBotController:
             action_pre_scores[action] = expected_pre_score
             action_worst_scores[action] = combined_score
 
-            if _EV_DEBUG:
-                print(
-                    f"[EV] {action.short_label()} "
-                    f"ev={expected_worst_score:.4f} "
-                    f"worst_branch={worst_branch_score:.4f} "
-                    f"combined={combined_score:.4f}"
-                )
+            logger.debug(
+                "[EV] %s ev=%.4f worst_branch=%.4f combined=%.4f",
+                action.short_label(), expected_worst_score, worst_branch_score, combined_score,
+            )
 
             if combined_score > best_score:
                 best_score = combined_score
@@ -1312,10 +1250,10 @@ class SplitMindBotController:
                 legal_actions=list(legal_actions),
             )
 
-            print("Fallback move used")
-            if _RUNTIME_DEBUG:
-                print(f"[OVERRIDE] fallback triggered: no_successful_simulations")
-                print(f"[BOT] FINAL CHOICE: {fallback_action.short_label()}  score=None  (fallback)")
+            logger.debug(
+                "[OVERRIDE] fallback triggered: no_successful_simulations; FINAL CHOICE: %s  score=None",
+                fallback_action.short_label(),
+            )
             decision_debug = self._build_decision_debug(
                 action=fallback_action,
                 score=None,
@@ -1331,7 +1269,6 @@ class SplitMindBotController:
                 decision_time_ms=(time.perf_counter() - start) * 1000.0,
                 diagnostics={
                     "search_mode": "simple_minimax_2ply",
-                    "classical_mode": CLASSICAL_MODE,
                     "eval_function": "evaluate_classical",
                     "depth": FIXED_SEARCH_DEPTH,
                     "deterministic": not timeout_triggered,
@@ -1346,25 +1283,7 @@ class SplitMindBotController:
         # ── Post-minimax overrides ───────────────────────────────────────────
         _minimax_best_score = best_score
 
-        # 1. Safety filters: blunders and bad trades
-        _blunder_set = frozenset(
-            a for a, s in action_worst_scores.items()
-            if s < _minimax_best_score - BLUNDER_THRESHOLD
-        )
-        _bad_trade_set = frozenset(
-            a for a, s in action_worst_scores.items()
-            if _is_bad_trade_capture(engine, a, s, _minimax_best_score)
-        )
-        _excluded = _blunder_set | _bad_trade_set
-
-        if best_action in _bad_trade_set:
-            _valid = [(a, s) for a, s in action_worst_scores.items() if a not in _excluded]
-            if _valid:
-                _alt, _alts = max(_valid, key=lambda x: (x[1], x[0].short_label()))
-                print(f"[TRADE BLOCKED] {best_action.short_label()} -> {_alt.short_label()}")
-                best_action, best_score = _alt, _alts
-
-        # 2. King safety: compute once, reuse in tactical override
+        # 1. King safety: compute once, reuse in tactical override
         _opp_legal_for_safety = enumerate_legal_actions(engine, color=opponent)
         _king_in_danger = (
             king_threat_from_actions(engine, _opp_legal_for_safety, defender_color=self.color) > 0.0
@@ -1372,9 +1291,9 @@ class SplitMindBotController:
         if _king_in_danger:
             _raw = max(action_worst_scores.items(), key=lambda x: (x[1], x[0].short_label()))
             best_action, best_score = _raw[0], _raw[1]
-            print(f"[KING SAFETY] move {engine.board.move_number}: {best_action.short_label()}")
+            logger.debug("[KING SAFETY] move %d: %s", engine.board.move_number, best_action.short_label())
 
-        # 3. Tactical hard filter: opponent king capture, hanging pieces, king splits
+        # 2. Tactical hard filter: opponent king capture, hanging pieces, king splits
         _pre_tactical_best = best_action
         best_action = _tactical_override(
             engine, action_worst_scores, self.color, best_action, _opp_legal_for_safety,
@@ -1413,25 +1332,22 @@ class SplitMindBotController:
                 _q_prefer   = (_q_best_score >= _ref_best - 5.0)
 
                 if _q_force:
-                    print(f"[QUANTUM FORCE] 0 pieces in superposition, move {engine.board.move_number}: {_q_best.short_label()}")
+                    logger.debug("[QUANTUM FORCE] 0 pieces in superposition, move %d: %s", engine.board.move_number, _q_best.short_label())
                     best_action, best_score = _q_best, _q_best_score
                 elif _q_periodic:
-                    print(f"[QUANTUM PERIODIC] move {engine.board.move_number}: {_q_best.short_label()}")
+                    logger.debug("[QUANTUM PERIODIC] move %d: %s", engine.board.move_number, _q_best.short_label())
                     best_action, best_score = _q_best, _q_best_score
                 elif _q_prefer:
-                    print(f"[QUANTUM PREFER] {_q_best.short_label()}")
+                    logger.debug("[QUANTUM PREFER] %s", _q_best.short_label())
                     best_action, best_score = _q_best, _q_best_score
         # ─────────────────────────────────────────────────────────────────────
 
         selected_pre_score = action_pre_scores.get(best_action)
         selected_worst_reply_score = action_worst_scores.get(best_action)
-        if _RUNTIME_DEBUG:
-            print(
-                f"[BOT] FINAL CHOICE: {best_action.short_label()}"
-                f"  score={best_score:.4f}"
-                f"  root_evaluated={root_evaluated}"
-                f"  timeout={timeout_triggered}"
-            )
+        logger.debug(
+            "[BOT] FINAL CHOICE: %s  score=%.4f  root_evaluated=%d  timeout=%s",
+            best_action.short_label(), best_score, root_evaluated, timeout_triggered,
+        )
         decision_debug = self._build_decision_debug(
             action=best_action,
             score=best_score,
@@ -1448,7 +1364,6 @@ class SplitMindBotController:
             decision_time_ms=(time.perf_counter() - start) * 1000.0,
             diagnostics={
                 "search_mode": "simple_minimax_2ply",
-                "classical_mode": CLASSICAL_MODE,
                 "eval_function": "evaluate_classical",
                 "depth": FIXED_SEARCH_DEPTH,
                 "deterministic": not timeout_triggered,
@@ -1538,81 +1453,11 @@ class SplitMindBotController:
         if _SIMULATION_DEBUG:
             _snapshot = engine.board.copy()
 
-        if CLASSICAL_MODE:
-            # Dual-branch classical path: runs the same quantum branching loop as
-            # the full quantum path, but caps the result at CLASSICAL_MAX_OUTCOMES=2
-            # outcomes after a capture-prioritised selection step.
-            #
-            # For each Bernoulli event (piece in superposition) the loop generates
-            # all branches exactly as in quantum mode.  After collection, outcomes
-            # are partitioned into capture-succeeding and other.  We always take:
-            #   1. The highest-probability capture-succeeding branch (if any).
-            #   2. The highest-probability remaining branch (up to cap).
-            #
-            # This guarantees the minimax sees material threats even when the
-            # capturing piece has low probability at the attacking square — the
-            # capture-threat branch is never silently discarded.
-            #
-            # Unlike greedy sampling, the capture-failing branch (attacker observed
-            # absent) is also retained as a legitimate outcome rather than being
-            # treated as a silent pass-through, so expected values correctly reflect
-            # the probability-weighted mix of capture and no-capture outcomes.
-            pending: list[tuple[tuple[bool, ...], float]] = [((), 1.0)]
-            raw: list[tuple[float, QuantumChessEngine, bool]] = []  # (prob, state, capture_ok)
-            outcomes: list[tuple[float, QuantumChessEngine]] = []
-
-            while pending:
-                decision_prefix, prefix_probability = pending.pop()
-                if prefix_probability <= _PROB_EPS:
-                    continue
-
-                probe_engine = engine.clone_for_simulation(
-                    _PrefixOutcomeSampler(decision_prefix)
-                )
-
-                try:
-                    outcome = apply_action(probe_engine, action)
-                except _BranchNeeded as branch:
-                    present_probability = branch.probability
-                    absent_probability = 1.0 - present_probability
-                    if present_probability > _PROB_EPS:
-                        pending.append((decision_prefix + (True,), prefix_probability * present_probability))
-                    if absent_probability > _PROB_EPS:
-                        pending.append((decision_prefix + (False,), prefix_probability * absent_probability))
-                    continue
-
-                if not outcome.success:
-                    continue
-
-                enforce_branch_limits(probe_engine)
-                raw.append((prefix_probability, probe_engine, outcome.capture_succeeded is True))
-
-            if raw:
-                # Partition: capture-succeeding branches always come first.
-                capture_branches = sorted(
-                    [(p, s) for p, s, cs in raw if cs],
-                    key=lambda x: x[0], reverse=True,
-                )
-                other_branches = sorted(
-                    [(p, s) for p, s, cs in raw if not cs],
-                    key=lambda x: x[0], reverse=True,
-                )
-                selected: list[tuple[float, QuantumChessEngine]] = []
-                if capture_branches:
-                    selected.append(capture_branches[0])
-                if other_branches and len(selected) < CLASSICAL_MAX_OUTCOMES:
-                    selected.append(other_branches[0])
-                if len(selected) < CLASSICAL_MAX_OUTCOMES and len(capture_branches) > 1:
-                    selected.append(capture_branches[1])
-
-                outcomes = self._prune_and_normalize_outcomes(selected)
-
-        else:
-            # Quantum path: exhaustively explore all Bernoulli decision branches.
-            outcomes = exact_action_outcomes(engine, action, prob_eps=_PROB_EPS) or []
-            for _, probe_engine in outcomes:
-                enforce_branch_limits(probe_engine)
-            outcomes = self._prune_and_normalize_outcomes(outcomes)
+        # Exhaustively explore all Bernoulli decision branches.
+        outcomes = exact_action_outcomes(engine, action, prob_eps=_PROB_EPS) or []
+        for _, probe_engine in outcomes:
+            enforce_branch_limits(probe_engine)
+        outcomes = self._prune_and_normalize_outcomes(outcomes)
 
         if _SIMULATION_DEBUG:
             assert engine.board == _snapshot, (
