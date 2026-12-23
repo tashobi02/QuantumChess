@@ -96,9 +96,9 @@ class _GreedySampler:
         return probability >= 0.5
 
 
-def _total_branch_count(board: QuantumBoard) -> int:
+def _extra_branch_count(board: QuantumBoard) -> int:
     return sum(
-        len(piece.branches)
+        len(piece.branches) - 1
         for piece in board.pieces.values()
         if not piece.is_eliminated()
     )
@@ -155,18 +155,20 @@ def _next_global_prune_candidate(
 
 
 def enforce_branch_limits(engine: QuantumChessEngine) -> None:
-    """Enforce strict branch caps by pruning least-probable branches."""
+    """Enforce strict branch caps by pruning least-probable extra branches."""
     board = engine.board
 
     _prune_piece_branch_limit(board)
 
-    while _total_branch_count(board) > MAX_TOTAL_BRANCHES:
+    while _extra_branch_count(board) > MAX_TOTAL_BRANCHES:
         candidate = _next_global_prune_candidate(board)
         if candidate is None:
             break
         piece, square = candidate
         piece.remove_square(square)
         _renormalize_piece(piece)
+
+    engine.entanglement.prune_stale_rules()
 
 
 def _filter_actions_for_minimax(

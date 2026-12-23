@@ -1317,6 +1317,77 @@ def test_simple_minimax_timeout_fallback_prioritizes_capture() -> None:
 	assert any("fallback used due to timeout" in reason for reason in debug.get("top_reasons", []))
 
 
+def test_simple_minimax_branch_limits_preserve_splits_and_prune_stale_rules() -> None:
+	from backend.ai.simple_minimax import MAX_TOTAL_BRANCHES, enforce_branch_limits
+	from backend.quantum.models import EntanglementRule
+
+	# From the 32-piece starting position, split:g1->f3|h3 must stay 0.5/0.5 in lookahead.
+	start_engine = QuantumChessEngine(seed=1)
+	split_action = next(
+		action
+		for action in enumerate_legal_actions(start_engine)
+		if action.short_label() == "split:g1->f3|h3"
+	)
+	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=500)
+	outcomes = controller._simulate_outcomes(start_engine, split_action)
+	assert len(outcomes) == 1
+	prob, next_engine = outcomes[0]
+	assert abs(prob - 1.0) <= 1e-9
+	knight = next_engine.board.get_piece(split_action.piece_id)
+	assert knight is not None
+	assert set(knight.branches) == {
+		Position.from_algebraic("f3"),
+		Position.from_algebraic("h3"),
+	}
+	assert abs(knight.branches[Position.from_algebraic("f3")] - 0.5) <= 1e-9
+	assert abs(knight.branches[Position.from_algebraic("h3")] - 0.5) <= 1e-9
+
+	# Extra branches above MAX_TOTAL_BRANCHES (20) are pruned and stale entanglement rules dropped.
+	board = _empty_board()
+	squares = [Position(row, col) for row in range(8) for col in range(8)]
+	for idx in range(MAX_TOTAL_BRANCHES + 1):
+		sq_a = squares[2 * idx]
+		sq_b = squares[2 * idx + 1]
+		branches = {sq_a: 0.2, sq_b: 0.8} if idx == 0 else {sq_a: 0.5, sq_b: 0.5}
+		board.add_piece(
+			PieceType.ROOK,
+			Color.WHITE if idx % 2 == 0 else Color.BLACK,
+			sq_a,
+			piece_id=f"p_{idx:02d}",
+			branches=branches,
+		)
+	stale_rule = EntanglementRule(
+		trigger_piece_id="p_00",
+		trigger_square=squares[0],
+		trigger_present=True,
+		affected_piece_id="p_01",
+		affected_square=squares[2],
+		reason="stale-test",
+	)
+	valid_rule = EntanglementRule(
+		trigger_piece_id="p_01",
+		trigger_square=squares[2],
+		trigger_present=True,
+		affected_piece_id="p_02",
+		affected_square=squares[4],
+		reason="valid-test",
+	)
+	board.entanglement_rules = [stale_rule, valid_rule]
+	engine = QuantumChessEngine(board)
+
+	enforce_branch_limits(engine)
+
+	extra_branches = sum(
+		len(piece.branches) - 1
+		for piece in engine.board.pieces.values()
+		if not piece.is_eliminated()
+	)
+	assert extra_branches == MAX_TOTAL_BRANCHES
+	assert engine.board.get_piece("p_00").branches == {squares[1]: 1.0}
+	assert len(engine.board.get_piece("p_01").branches) == 2
+	assert engine.board.entanglement_rules == [valid_rule]
+
+
 def test_mcts_v1_prefers_promotion() -> None:
 	board = _empty_board()
 	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
@@ -1534,6 +1605,7 @@ def run_all_tests():
 	test_simple_minimax_uses_expected_value_for_low_probability_capture()
 	test_simple_minimax_decision_debug_has_required_fields()
 	test_simple_minimax_timeout_fallback_prioritizes_capture()
+	test_simple_minimax_branch_limits_preserve_splits_and_prune_stale_rules()
 	test_mcts_v1_prefers_promotion()
 	test_hybrid_v1_prefers_promotion()
 	test_bot_type_error_surfaces_after_one_call()
