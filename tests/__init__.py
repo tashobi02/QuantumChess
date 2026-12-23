@@ -1,8 +1,3 @@
-"""Test suite for Quantum Chess.
-
-This package contains all tests for the project:
-- test_database.py - SQLite database integration tests
-- test_assets.py - Asset loading tests
-"""
+"""Test suite for Quantum Chess. See tests/README.md."""
 
 __version__ = "1.0.0"

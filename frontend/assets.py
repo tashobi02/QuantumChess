@@ -45,15 +45,17 @@ class AssetLoader:
 		
 		if not board_path.exists():
 			print(f"Board not found: {board_path}, generating simple board")
-			return self._generate_simple_board(640, 640)
+		else:
+			try:
+				self.board_image = pygame.image.load(str(board_path)).convert()
+				print(f"Loaded board: {board_name}")
+				return self.board_image
+			except Exception as e:
+				print(f"Error loading board {board_path}: {e}")
 		
-		try:
-			self.board_image = pygame.image.load(str(board_path)).convert()
-			print(f"Loaded board: {board_name}")
-			return self.board_image
-		except Exception as e:
-			print(f"Error loading board {board_path}: {e}")
-			return self._generate_simple_board(640, 640)
+		# Stored, so that get_board() does not keep returning the previously loaded board.
+		self.board_image = self._generate_simple_board(640, 640)
+		return self.board_image
 	
 	def _generate_simple_board(self, width: int, height: int) -> pygame.Surface:
 		"""Generate a simple chess board if asset not found."""

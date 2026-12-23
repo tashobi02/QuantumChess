@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Simple test to check if pygame window resizing works smoothly on this system."""
+"""Manual check that pygame window resizing works smoothly on this system.
+
+Run: python scripts/resize_check.py
+"""
 
 import pygame
 import sys
