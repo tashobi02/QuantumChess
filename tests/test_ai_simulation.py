@@ -1317,6 +1317,897 @@ def test_simple_minimax_timeout_fallback_prioritizes_capture() -> None:
 	assert any("fallback used due to timeout" in reason for reason in debug.get("top_reasons", []))
 
 
+def test_simple_minimax_branch_limits_preserve_splits_and_prune_stale_rules() -> None:
+	from backend.ai.simple_minimax import MAX_TOTAL_BRANCHES, enforce_branch_limits
+	from backend.quantum.models import EntanglementRule
+
+	# From the 32-piece starting position, split:g1->f3|h3 must stay 0.5/0.5 in lookahead.
+	start_engine = QuantumChessEngine(seed=1)
+	split_action = next(
+		action
+		for action in enumerate_legal_actions(start_engine)
+		if action.short_label() == "split:g1->f3|h3"
+	)
+	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=500)
+	outcomes = controller._simulate_outcomes(start_engine, split_action)
+	assert len(outcomes) == 1
+	prob, next_engine = outcomes[0]
+	assert abs(prob - 1.0) <= 1e-9
+	knight = next_engine.board.get_piece(split_action.piece_id)
+	assert knight is not None
+	assert set(knight.branches) == {
+		Position.from_algebraic("f3"),
+		Position.from_algebraic("h3"),
+	}
+	assert abs(knight.branches[Position.from_algebraic("f3")] - 0.5) <= 1e-9
+	assert abs(knight.branches[Position.from_algebraic("h3")] - 0.5) <= 1e-9
+
+	# Extra branches above MAX_TOTAL_BRANCHES (20) are pruned and stale entanglement rules dropped.
+	board = _empty_board()
+	squares = [Position(row, col) for row in range(8) for col in range(8)]
+	for idx in range(MAX_TOTAL_BRANCHES + 1):
+		sq_a = squares[2 * idx]
+		sq_b = squares[2 * idx + 1]
+		branches = {sq_a: 0.2, sq_b: 0.8} if idx == 0 else {sq_a: 0.5, sq_b: 0.5}
+		board.add_piece(
+			PieceType.ROOK,
+			Color.WHITE if idx % 2 == 0 else Color.BLACK,
+			sq_a,
+			piece_id=f"p_{idx:02d}",
+			branches=branches,
+		)
+	stale_rule = EntanglementRule(
+		trigger_piece_id="p_00",
+		trigger_square=squares[0],
+		trigger_present=True,
+		affected_piece_id="p_01",
+		affected_square=squares[2],
+		reason="stale-test",
+	)
+	valid_rule = EntanglementRule(
+		trigger_piece_id="p_01",
+		trigger_square=squares[2],
+		trigger_present=True,
+		affected_piece_id="p_02",
+		affected_square=squares[4],
+		reason="valid-test",
+	)
+	board.entanglement_rules = [stale_rule, valid_rule]
+	engine = QuantumChessEngine(board)
+
+	enforce_branch_limits(engine)
+
+	extra_branches = sum(
+		len(piece.branches) - 1
+		for piece in engine.board.pieces.values()
+		if not piece.is_eliminated()
+	)
+	assert extra_branches == MAX_TOTAL_BRANCHES
+	assert engine.board.get_piece("p_00").branches == {squares[1]: 1.0}
+	assert len(engine.board.get_piece("p_01").branches) == 2
+	assert engine.board.entanglement_rules == [valid_rule]
+
+
+def test_simple_minimax_takes_free_queen_instead_of_unscored_split() -> None:
+	from backend.ai.simple_minimax import _select_candidate_actions
+
+	# White is behind in material even after Rxd8, and has 0 pieces in superposition.
+	# The old final quantum override treated unscored split:d1->e1|f1 as score 0.0,
+	# overriding Rxd8 (-60.0) and throwing away a free queen.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.BISHOP, Color.WHITE, "g1", piece_id="wb", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "f2", piece_id="wp_f2", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "g2", piece_id="wp_g2", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "h2", piece_id="wp_h2", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "d1", piece_id="wr", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.QUEEN, Color.BLACK, "d8", piece_id="bq", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "a7", piece_id="br_a7", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "b7", piece_id="br_b7", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "c7", piece_id="br_c7", has_moved=True)
+	board.move_number = 6  # past opening book and divisible by 3 (triggers FORCE & PERIODIC)
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	assert any(a.short_label() == "split:d1->e1|f1" for a in actions)
+
+	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=30000)
+	decision = controller.choose_action(engine, actions)
+	assert decision.action.short_label() == "regular:d1xd8"
+	assert decision.action.is_capture is True
+
+	# One split is placed early in candidate selection so at least one split gets scored.
+	candidates = _select_candidate_actions(engine, actions)
+	first_split_index = next(
+		idx for idx, a in enumerate(candidates) if a.action_kind.value == "split"
+	)
+	assert first_split_index <= 3
+
+
+def test_simple_minimax_zero_score_fallback_uses_tactical_safety() -> None:
+	# Timeout before any root is scored while White's king is attacked on e1:
+	# fallback must run through _tactical_override to save the king rather than forcing a split.
+	king_board = _empty_board()
+	_add_piece(king_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(king_board, PieceType.ROOK, Color.WHITE, "h2", piece_id="wr", has_moved=True)
+	_add_piece(king_board, PieceType.KING, Color.BLACK, "a8", piece_id="bk", has_moved=True)
+	_add_piece(king_board, PieceType.ROOK, Color.BLACK, "e8", piece_id="br", has_moved=True)
+	king_board.move_number = 6
+
+	king_engine = QuantumChessEngine(king_board, seed=2)
+	king_actions = enumerate_legal_actions(king_engine)
+	king_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=2, move_time_limit_ms=500)
+	king_decision = king_bot.choose_action(
+		king_engine,
+		king_actions,
+		deadline_at_monotonic=time.perf_counter(),
+	)
+	assert king_decision.diagnostics.get("used_fallback") is True
+	assert king_decision.diagnostics.get("timeout_triggered") is True
+	assert _exact_king_loss_risk(king_engine, king_decision.action) == 0.0
+
+	# Timeout with a quiet position (move_number % 3 == 0, 0 quantum pieces) must not force a split.
+	quiet_board = _empty_board()
+	_add_piece(quiet_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(quiet_board, PieceType.KNIGHT, Color.WHITE, "b1", piece_id="wn", has_moved=True)
+	_add_piece(quiet_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	quiet_board.move_number = 6
+	quiet_engine = QuantumChessEngine(quiet_board, seed=2)
+	quiet_actions = enumerate_legal_actions(quiet_engine)
+	quiet_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=2, move_time_limit_ms=500)
+	quiet_decision = quiet_bot.choose_action(
+		quiet_engine,
+		quiet_actions,
+		deadline_at_monotonic=time.perf_counter(),
+	)
+	assert quiet_decision.diagnostics.get("used_fallback") is True
+	assert quiet_decision.diagnostics.get("timeout_triggered") is True
+	assert quiet_decision.action.action_kind.value != "split"
+
+
+def test_simple_minimax_zero_root_fallback_uses_static_scores() -> None:
+	# 1) Promotion beats knight development when deadline expires before any root is scored.
+	promo_board = _empty_board()
+	_add_piece(promo_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(promo_board, PieceType.PAWN, Color.WHITE, "a7", piece_id="wp", has_moved=True)
+	_add_piece(promo_board, PieceType.KNIGHT, Color.WHITE, "b1", piece_id="wn", has_moved=True)
+	_add_piece(promo_board, PieceType.KING, Color.BLACK, "h5", piece_id="bk", has_moved=True)
+	promo_board.move_number = 6
+
+	promo_engine = QuantumChessEngine(promo_board, seed=1)
+	promo_actions = enumerate_legal_actions(promo_engine)
+	promo_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=250)
+	promo_decision = promo_bot.choose_action(
+		promo_engine,
+		promo_actions,
+		deadline_at_monotonic=time.perf_counter(),
+	)
+	assert promo_decision.diagnostics.get("used_fallback") is True
+	assert promo_decision.diagnostics.get("timeout_triggered") is True
+	assert promo_decision.action.short_label() == "regular:a7->a8"
+	promo_reasons = promo_decision.diagnostics["decision_debug"]["top_reasons"]
+	assert any("fallback used due to timeout" in r for r in promo_reasons)
+	assert all("selected first legal action" not in r for r in promo_reasons)
+
+	# 2) Queen moves to defend own king (d1->b1) rather than stepping next to Black's king (d1->d4).
+	queen_board = _empty_board()
+	_add_piece(queen_board, PieceType.KING, Color.WHITE, "a1", piece_id="wk", has_moved=True)
+	_add_piece(queen_board, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(queen_board, PieceType.KING, Color.BLACK, "e5", piece_id="bk", has_moved=True)
+	queen_board.move_number = 6
+
+	queen_engine = QuantumChessEngine(queen_board, seed=1)
+	queen_actions = enumerate_legal_actions(queen_engine)
+	queen_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=250)
+	queen_decision = queen_bot.choose_action(
+		queen_engine,
+		queen_actions,
+		deadline_at_monotonic=time.perf_counter(),
+	)
+	assert queen_decision.diagnostics.get("used_fallback") is True
+	assert queen_decision.diagnostics.get("timeout_triggered") is True
+	assert queen_decision.action.short_label() == "regular:d1->b1"
+	queen_reasons = queen_decision.diagnostics["decision_debug"]["top_reasons"]
+	assert any("fallback used due to timeout" in r for r in queen_reasons)
+	assert all("selected first legal action" not in r for r in queen_reasons)
+
+
+def test_simple_minimax_final_split_override_does_not_restore_tactically_rejected_split() -> None:
+	# Ra4 is attacked by Qc2 (net=-4.0 < 2.0, safe in _tactical_override, loses -50 in minimax).
+	# Nh3 is attacked by Pg4 (net=2.0 >= 2.0, unsafe in _tactical_override) and can only flee to g1.
+	# Minimax prefers split:h1->g1|h2 (+0.3 over h3->g1); _tactical_override rejects that split for
+	# hanging Nh3 and replaces it with regular:h3->g1. The final split override must not restore it.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "g2", piece_id="wpg2", has_moved=True)
+	_add_piece(board, PieceType.KNIGHT, Color.WHITE, "h3", piece_id="wn", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "f2", piece_id="wpf2", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "f4", piece_id="wpf4", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "g5", piece_id="wpg5", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "a4", piece_id="wr", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "a3", piece_id="wpa3", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "a5", piece_id="wpa5", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "b4", piece_id="wpb4", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.QUEEN, Color.BLACK, "c2", piece_id="bq", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.BLACK, "g4", piece_id="bpg4", has_moved=True)
+	board.move_number = 6
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=0)
+	decision = bot.choose_action(engine, actions)
+	assert decision.action.short_label() == "regular:h3->g1"
+
+
+def test_simple_minimax_final_split_override_preserves_capture() -> None:
+	# Free capture of a 50% pawn scores 43.5 vs 40.3 for scored splits (gap 3.2 <= 5.0 <= 9.0).
+	# King is safe, splits are scored, and no move was tactically rejected: only
+	# `not best_action.is_capture` keeps the capture from being overridden by a split.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "d1", piece_id="wr", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(
+		board,
+		PieceType.PAWN,
+		Color.BLACK,
+		"d5",
+		piece_id="bp",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("d5"): 0.5,
+			Position.from_algebraic("h6"): 0.5,
+		},
+	)
+	board.move_number = 6
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=0)
+	decision = bot.choose_action(engine, actions)
+	assert decision.action.short_label() == "regular:d1xd5"
+	assert decision.action.is_capture is True
+
+
+def test_simple_minimax_final_split_override_respects_king_in_danger() -> None:
+	# Ra1 threatens Kh1 (_king_in_danger=True). Blocking with Re2->e1 is a non-capture
+	# scoring 110.0; Qd2 has 3 double-blocking splits all scored at 101.605 (gap 8.395 <= 9.0).
+	# Only `not _king_in_danger` stops the final split override from sacrificing the queen.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "g2", piece_id="wpg2", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "h2", piece_id="wph2", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "e2", piece_id="wr", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "f2", piece_id="wpf2", has_moved=True)
+	_add_piece(board, PieceType.QUEEN, Color.WHITE, "d2", piece_id="wq", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "c2", piece_id="wpc2", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "c3", piece_id="wpc3", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "d3", piece_id="wpd3", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "e3", piece_id="wpe3", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "a1", piece_id="br", has_moved=True)
+	board.move_number = 6
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=0)
+	decision = bot.choose_action(engine, actions)
+	assert decision.action.short_label() == "regular:e2->e1"
+	assert decision.action.is_capture is False
+
+
+def test_simple_minimax_final_split_override_margin_blocks_piece_loss() -> None:
+	# Ra8 attacks Na1; Pc2 blocks c2 so regular:a1->b3 is the only escape (non-capture, -10.0).
+	# All 3 Kh1 splits are scored at -39.7 (gap 29.7: above 9.0, well below 50.0).
+	# Only `_SPLIT_FORCE_MARGIN = 9.0` keeps the knight from being thrown away for a split.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.KNIGHT, Color.WHITE, "a1", piece_id="wn", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "c2", piece_id="wp", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "a8", piece_id="br", has_moved=True)
+	board.move_number = 6
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=0)
+	decision = bot.choose_action(engine, actions)
+	assert decision.action.short_label() == "regular:a1->b3"
+
+
+def test_simple_minimax_final_split_override_ignores_unscored_splits() -> None:
+	# White is down material: non-capture promotion a7->a8 scores -30.0, while all 4 scored
+	# splits miss promotion and score -109.7 (gap 79.7 > 50.0). Nb3 + Kh1 produce 18 legal
+	# splits so 14 are unscored; treating unscored splits as 0.0 would beat -30.0.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "a7", piece_id="wp", has_moved=True)
+	_add_piece(board, PieceType.KNIGHT, Color.WHITE, "b3", piece_id="wn", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "e6", piece_id="br1", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "f6", piece_id="br2", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "g6", piece_id="br3", has_moved=True)
+	board.move_number = 6
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	assert sum(1 for a in actions if a.action_kind.value == "split") > 4
+	bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=0)
+	decision = bot.choose_action(engine, actions)
+	assert decision.action.short_label() == "regular:a7->a8"
+
+
+def test_simple_minimax_final_split_override_uses_max_with_minimax_best_score() -> None:
+	# Pa7->a8 scores 90.0 (_minimax_best_score) but _tactical_override rejects it because Nh3
+	# is attacked by Pg4 (worst_loss=2.0), choosing safe non-capture regular:h3->g1 (best_score=10.0).
+	# The only legal split split:h1->g1|h2 is scored at 10.3: using best_score alone makes gap -0.3
+	# and overrides h3->g1, while max(_minimax_best_score, best_score)=90.0 gives gap 79.7 > 50.0.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "g2", piece_id="wpg2", has_moved=True)
+	_add_piece(board, PieceType.KNIGHT, Color.WHITE, "h3", piece_id="wn", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "f2", piece_id="wpf2", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "f4", piece_id="wpf4", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "g5", piece_id="wpg5", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "a4", piece_id="wr", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "a3", piece_id="wpa3", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "a5", piece_id="wpa5", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "b4", piece_id="wpb4", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "a7", piece_id="wpa7", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.QUEEN, Color.BLACK, "c2", piece_id="bq", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.BLACK, "g4", piece_id="bpg4", has_moved=True)
+	board.move_number = 6
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=0)
+	decision = bot.choose_action(engine, actions)
+	assert decision.action.short_label() == "regular:h3->g1"
+
+
+def test_simple_minimax_zero_root_fallback_runs_tactical_override() -> None:
+	# Re8 threatens Ke1, while Ra1xa7 captures a Black queen (>100 static score vs ~5 for Ke1).
+	# When no root is scored, max(_fb_scores) selects Ra1xa7 and hangs the king; only the
+	# _tactical_override call in the zero-root path rescues the king.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "e8", piece_id="br", has_moved=True)
+	_add_piece(board, PieceType.QUEEN, Color.BLACK, "a7", piece_id="bq", has_moved=True)
+	board.move_number = 6
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=500)
+	decision = bot.choose_action(
+		engine,
+		actions,
+		deadline_at_monotonic=time.perf_counter(),
+	)
+	assert decision.diagnostics.get("used_fallback") is True
+	assert decision.diagnostics.get("timeout_triggered") is True
+	assert decision.action.short_label() != "regular:a1xa7"
+	assert _exact_king_loss_risk(engine, decision.action) == 0.0
+
+
+def test_simple_minimax_prefers_higher_probability_king_capture() -> None:
+	# 1) 25% attacker branch (a8xe8, enumerated first) vs 100% attacker branch (h8xe8).
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(
+		board,
+		PieceType.ROOK,
+		Color.WHITE,
+		"a8",
+		piece_id="a_wr_low",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("a8"): 0.25,
+			Position.from_algebraic("a1"): 0.75,
+		},
+	)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "h8", piece_id="z_wr_sure", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk", has_moved=True)
+	board.move_number = 6
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	# Confirm the 25% capture appears before the 100% capture in legal_actions.
+	low_idx = next(i for i, a in enumerate(actions) if a.short_label() == "regular:a8xe8")
+	high_idx = next(i for i, a in enumerate(actions) if a.short_label() == "regular:h8xe8")
+	assert low_idx < high_idx
+
+	bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=5000)
+	decision = bot.choose_action(engine, actions)
+	assert decision.action.short_label() == "regular:h8xe8"
+
+	# 2) Path-blocked king capture (1.0 * (1 - 0.75) * 1.0 = 0.25) vs clear 100% capture.
+	blocked_board = _empty_board()
+	_add_piece(blocked_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(blocked_board, PieceType.ROOK, Color.WHITE, "a8", piece_id="a_wr_blocked", has_moved=True)
+	_add_piece(
+		blocked_board,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"c8",
+		piece_id="wn_blocker",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("c8"): 0.75,
+			Position.from_algebraic("b3"): 0.25,
+		},
+	)
+	_add_piece(blocked_board, PieceType.ROOK, Color.WHITE, "h8", piece_id="z_wr_clear", has_moved=True)
+	_add_piece(blocked_board, PieceType.KING, Color.BLACK, "e8", piece_id="bk", has_moved=True)
+	blocked_board.move_number = 6
+
+	blocked_engine = QuantumChessEngine(blocked_board, seed=1)
+	blocked_actions = enumerate_legal_actions(blocked_engine)
+	blocked_decision = bot.choose_action(blocked_engine, blocked_actions)
+	assert blocked_decision.action.short_label() == "regular:h8xe8"
+
+
+def test_simple_minimax_recapture_geometry_and_bad_trade_filter() -> None:
+	from backend.ai.simple_minimax import _recapture_probability, _tactical_override
+
+	def _check_trade(board: QuantumBoard, q_src: str = "d1") -> tuple[float, BotAction, BotAction]:
+		engine = QuantumChessEngine(board, seed=1)
+		actions = enumerate_legal_actions(engine)
+		opp_legal = enumerate_legal_actions(engine, color=Color.BLACK)
+		q_cap = next(
+			a for a in actions
+			if a.piece_id == "wq"
+			and a.source == Position.from_algebraic(q_src)
+			and a.target == Position.from_algebraic("d5")
+			and a.is_capture
+		)
+		safe_move = next(
+			a for a in actions
+			if a.piece_id == "wk" and a.action_kind.value == "regular" and not a.is_capture
+		)
+		prob = _recapture_probability(engine, q_cap, Color.BLACK)
+		# Give q_cap the highest score so only the anti-blunder filter rejects it.
+		chosen = _tactical_override(
+			engine,
+			{q_cap: 50.0, safe_move: 0.0},
+			Color.WHITE,
+			q_cap,
+			opp_legal,
+			legal_actions=actions,
+		)
+		return prob, q_cap, chosen
+
+	# 1) Recapture by a pawn (c6 defends d5) -> prob 1.0, bad trade rejected.
+	pawn_board = _empty_board()
+	_add_piece(pawn_board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(pawn_board, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(pawn_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(pawn_board, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(pawn_board, PieceType.PAWN, Color.BLACK, "c6", piece_id="bp_c6", has_moved=True)
+	prob, q_cap, chosen = _check_trade(pawn_board)
+	assert abs(prob - 1.0) <= 1e-9
+	assert chosen != q_cap
+
+	# Pawn on c4 faces the wrong way for Black -> prob 0.0, free capture allowed.
+	wrong_pawn_board = _empty_board()
+	_add_piece(wrong_pawn_board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(wrong_pawn_board, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(wrong_pawn_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(wrong_pawn_board, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(wrong_pawn_board, PieceType.PAWN, Color.BLACK, "c4", piece_id="bp_c4", has_moved=True)
+	prob, q_cap, chosen = _check_trade(wrong_pawn_board)
+	assert prob == 0.0
+	assert chosen == q_cap
+
+	# 2) Recapture by a sliding piece (rook on a5 defends d5) -> prob 1.0, rejected.
+	rook_board = _empty_board()
+	_add_piece(rook_board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(rook_board, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(rook_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(rook_board, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(rook_board, PieceType.ROOK, Color.BLACK, "a5", piece_id="br_a5", has_moved=True)
+	prob, q_cap, chosen = _check_trade(rook_board)
+	assert abs(prob - 1.0) <= 1e-9
+	assert chosen != q_cap
+
+	# Sliding piece recapturing through the square the attacker vacated (br@d1 via vacated d3).
+	vacated_board = _empty_board()
+	_add_piece(vacated_board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(vacated_board, PieceType.QUEEN, Color.WHITE, "d3", piece_id="wq", has_moved=True)
+	_add_piece(vacated_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(vacated_board, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(vacated_board, PieceType.ROOK, Color.BLACK, "d1", piece_id="br_d1", has_moved=True)
+	prob, q_cap, chosen = _check_trade(vacated_board, q_src="d3")
+	assert abs(prob - 1.0) <= 1e-9
+	assert chosen != q_cap
+
+	# 2c) Captured piece's own other branch cannot recapture once captured.
+	self_cap_board = _empty_board()
+	_add_piece(self_cap_board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(self_cap_board, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(self_cap_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(
+		self_cap_board,
+		PieceType.PAWN,
+		Color.BLACK,
+		"d5",
+		piece_id="bp_d5",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("d5"): 0.5,
+			Position.from_algebraic("c6"): 0.5,
+		},
+	)
+	prob, q_cap, chosen = _check_trade(self_cap_board)
+	assert prob == 0.0
+	assert chosen == q_cap
+
+	# 3a) Blocked sliding piece (classical blocker on b5) -> prob 0.0, capture allowed.
+	blocked_full = _empty_board()
+	_add_piece(blocked_full, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(blocked_full, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(blocked_full, PieceType.KNIGHT, Color.WHITE, "b5", piece_id="wn_b5", has_moved=True)
+	_add_piece(blocked_full, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(blocked_full, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(blocked_full, PieceType.ROOK, Color.BLACK, "a5", piece_id="br_a5", has_moved=True)
+	prob, q_cap, chosen = _check_trade(blocked_full)
+	assert prob == 0.0
+	assert chosen == q_cap
+
+	# 3b) Partially blocked sliding piece: 75% blocker -> 25% recapture (< 0.5) -> allowed.
+	# Uses rook (val 5) vs defending rook (val 5) so Priority 3 worst_loss=0 isolates _is_bad_trade.
+	blocked_75 = _empty_board()
+	_add_piece(blocked_75, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(blocked_75, PieceType.ROOK, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(
+		blocked_75,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"b5",
+		piece_id="wn_b5",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("b5"): 0.75,
+			Position.from_algebraic("b1"): 0.25,
+		},
+	)
+	_add_piece(blocked_75, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(blocked_75, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(blocked_75, PieceType.ROOK, Color.BLACK, "a5", piece_id="br_a5", has_moved=True)
+	prob, q_cap, chosen = _check_trade(blocked_75)
+	assert abs(prob - 0.25) <= 1e-9
+	assert chosen == q_cap
+
+	# 3c) Partially blocked sliding piece: 50% blocker -> 50% recapture (>= 0.5) -> rejected.
+	blocked_50 = _empty_board()
+	_add_piece(blocked_50, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(blocked_50, PieceType.ROOK, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(
+		blocked_50,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"b5",
+		piece_id="wn_b5",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("b5"): 0.5,
+			Position.from_algebraic("b1"): 0.5,
+		},
+	)
+	_add_piece(blocked_50, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(blocked_50, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(blocked_50, PieceType.ROOK, Color.BLACK, "a5", piece_id="br_a5", has_moved=True)
+	prob, q_cap, chosen = _check_trade(blocked_50)
+	assert abs(prob - 0.5) <= 1e-9
+	assert chosen != q_cap
+
+	# 3d) Single blocker spanning two path squares (0.5 + 0.5 = 1.0) -> fully blocked (0.0).
+	blocked_split_full = _empty_board()
+	_add_piece(blocked_split_full, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(blocked_split_full, PieceType.ROOK, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(
+		blocked_split_full,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"b5",
+		piece_id="wn_b5",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("b5"): 0.5,
+			Position.from_algebraic("c5"): 0.5,
+		},
+	)
+	_add_piece(blocked_split_full, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(blocked_split_full, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(blocked_split_full, PieceType.ROOK, Color.BLACK, "a5", piece_id="br_a5", has_moved=True)
+	prob, q_cap, chosen = _check_trade(blocked_split_full)
+	assert prob == 0.0
+	assert chosen == q_cap
+
+
+def test_simple_minimax_recapture_probability_ignores_attacker_path() -> None:
+	from backend.ai.simple_minimax import _recapture_probability, _tactical_override
+
+	# 1) Defender branch on attacker_path (sq in attacker_path):
+	#    Rd1xd5 passes through d3; if it succeeds, br@{d3: 0.6, h8: 0.4} collapses to h8 and
+	#    cannot recapture on d5 (true prob 0.0, capture allowed).
+	branch_on_path = _empty_board()
+	_add_piece(branch_on_path, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(branch_on_path, PieceType.ROOK, Color.WHITE, "d1", piece_id="wr", has_moved=True)
+	_add_piece(branch_on_path, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(branch_on_path, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(
+		branch_on_path,
+		PieceType.ROOK,
+		Color.BLACK,
+		"d3",
+		piece_id="br",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("d3"): 0.6,
+			Position.from_algebraic("a8"): 0.4,
+		},
+	)
+	eng1 = QuantumChessEngine(branch_on_path, seed=1)
+	acts1 = enumerate_legal_actions(eng1)
+	opp1 = enumerate_legal_actions(eng1, color=Color.BLACK)
+	cap1 = next(a for a in acts1 if a.short_label() == "regular:d1xd5")
+	safe1 = next(a for a in acts1 if a.piece_id == "wk" and a.action_kind.value == "regular")
+	assert _recapture_probability(eng1, cap1, Color.BLACK) == 0.0
+	assert _tactical_override(
+		eng1, {cap1: 50.0, safe1: 0.0}, Color.WHITE, cap1, opp1, legal_actions=acts1
+	) == cap1
+
+	# 2) Blocker on attacker_path (ignore_squares=attacker_path):
+	#    Rd2xd5 passes through d4; if it succeeds, wn@{d4: 0.75, b1: 0.25} is observed absent
+	#    at d4, leaving Black Rd1 a 100% clear path via d2/d3/d4 to recapture on d5 (rejected).
+	blocker_on_path = _empty_board()
+	_add_piece(blocker_on_path, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(blocker_on_path, PieceType.ROOK, Color.WHITE, "d2", piece_id="wr", has_moved=True)
+	_add_piece(
+		blocker_on_path,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"d4",
+		piece_id="wn_blk",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("d4"): 0.75,
+			Position.from_algebraic("b1"): 0.25,
+		},
+	)
+	_add_piece(blocker_on_path, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(blocker_on_path, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(blocker_on_path, PieceType.ROOK, Color.BLACK, "d1", piece_id="br_d1", has_moved=True)
+	eng2 = QuantumChessEngine(blocker_on_path, seed=1)
+	acts2 = enumerate_legal_actions(eng2)
+	opp2 = enumerate_legal_actions(eng2, color=Color.BLACK)
+	cap2 = next(a for a in acts2 if a.short_label() == "regular:d2xd5")
+	safe2 = next(a for a in acts2 if a.piece_id == "wk" and a.action_kind.value == "regular")
+	assert abs(_recapture_probability(eng2, cap2, Color.BLACK) - 1.0) <= 1e-9
+	assert _tactical_override(
+		eng2, {cap2: 50.0, safe2: 0.0}, Color.WHITE, cap2, opp2, legal_actions=acts2
+	) != cap2
+
+
+def test_simple_minimax_recapture_probability_en_passant() -> None:
+	from backend.ai.simple_minimax import _recapture_probability
+
+	def _ep_board(*extra, bp_branches=None) -> QuantumBoard:
+		board = _empty_board()
+		_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+		_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+		_add_piece(board, PieceType.PAWN, Color.WHITE, "e5", piece_id="wp_e5", has_moved=True)
+		_add_piece(
+			board,
+			PieceType.PAWN,
+			Color.BLACK,
+			"d5",
+			piece_id="bp_d5",
+			has_moved=True,
+			branches=bp_branches,
+		)
+		for piece_type, color, sq, pid in extra:
+			_add_piece(board, piece_type, color, sq, piece_id=pid, has_moved=True)
+		board.en_passant.target_square = Position.from_algebraic("d6")
+		board.en_passant.capture_square = Position.from_algebraic("d5")
+		board.en_passant.pawn_piece_id = "bp_d5"
+		return board
+
+	# 1) Black pawn on c7 recaptures on the en passant landing square d6 -> prob 1.0.
+	eng_pawn = QuantumChessEngine(_ep_board((PieceType.PAWN, Color.BLACK, "c7", "bp_c7")), seed=1)
+	ep_pawn = next(
+		a for a in enumerate_legal_actions(eng_pawn)
+		if a.piece_id == "wp_e5" and a.is_capture and a.target == Position.from_algebraic("d6")
+	)
+	assert abs(_recapture_probability(eng_pawn, ep_pawn, Color.BLACK) - 1.0) <= 1e-9
+	assert apply_action(eng_pawn, ep_pawn).capture_succeeded is True
+	assert any(
+		a.is_capture and a.target == Position.from_algebraic("d6")
+		for a in enumerate_legal_actions(eng_pawn)
+	)
+
+	# 2) Black pawn on c6 guards d5 (captured square), not d6 (landing square) -> prob 0.0.
+	eng_miss = QuantumChessEngine(_ep_board((PieceType.PAWN, Color.BLACK, "c6", "bp_c6")), seed=1)
+	ep_miss = next(
+		a for a in enumerate_legal_actions(eng_miss)
+		if a.piece_id == "wp_e5" and a.is_capture and a.target == Position.from_algebraic("d6")
+	)
+	assert _recapture_probability(eng_miss, ep_miss, Color.BLACK) == 0.0
+	assert apply_action(eng_miss, ep_miss).capture_succeeded is True
+	assert not any(
+		a.is_capture and a.target == Position.from_algebraic("d6")
+		for a in enumerate_legal_actions(eng_miss)
+	)
+
+	# 3) Black rook on d1 recaptures on d6 through the cleared en passant capture square d5 -> 1.0.
+	eng_rook = QuantumChessEngine(_ep_board((PieceType.ROOK, Color.BLACK, "d1", "br_d1")), seed=1)
+	ep_rook = next(
+		a for a in enumerate_legal_actions(eng_rook)
+		if a.piece_id == "wp_e5" and a.is_capture and a.target == Position.from_algebraic("d6")
+	)
+	assert abs(_recapture_probability(eng_rook, ep_rook, Color.BLACK) - 1.0) <= 1e-9
+	assert apply_action(eng_rook, ep_rook).capture_succeeded is True
+	assert any(
+		a.piece_id == "br_d1" and a.is_capture and a.target == Position.from_algebraic("d6")
+		for a in enumerate_legal_actions(eng_rook)
+	)
+
+	# 4) Split en passant victim bp_d5@{d5: 0.5, c7: 0.5} cannot recapture with its own c7 branch.
+	eng_self = QuantumChessEngine(
+		_ep_board(
+			bp_branches={
+				Position.from_algebraic("d5"): 0.5,
+				Position.from_algebraic("c7"): 0.5,
+			}
+		),
+		seed=1,
+	)
+	ep_self = next(
+		a for a in enumerate_legal_actions(eng_self)
+		if a.piece_id == "wp_e5" and a.is_capture and a.target == Position.from_algebraic("d6")
+	)
+	assert _recapture_probability(eng_self, ep_self, Color.BLACK) == 0.0
+
+
+def test_simple_minimax_opening_book_does_not_sleep_and_reports_honest_determinism() -> None:
+	# 1) Opening book must never sleep on the calling thread.
+	start_engine = QuantumChessEngine(seed=1)
+	start_actions = enumerate_legal_actions(start_engine)
+	book_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=500)
+	with unittest.mock.patch("backend.ai.simple_minimax.time.sleep") as mock_sleep:
+		book_decision = book_bot.choose_action(start_engine, start_actions)
+	mock_sleep.assert_not_called()
+	assert book_decision.diagnostics.get("search_mode") == "opening_book"
+	assert book_decision.diagnostics.get("deterministic") is True
+
+	# Small non-book position for search-limit tests.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "d2", piece_id="wp", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "h8", piece_id="br", has_moved=True)
+	board.move_number = 6
+	engine = QuantumChessEngine(board, seed=3)
+	actions = enumerate_legal_actions(engine)
+
+	# 2) move_time_limit_ms=0 and None both mean unlimited (not 500 ms), even if clock advances > 1s.
+	for limit in (0, None):
+		tick = {"t": 0.0}
+
+		def advancing_clock() -> float:
+			tick["t"] += 2.0
+			return tick["t"]
+
+		unlimited_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=3, move_time_limit_ms=limit)
+		with unittest.mock.patch("backend.ai.simple_minimax.time.perf_counter", side_effect=advancing_clock):
+			decision = unlimited_bot.choose_action(engine, actions)
+		assert decision.diagnostics.get("budget_ms") is None
+		assert decision.diagnostics.get("timeout_triggered") is False
+		assert decision.diagnostics.get("deterministic") is True
+
+	# 3) Explicit deadline_at_monotonic still applies when max_move_time_ms is None,
+	#    and cutting search short reports deterministic=False (both fallback and partial search).
+	deadline_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=3, move_time_limit_ms=None)
+	fb_decision = deadline_bot.choose_action(
+		engine,
+		actions,
+		deadline_at_monotonic=time.perf_counter(),
+	)
+	assert fb_decision.diagnostics.get("timeout_triggered") is True
+	assert fb_decision.diagnostics.get("deterministic") is False
+
+	# Trigger timeout right after the first root finishes so the normal return path fires.
+	partial_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=3, move_time_limit_ms=500)
+	orig_sim = partial_bot._simulate_outcomes
+	sim_calls = {"n": 0}
+	clock_state = {"expired": False}
+
+	def counting_sim(eng, act):
+		res = orig_sim(eng, act)
+		sim_calls["n"] += 1
+		# After root #1 and all its replies finish (<= 25 calls), expire the clock.
+		if sim_calls["n"] >= 30:
+			clock_state["expired"] = True
+		return res
+
+	def partial_clock() -> float:
+		return 10.0 if clock_state["expired"] else 0.0
+
+	with (
+		unittest.mock.patch.object(partial_bot, "_simulate_outcomes", side_effect=counting_sim),
+		unittest.mock.patch("backend.ai.simple_minimax.time.perf_counter", side_effect=partial_clock),
+	):
+		partial_decision = partial_bot.choose_action(engine, actions)
+	assert partial_decision.diagnostics.get("used_fallback") is False
+	assert partial_decision.diagnostics.get("root_evaluated", 0) >= 1
+	assert partial_decision.diagnostics.get("timeout_triggered") is True
+	assert partial_decision.diagnostics.get("deterministic") is False
+
+
+def test_public_bots_same_seed_no_limit_match_move_for_move() -> None:
+	def _compact_position() -> QuantumBoard:
+		board = _empty_board()
+		_add_piece(board, PieceType.KING, Color.WHITE, "a1", piece_id="wk", has_moved=True)
+		_add_piece(board, PieceType.PAWN, Color.WHITE, "a2", piece_id="wp_a2", has_moved=True)
+		_add_piece(board, PieceType.PAWN, Color.WHITE, "b2", piece_id="wp_b2", has_moved=True)
+		_add_piece(board, PieceType.PAWN, Color.WHITE, "e4", piece_id="wp_e4", has_moved=True)
+		_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+		_add_piece(board, PieceType.PAWN, Color.BLACK, "g7", piece_id="bp_g7", has_moved=True)
+		_add_piece(board, PieceType.PAWN, Color.BLACK, "h7", piece_id="bp_h7", has_moved=True)
+		_add_piece(board, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+		board.move_number = 6
+		return board
+
+	for bot_key in automated_controller_keys():
+		config = MatchConfig(
+			white_controller_key=bot_key,
+			black_controller_key=bot_key,
+			seed=42,
+			max_full_moves=7,  # starts at move_number=6 -> runs 4 plies (2 full moves)
+			move_time_limit_ms=0,
+		)
+		first = SimulationRunner(
+			config,
+			engine=QuantumChessEngine(board=_compact_position(), sampler=RandomBernoulliSampler(seed=42)),
+		).run()
+		second = SimulationRunner(
+			config,
+			engine=QuantumChessEngine(board=_compact_position(), sampler=RandomBernoulliSampler(seed=42)),
+		).run()
+
+		assert len(first.action_records) >= 4
+		assert [r.action for r in first.action_records] == [r.action for r in second.action_records]
+		assert [r.notation for r in first.action_records] == [r.notation for r in second.action_records]
+		assert [r.chosen_score for r in first.action_records] == [r.chosen_score for r in second.action_records]
+		assert first.final_board_state == second.final_board_state
+
+
+def test_setup_screen_removes_off_move_time_limit_and_defaults_to_250ms() -> None:
+	os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+	os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+	import pygame
+
+	from frontend.pygame_app import AppSettings, GameSetupScreen
+
+	pygame.init()
+	setup = GameSetupScreen(pygame.display.set_mode((1280, 720)), AppSettings())
+	assert None not in setup.move_time_limit_options
+	assert setup.move_time_limit_options[setup.move_time_limit_index] == 250
+	assert setup._build_match_config().move_time_limit_ms == 250
+	assert setup.move_time_limit_button.text == "Move Limit: 250 ms"
+	for idx in range(len(setup.move_time_limit_options)):
+		setup.move_time_limit_index = idx
+		setup._refresh_labels()
+		assert setup.move_time_limit_options[idx] is not None
+		assert "Off" not in setup.move_time_limit_button.text
+
+
 def test_mcts_v1_prefers_promotion() -> None:
 	board = _empty_board()
 	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
@@ -1534,6 +2425,24 @@ def run_all_tests():
 	test_simple_minimax_uses_expected_value_for_low_probability_capture()
 	test_simple_minimax_decision_debug_has_required_fields()
 	test_simple_minimax_timeout_fallback_prioritizes_capture()
+	test_simple_minimax_branch_limits_preserve_splits_and_prune_stale_rules()
+	test_simple_minimax_takes_free_queen_instead_of_unscored_split()
+	test_simple_minimax_zero_score_fallback_uses_tactical_safety()
+	test_simple_minimax_zero_root_fallback_uses_static_scores()
+	test_simple_minimax_final_split_override_does_not_restore_tactically_rejected_split()
+	test_simple_minimax_final_split_override_preserves_capture()
+	test_simple_minimax_final_split_override_respects_king_in_danger()
+	test_simple_minimax_final_split_override_margin_blocks_piece_loss()
+	test_simple_minimax_final_split_override_ignores_unscored_splits()
+	test_simple_minimax_final_split_override_uses_max_with_minimax_best_score()
+	test_simple_minimax_zero_root_fallback_runs_tactical_override()
+	test_simple_minimax_prefers_higher_probability_king_capture()
+	test_simple_minimax_recapture_geometry_and_bad_trade_filter()
+	test_simple_minimax_recapture_probability_ignores_attacker_path()
+	test_simple_minimax_recapture_probability_en_passant()
+	test_simple_minimax_opening_book_does_not_sleep_and_reports_honest_determinism()
+	test_public_bots_same_seed_no_limit_match_move_for_move()
+	test_setup_screen_removes_off_move_time_limit_and_defaults_to_250ms()
 	test_mcts_v1_prefers_promotion()
 	test_hybrid_v1_prefers_promotion()
 	test_bot_type_error_surfaces_after_one_call()

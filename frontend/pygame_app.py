@@ -745,11 +745,11 @@ class GameSetupScreen:
 
 		self.controller_options = list(CONTROLLER_ORDER)
 		self.delay_options = [0, 250, 800]
-		self.move_time_limit_options: list[Optional[int]] = [None, 120, 250, 500, 900, 1500]
+		self.move_time_limit_options: list[int] = [120, 250, 500, 900, 1500]
 		self.white_index = 0
 		self.black_index = 1 if len(self.controller_options) > 1 else 0
 		self.delay_index = 0
-		self.move_time_limit_index = 2
+		self.move_time_limit_index = 1
 		self.seed_mode = "auto"
 		self.seed_text = ""
 		self.seed_input_active = False
@@ -771,7 +771,7 @@ class GameSetupScreen:
 
 	def _refresh_labels(self) -> None:
 		move_time_limit = self.move_time_limit_options[self.move_time_limit_index]
-		move_time_label = "Off" if move_time_limit is None else f"{move_time_limit} ms"
+		move_time_label = f"{move_time_limit} ms"
 		self.white_button.text = f"White: {controller_label(self.controller_options[self.white_index])}"
 		self.black_button.text = f"Black: {controller_label(self.controller_options[self.black_index])}"
 		self.seed_mode_button.text = f"Seed Mode: {self.seed_mode.capitalize()}"

@@ -13,7 +13,7 @@ from backend.ai.models import ActionKind, AgentIdentity, BotAction, BotDecision,
 from backend.ai.outcomes import _BranchNeeded, _PrefixOutcomeSampler, exact_action_outcomes
 from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
-from backend.quantum.geometry import squares_between
+from backend.quantum.geometry import is_sliding_piece, is_valid_geometry, squares_between
 from backend.quantum.models import QuantumPiece
 from backend.state import PieceType, Position
 
@@ -96,9 +96,9 @@ class _GreedySampler:
         return probability >= 0.5
 
 
-def _total_branch_count(board: QuantumBoard) -> int:
+def _extra_branch_count(board: QuantumBoard) -> int:
     return sum(
-        len(piece.branches)
+        len(piece.branches) - 1
         for piece in board.pieces.values()
         if not piece.is_eliminated()
     )
@@ -155,18 +155,20 @@ def _next_global_prune_candidate(
 
 
 def enforce_branch_limits(engine: QuantumChessEngine) -> None:
-    """Enforce strict branch caps by pruning least-probable branches."""
+    """Enforce strict branch caps by pruning least-probable extra branches."""
     board = engine.board
 
     _prune_piece_branch_limit(board)
 
-    while _total_branch_count(board) > MAX_TOTAL_BRANCHES:
+    while _extra_branch_count(board) > MAX_TOTAL_BRANCHES:
         candidate = _next_global_prune_candidate(board)
         if candidate is None:
             break
         piece, square = candidate
         piece.remove_square(square)
         _renormalize_piece(piece)
+
+    engine.entanglement.prune_stale_rules()
 
 
 def _filter_actions_for_minimax(
@@ -382,7 +384,82 @@ def _select_candidate_actions(
             f" total={len(selected_regular) + len(selected_split) + len(selected_merge)}"
         )
 
+    # Interleave the top split early (after up to 3 captures) so at least one
+    # split gets scored even when the time budget cuts the root loop short.
+    if selected_split and selected_regular:
+        capture_count = sum(1 for a in selected_regular if a.is_capture)
+        insert_at = min(len(selected_regular), max(1, min(capture_count, 3)))
+        return (
+            selected_regular[:insert_at]
+            + selected_split[:1]
+            + selected_regular[insert_at:]
+            + selected_split[1:]
+            + selected_merge
+        )
+
     return selected_regular + selected_split + selected_merge
+
+
+def _build_static_fallback_scores(
+    engine: QuantumChessEngine,
+    candidate_actions: list[BotAction],
+    legal_actions: list[BotAction],
+    color: Color,
+    opp_legal_now: list[BotAction],
+) -> dict[BotAction, float]:
+    """Fast static scores for zero-root timeout fallback into _tactical_override."""
+    opp = opponent_color(color)
+    mobility_by_piece: dict[str, int] = {}
+    for opp_action in opp_legal_now:
+        mobility_by_piece[opp_action.piece_id] = (
+            mobility_by_piece.get(opp_action.piece_id, 0) + 1
+        )
+    own_king_square = _likely_king_square(engine.board, color)
+    promo_row = 0 if color == Color.WHITE else 7
+
+    actions_to_score = list(candidate_actions)
+    seen = set(actions_to_score)
+    for action in legal_actions:
+        if action in seen:
+            continue
+        piece = engine.board.get_piece(action.piece_id)
+        if piece is not None and piece.piece_type == PieceType.KING:
+            actions_to_score.append(action)
+            seen.add(action)
+
+    scores: dict[BotAction, float] = {}
+    for action in actions_to_score:
+        if action.action_kind == ActionKind.REGULAR:
+            score = _action_ordering_score(
+                engine,
+                action,
+                mobility_by_piece=mobility_by_piece,
+                own_king_square=own_king_square,
+            )
+            if action.is_capture:
+                cap_sq = _capture_square(engine, action)
+                victim_val = max(
+                    (
+                        PIECE_VALUES.get(p.piece_type, 0.0) * prob
+                        for p, prob in engine.board.pieces_at(cap_sq)
+                        if p.color == opp and prob > _PROB_EPS
+                    ),
+                    default=0.0,
+                )
+                score += 10.0 * victim_val
+            piece = engine.board.get_piece(action.piece_id)
+            if (
+                piece is not None
+                and piece.piece_type == PieceType.PAWN
+                and action.target.row == promo_row
+            ):
+                score += 10.0 * (
+                    PIECE_VALUES[PieceType.QUEEN] - PIECE_VALUES[PieceType.PAWN]
+                )
+        else:
+            score = _fallback_center_score(action.target)
+        scores[action] = score
+    return scores
 
 
 def _is_bad_trade_capture(
@@ -501,6 +578,146 @@ def _parse_opening_move_str(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _path_clear_probability(
+    board: QuantumBoard,
+    source: Position,
+    target: Position,
+    *,
+    ignore_piece_ids: frozenset[str] = frozenset(),
+    ignore_squares: frozenset[Position] = frozenset(),
+) -> float:
+    """Return probability that every intermediate square on a sliding path is clear."""
+    totals_by_piece: dict[str, float] = {}
+    for square in squares_between(source, target):
+        if square in ignore_squares:
+            continue
+        for blocker, prob in board.pieces_at(square):
+            if blocker.piece_id in ignore_piece_ids or prob <= _PROB_EPS:
+                continue
+            total_q = totals_by_piece.get(blocker.piece_id, 0.0) + prob
+            if total_q >= 1.0 - _PROB_EPS:
+                return 0.0
+            totals_by_piece[blocker.piece_id] = total_q
+
+    clear_prob = 1.0
+    for total_q in totals_by_piece.values():
+        clear_prob *= max(0.0, 1.0 - total_q)
+    return clear_prob
+
+
+def _king_capture_success_probability(
+    engine: QuantumChessEngine,
+    action: BotAction,
+    opp: Color,
+) -> float:
+    """Return attacker_prob * clear_path_prob * king_prob for a king capture."""
+    if not action.is_capture:
+        return 0.0
+    attacker = engine.board.get_piece(action.piece_id)
+    if attacker is None:
+        return 0.0
+    attacker_prob = attacker.probability_at(action.source)
+    if attacker_prob <= _PROB_EPS:
+        return 0.0
+    cap_sq = _capture_square(engine, action)
+    king_entries = [
+        (p, prob)
+        for p, prob in engine.board.pieces_at(cap_sq)
+        if p.piece_type == PieceType.KING and p.color == opp and prob > _PROB_EPS
+    ]
+    if not king_entries:
+        return 0.0
+    king_piece, king_prob = max(king_entries, key=lambda item: (item[1], item[0].piece_id))
+    clear_prob = 1.0
+    if is_sliding_piece(attacker.piece_type):
+        clear_prob = _path_clear_probability(
+            engine.board,
+            action.source,
+            cap_sq,
+            ignore_piece_ids=frozenset({attacker.piece_id, king_piece.piece_id}),
+        )
+    return attacker_prob * clear_prob * king_prob
+
+
+def _recapture_probability(
+    engine: QuantumChessEngine,
+    action: BotAction,
+    opp: Color,
+) -> float:
+    """Largest single-piece probability that `opp` can recapture on `action.target`."""
+    board = engine.board
+    attacker = board.get_piece(action.piece_id)
+    if attacker is None:
+        return 0.0
+
+    target = action.target
+    en_passant = board.en_passant
+    if (
+        en_passant.target_square == target
+        and en_passant.capture_square is not None
+        and en_passant.pawn_piece_id is not None
+    ):
+        captured_id: Optional[str] = en_passant.pawn_piece_id
+    else:
+        captured_id = engine.preferred_defender_id(attacker.color, target)
+
+    # A succeeding sliding capture observes every square on its path empty.
+    attacker_path: frozenset[Position] = (
+        frozenset(squares_between(action.source, target))
+        if is_sliding_piece(attacker.piece_type)
+        else frozenset()
+    )
+
+    base_ignore_ids = {action.piece_id}
+    if captured_id is not None:
+        base_ignore_ids.add(captured_id)
+
+    best_prob = 0.0
+    with board.occupancy_index():
+        for piece in board.pieces.values():
+            if piece.color != opp or piece.is_eliminated():
+                continue
+            if piece.piece_id == captured_id:
+                continue
+
+            eliminated_on_path = 0.0
+            if attacker_path:
+                eliminated_on_path = sum(
+                    p for sq, p in piece.branches.items() if sq in attacker_path
+                )
+                if 1.0 - eliminated_on_path <= _PROB_EPS:
+                    continue
+
+            scale = 1.0 / (1.0 - eliminated_on_path) if eliminated_on_path > _PROB_EPS else 1.0
+            sliding = is_sliding_piece(piece.piece_type)
+            ignore_ids = frozenset(base_ignore_ids | {piece.piece_id})
+
+            for sq, raw_prob in piece.branches.items():
+                if raw_prob <= _PROB_EPS or sq in attacker_path:
+                    continue
+                branch_prob = min(1.0, raw_prob * scale)
+                if branch_prob <= best_prob:
+                    continue
+                if not is_valid_geometry(piece, sq, target, capture=True):
+                    continue
+                if sliding:
+                    clear_prob = _path_clear_probability(
+                        board,
+                        sq,
+                        target,
+                        ignore_piece_ids=ignore_ids,
+                        ignore_squares=attacker_path,
+                    )
+                    prob = branch_prob * clear_prob
+                else:
+                    prob = branch_prob
+                if prob > best_prob:
+                    best_prob = prob
+                    if best_prob >= 1.0 - _PROB_EPS:
+                        return 1.0
+    return best_prob
+
+
 def _tactical_override(
     engine: QuantumChessEngine,
     action_worst_scores: dict[BotAction, float],
@@ -518,22 +735,14 @@ def _tactical_override(
     Priority 3 — No hanging pieces.
     Priority 4 — Minimax fallback.
 
-    Anti-blunder: captures where attacker_value > victim_value AND the
-    target square is defended are excluded as a hard filter (no exceptions).
+    Anti-blunder: captures where attacker_value > victim_value AND recapture
+    probability is at least 50% are excluded as a hard filter.
     """
     opp = opponent_color(color)
 
     # Is our king already under threat in the current position?
     king_threatened_now = (
         king_threat_from_actions(engine, opp_legal_now, defender_color=color) > 0.0
-    )
-
-    # ── Fast defense check ────────────────────────────────────────────────
-    # Pre-compute all squares that the opponent currently controls (any
-    # regular action with that target).  Used by the anti-blunder filter
-    # without requiring additional engine queries.
-    _opp_controlled: frozenset[object] = frozenset(
-        a.target for a in opp_legal_now if a.action_kind == ActionKind.REGULAR
     )
 
     def _is_bad_trade(action: BotAction) -> bool:
@@ -553,39 +762,39 @@ def _tactical_override(
         )
         if attacker_val <= victim_val:
             return False  # equal-or-favorable trade — allow
-        return cap_sq in _opp_controlled  # target defended by opponent → bad trade
+        return _recapture_probability(engine, action, opp) >= 0.5
 
     # ── Priority 0: Opponent king capture (ALL legal_actions) ────────────
-    # Scans every legal move, not just the minimax-scored subset, so a
-    # king-capture that was pruned or ranked low is never missed.
+    # Scans every legal move, ordered by capture success probability so a
+    # higher-probability king capture always beats a speculative one.
     _all_candidates: list[BotAction] = (
         legal_actions if legal_actions is not None else list(action_worst_scores.keys())
     )
-    for _kc in _all_candidates:
-        if not _kc.is_capture:
-            continue
-        _kc_sq = _capture_square(engine, _kc)
-        if not any(
-            p.piece_type == PieceType.KING and p.color == opp and prob > _PROB_EPS
-            for p, prob in engine.board.pieces_at(_kc_sq)
-        ):
-            continue
+    with engine.board.occupancy_index():
+        _king_captures = [
+            (prob, _kc)
+            for _kc in _all_candidates
+            if (prob := _king_capture_success_probability(engine, _kc, opp)) > _PROB_EPS
+        ]
+    _king_captures.sort(key=lambda item: (-item[0], item[1].short_label()))
+    for _kc_prob, _kc in _king_captures:
         _kc_probe = engine.clone_for_simulation(_GreedySampler())
         _kc_out = apply_action(_kc_probe, _kc)
         if not _kc_out.success:
             continue
         _kc_opp = enumerate_legal_actions(_kc_probe, color=opp)
         if not king_threat_from_actions(_kc_probe, _kc_opp, defender_color=color) > 0.0:
-            print(f"[TACTICAL] opponent king captured: {_kc.short_label()}")
+            print(f"[TACTICAL] opponent king captured: {_kc.short_label()} (p={_kc_prob:.2f})")
             return _kc
 
     # ── Anti-blunder pre-filter ───────────────────────────────────────────
     # Hard-exclude bad trades from ALL candidates before building the probe
     # list.  If the current minimax best is itself a bad trade, replace it
     # with the best non-bad-trade alternative that was scored.
-    _bad_trades: frozenset[BotAction] = frozenset(
-        a for a in _all_candidates if _is_bad_trade(a)
-    )
+    with engine.board.occupancy_index():
+        _bad_trades: frozenset[BotAction] = frozenset(
+            a for a in _all_candidates if _is_bad_trade(a)
+        )
     if current_best in _bad_trades:
         _safe_scored = [
             (a, s) for a, s in action_worst_scores.items() if a not in _bad_trades
@@ -869,18 +1078,6 @@ class SplitMindBotController:
             _book_move_str = _opening[_ply_index]
             _book_action = _parse_opening_move_str(_book_move_str, list(legal_actions))
             if _book_action is not None:
-                # Respect the move-time budget so opening moves are
-                # indistinguishable in timing from minimax decisions.
-                _bk_budget_ms = (
-                    self.max_move_time_ms
-                    if self.max_move_time_ms is not None and self.max_move_time_ms > 0
-                    else DEFAULT_MOVE_TIME_LIMIT_MS
-                )
-                _bk_target_s = _bk_budget_ms * 0.4 / 1000.0
-                _bk_elapsed  = time.perf_counter() - start
-                if _bk_elapsed < _bk_target_s:
-                    time.sleep(_bk_target_s - _bk_elapsed)
-
                 print(f"[OPENING] {_book_move_str}  (opening {self._selected_opening_index + 1}, ply {_ply_index})")
                 return BotDecision(
                     action=_book_action,
@@ -889,6 +1086,7 @@ class SplitMindBotController:
                     decision_time_ms=(time.perf_counter() - start) * 1000.0,
                     diagnostics={
                         "search_mode": "opening_book",
+                        "deterministic": True,
                         "opening_index": self._selected_opening_index,
                         "ply_index": _ply_index,
                         "move_str": _book_move_str,
@@ -905,18 +1103,29 @@ class SplitMindBotController:
         configured_budget_ms = (
             self.max_move_time_ms
             if self.max_move_time_ms is not None and self.max_move_time_ms > 0
-            else DEFAULT_MOVE_TIME_LIMIT_MS
+            else None
         )
-        hard_deadline = start + (configured_budget_ms / 1000.0)
+        hard_deadline: Optional[float] = (
+            start + (configured_budget_ms / 1000.0)
+            if configured_budget_ms is not None
+            else None
+        )
         if effective_deadline is not None:
-            hard_deadline = min(hard_deadline, effective_deadline)
-        budget_window_s = max(0.0, hard_deadline - start)
-        soft_deadline = start + (budget_window_s * SOFT_TIMEOUT_FRACTION)
+            hard_deadline = (
+                effective_deadline
+                if hard_deadline is None
+                else min(hard_deadline, effective_deadline)
+            )
+        soft_deadline: Optional[float] = (
+            start + (max(0.0, hard_deadline - start) * SOFT_TIMEOUT_FRACTION)
+            if hard_deadline is not None
+            else None
+        )
         timeout_triggered = False
 
         def _should_stop_for_timeout() -> bool:
             nonlocal timeout_triggered
-            if time.perf_counter() < soft_deadline:
+            if soft_deadline is None or time.perf_counter() < soft_deadline:
                 return False
             if not timeout_triggered:
                 timeout_triggered = True
@@ -950,6 +1159,7 @@ class SplitMindBotController:
                     "classical_mode": CLASSICAL_MODE,
                     "eval_function": "evaluate_classical",
                     "depth": FIXED_SEARCH_DEPTH,
+                    "deterministic": not timeout_triggered,
                     "fallback": "no_regular_actions",
                     "used_fallback": True,
                     "timeout_triggered": timeout_triggered,
@@ -1080,22 +1290,27 @@ class SplitMindBotController:
                 best_action = action
 
         if root_evaluated == 0:
-            fallback_action = _select_fallback_action(candidate_actions)
-
-            # Apply quantum override even in fallback (no score data available,
-            # so no gap guard — just pick the best split by short_label for determinism).
-            # Exception: never replace a capture fallback with a split; captures in
-            # timeout situations are tactical priorities (_select_fallback_action prefers them).
-            _fb_splits = [a for a in legal_actions if a.action_kind == ActionKind.SPLIT]
-            if _fb_splits and not fallback_action.is_capture:
-                _fb_q_count    = count_quantum_pieces(engine, self.color)
-                _fb_q_force    = (_fb_q_count == 0)
-                _fb_q_periodic = (engine.board.move_number % 3 == 0)
-                if _fb_q_force or _fb_q_periodic:
-                    _fb_best = max(_fb_splits, key=lambda a: a.short_label())
-                    _fb_tag  = "FORCE" if _fb_q_force else "PERIODIC"
-                    print(f"[QUANTUM {_fb_tag}] fallback, move {engine.board.move_number}: {_fb_best.short_label()}")
-                    fallback_action = _fb_best
+            _fb_opp_legal = enumerate_legal_actions(engine, color=opponent)
+            _fb_scores = _build_static_fallback_scores(
+                engine,
+                candidate_actions,
+                list(legal_actions),
+                self.color,
+                _fb_opp_legal,
+            )
+            fallback_action = (
+                max(_fb_scores, key=lambda a: (_fb_scores[a], a.short_label()))
+                if _fb_scores
+                else candidate_actions[0]
+            )
+            fallback_action = _tactical_override(
+                engine,
+                _fb_scores,
+                self.color,
+                fallback_action,
+                _fb_opp_legal,
+                legal_actions=list(legal_actions),
+            )
 
             print("Fallback move used")
             if _RUNTIME_DEBUG:
@@ -1119,6 +1334,7 @@ class SplitMindBotController:
                     "classical_mode": CLASSICAL_MODE,
                     "eval_function": "evaluate_classical",
                     "depth": FIXED_SEARCH_DEPTH,
+                    "deterministic": not timeout_triggered,
                     "used_fallback": True,
                     "timeout_triggered": timeout_triggered,
                     "budget_ms": configured_budget_ms,
@@ -1159,46 +1375,42 @@ class SplitMindBotController:
             print(f"[KING SAFETY] move {engine.board.move_number}: {best_action.short_label()}")
 
         # 3. Tactical hard filter: opponent king capture, hanging pieces, king splits
+        _pre_tactical_best = best_action
         best_action = _tactical_override(
             engine, action_worst_scores, self.color, best_action, _opp_legal_for_safety,
             legal_actions=list(legal_actions),
         )
         best_score = action_worst_scores.get(best_action, best_score)
+        _tactical_rejected = (
+            _pre_tactical_best if best_action != _pre_tactical_best else None
+        )
 
         # ── FINAL QUANTUM OVERRIDE ────────────────────────────────────────────
-        # Placed LAST so it cannot be overridden by anything except king safety.
-        # Uses ALL legal split moves (no safety filter).
-        #
-        # FORCE:    0 own pieces in superposition → must split immediately.
-        # PERIODIC: move_number % 3 == 0          → must split.
-        # PREFER:   best split within 5.0 of best → prefer split (soft rule).
-        #
-        # Guard: FORCE and PERIODIC are suppressed when the best split is more
-        # than _SPLIT_FORCE_MARGIN below the minimax best.  This prevents
-        # overriding clearly winning moves (promotion, king capture) for a split
-        # that gains almost nothing.  Typical gap in normal positions is ≤ 10;
-        # a promotion or winning capture scores ≥ 50, so it is never overridden.
-        _SPLIT_FORCE_MARGIN = 50.0   # raised from 30 so knight advantage (=30) doesn't suppress periodic
+        # Only consider splits that were actually scored in action_worst_scores,
+        # and never override when the king is in danger or when the chosen move
+        # is a capture (including captures selected by _tactical_override).
+        # Margin stays just below one pawn (10.0) minus quantum bonus (0.3).
+        _SPLIT_FORCE_MARGIN = 9.0
 
-        if not _king_in_danger:
+        if not _king_in_danger and not best_action.is_capture:
             _q_count  = count_quantum_pieces(engine, self.color)
-            _q_splits = [a for a in legal_actions if a.action_kind == ActionKind.SPLIT]
+            _q_splits = [
+                a for a in action_worst_scores
+                if a.action_kind == ActionKind.SPLIT and a != _tactical_rejected
+            ]
 
             if _q_splits:
                 _q_best = max(
                     _q_splits,
-                    key=lambda a: (action_worst_scores.get(a, 0.0), a.short_label()),
+                    key=lambda a: (action_worst_scores[a], a.short_label()),
                 )
-                # Use 0.0 for unevaluated splits (minimax didn't reach them due to
-                # timeout or candidate cap).  This means the gap equals minimax_best
-                # when the split was never scored — small in normal positions (≤ 20)
-                # so FORCE/PERIODIC fire, large for winning moves (≥ 50) so they don't.
-                _q_best_score = action_worst_scores.get(_q_best, 0.0)
-                _q_gap        = _minimax_best_score - _q_best_score  # 0 = split is as good as best
+                _q_best_score = action_worst_scores[_q_best]
+                _ref_best     = max(_minimax_best_score, best_score)
+                _q_gap        = _ref_best - _q_best_score
 
                 _q_force    = (_q_count == 0) and (_q_gap <= _SPLIT_FORCE_MARGIN)
                 _q_periodic = (engine.board.move_number % 3 == 0) and (_q_gap <= _SPLIT_FORCE_MARGIN)
-                _q_prefer   = (_q_best_score >= _minimax_best_score - 5.0)
+                _q_prefer   = (_q_best_score >= _ref_best - 5.0)
 
                 if _q_force:
                     print(f"[QUANTUM FORCE] 0 pieces in superposition, move {engine.board.move_number}: {_q_best.short_label()}")
@@ -1239,7 +1451,7 @@ class SplitMindBotController:
                 "classical_mode": CLASSICAL_MODE,
                 "eval_function": "evaluate_classical",
                 "depth": FIXED_SEARCH_DEPTH,
-                "deterministic": True,
+                "deterministic": not timeout_triggered,
                 "expected_value": True,
                 "symmetric_expectiminimax": True,
                 "move_ordering": True,
@@ -1301,7 +1513,7 @@ class SplitMindBotController:
             if timeout_triggered and _fallback_center_score(action.target) > 0.0:
                 return ["fallback used due to timeout, prioritized center control"]
             if timeout_triggered:
-                return ["fallback used due to timeout, selected first legal action"]
+                return ["fallback used due to timeout, selected highest-scored static fallback"]
             return ["fallback used because no evaluated minimax move was available"]
 
         reasons: list[str] = []
