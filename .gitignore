@@ -34,6 +34,9 @@ obi-agentic-workflow/
 !/agentflow/**/*.md
 !/docs/**/*.md
 
+# Player settings written by the app.
+/data/settings.json
+
 # Local workflow demos, worktrees, and runtime artifacts.
 .local/
 .agentflow-run/
