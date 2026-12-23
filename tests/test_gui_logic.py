@@ -288,3 +288,146 @@ def test_app_loads_the_settings_and_saves_a_change(make_display, monkeypatch, tm
 	pygame_app.run_pygame_app()
 
 	assert pygame_app.AppSettings.load(path).sound_enabled is True
+
+
+# --- frames (W3.5) ---
+from backend.state import Color, Position
+from frontend.pygame_app import AppSettings, QuantumGameScreen, draw_panel
+
+
+def _sq(name: str) -> Position:
+    return Position(8 - int(name[1]), ord(name[0]) - ord("a"))
+
+
+def _squares(names: str) -> set:
+    return {_sq(name) for name in names.split()}
+
+
+WHITE_START_SOURCES = _squares("a2 b2 c2 d2 e2 f2 g2 h2 b1 g1")
+BLACK_START_SOURCES = _squares("a7 b7 c7 d7 e7 f7 g7 h7 b8 g8")
+
+
+@pytest.fixture
+def quantum_screen(make_display):
+    make_display()
+    return QuantumGameScreen(pygame.display.get_surface(), AppSettings(sound_enabled=False))
+
+
+def _hints(screen) -> set:
+    screen.draw()
+    return screen._hint_source_squares()
+
+
+def _press(screen, key: int) -> None:
+    screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=key, mod=0, unicode="")])
+
+
+def _apply(screen, source: str, *targets: str) -> None:
+    """Play a regular move (one target) or a split (two targets) straight on the engine."""
+    engine = screen.engine
+    piece_id = engine.preferred_piece_on_square(_sq(source), color=engine.board.turn).piece_id
+    action = engine.apply_regular_action if len(targets) == 1 else engine.split_move
+    outcome = action(piece_id, _sq(source), *map(_sq, targets))
+    assert outcome.success, outcome.message
+
+
+def test_panel_surfaces_are_built_once_per_size_and_colour(make_display, monkeypatch):
+    screen = make_display()
+    rows = []
+    real_line = pygame.draw.line
+    monkeypatch.setattr(pygame.draw, "line", lambda *args: rows.append(args) or real_line(*args))
+    rect = pygame.Rect(10, 10, 301, 203)  # a size no other test draws, so the cache starts cold
+
+    draw_panel(screen, rect, fill_color=[10, 20, 30])
+    assert len(rows) == rect.height
+    draw_panel(screen, rect.move(5, 5), fill_color=(10, 20, 30), border_color=(1, 2, 3))
+    assert len(rows) == rect.height
+    draw_panel(screen, rect, fill_color=(11, 20, 30))
+    assert len(rows) == 2 * rect.height
+
+
+def test_move_hints_are_computed_once_while_nothing_changes(quantum_screen, monkeypatch):
+    calls = []
+    real = quantum_screen.engine.legal_regular_targets
+    monkeypatch.setattr(
+        quantum_screen.engine, "legal_regular_targets", lambda *args: calls.append(args) or real(*args)
+    )
+
+    quantum_screen.draw()
+    first_frame = len(calls)
+    quantum_screen.draw()
+
+    assert first_frame > 0
+    assert len(calls) == first_frame
+
+
+def test_move_hints_refresh_after_a_move_an_undo_and_a_new_match(quantum_screen):
+    assert _hints(quantum_screen) == WHITE_START_SOURCES
+
+    quantum_screen._handle_board_click(_sq("e2"))
+    quantum_screen._handle_board_click(_sq("e4"))
+    assert _hints(quantum_screen) == BLACK_START_SOURCES
+
+    _press(quantum_screen, pygame.K_u)
+    assert _hints(quantum_screen) == WHITE_START_SOURCES
+
+    # Undo and a different reply before the next frame: same move count, other position.
+    _apply(quantum_screen, "e2", "e4")
+    _apply(quantum_screen, "e7", "e5")
+    assert _sq("e4") not in _hints(quantum_screen)
+    _press(quantum_screen, pygame.K_u)
+    _apply(quantum_screen, "d7", "d5")
+    assert _sq("e4") in _hints(quantum_screen)
+
+    new_match = QuantumGameScreen(quantum_screen.screen, quantum_screen.settings)
+    assert _hints(new_match) == WHITE_START_SOURCES
+
+
+def test_move_hints_refresh_after_a_mode_change(quantum_screen):
+    _apply(quantum_screen, "b1", "a3", "c3")
+    _apply(quantum_screen, "d7", "d5")
+    assert _sq("e2") in _hints(quantum_screen)
+
+    _press(quantum_screen, pygame.K_3)
+    assert _hints(quantum_screen) == _squares("a3 c3")
+
+    _press(quantum_screen, pygame.K_1)
+    assert _sq("e2") in _hints(quantum_screen)
+
+
+def test_move_hints_refresh_after_an_observation_collapses_a_piece(quantum_screen):
+    _apply(quantum_screen, "b1", "a3", "c3")
+    _apply(quantum_screen, "d7", "d5")
+    _apply(quantum_screen, "h2", "h3")
+    _apply(quantum_screen, "d5", "d4")
+    _press(quantum_screen, pygame.K_3)
+    assert _hints(quantum_screen) == _squares("a3 c3")
+
+    # Certain branches are observed present, the half-probability knight on c3 absent.
+    quantum_screen.engine.sampler.bernoulli = lambda probability: probability >= 1.0
+    _apply(quantum_screen, "h3", "h4")
+    _apply(quantum_screen, "d4", "c3")
+
+    assert _hints(quantum_screen) == set()
+
+
+def test_move_hints_follow_pause_replay_bot_turn_and_game_over(quantum_screen, monkeypatch):
+    _apply(quantum_screen, "e2", "e4")
+    _apply(quantum_screen, "e7", "e5")
+    live = _hints(quantum_screen)
+    assert live
+
+    _press(quantum_screen, pygame.K_p)
+    assert _hints(quantum_screen) == set()
+    _press(quantum_screen, pygame.K_LEFT)
+    assert _hints(quantum_screen) == set()
+    _press(quantum_screen, pygame.K_p)
+    assert _hints(quantum_screen) == live
+
+    with monkeypatch.context() as patch:
+        patch.setattr(quantum_screen, "_active_side_is_bot", lambda: True)
+        assert _hints(quantum_screen) == set()
+    assert _hints(quantum_screen) == live
+
+    quantum_screen.engine.board.winner = Color.WHITE
+    assert _hints(quantum_screen) == set()

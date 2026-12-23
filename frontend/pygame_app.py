@@ -108,6 +108,39 @@ def draw_app_background(screen: pygame.Surface) -> None:
 	screen.blit(_build_background_surface(width, height), (0, 0))
 
 
+@lru_cache(maxsize=24)
+def _build_panel_surfaces(
+	width: int,
+	height: int,
+	fill_color: tuple[int, int, int],
+	radius: int,
+) -> tuple[pygame.Surface, pygame.Surface]:
+	"""Build a panel's cached shadow and body; callers must only blit them."""
+	shadow_surface = pygame.Surface((width + 6, height + 6), pygame.SRCALPHA)
+	pygame.draw.rect(
+		shadow_surface,
+		(0, 0, 0, 72),
+		pygame.Rect(0, 0, width + 2, height + 2),
+		border_radius=radius + 1,
+	)
+
+	panel_surface = pygame.Surface((width, height), pygame.SRCALPHA)
+	top_color = _shade_color(fill_color, 8)
+	bottom_color = _shade_color(fill_color, -6)
+	height_denom = max(1, height - 1)
+	for y in range(height):
+		color = _lerp_color(top_color, bottom_color, y / height_denom)
+		pygame.draw.line(panel_surface, color, (0, y), (width, y))
+
+	pygame.draw.rect(
+		panel_surface,
+		(255, 255, 255, 14),
+		pygame.Rect(1, 1, width - 2, max(6, height // 8)),
+		border_radius=max(4, radius - 4),
+	)
+	return shadow_surface, panel_surface
+
+
 def draw_panel(
 	screen: pygame.Surface,
 	rect: pygame.Rect,
@@ -119,29 +152,8 @@ def draw_panel(
 	if rect.width <= 0 or rect.height <= 0:
 		return
 
-	shadow_surface = pygame.Surface((rect.width + 6, rect.height + 6), pygame.SRCALPHA)
-	pygame.draw.rect(
-		shadow_surface,
-		(0, 0, 0, 72),
-		pygame.Rect(0, 0, rect.width + 2, rect.height + 2),
-		border_radius=radius + 1,
-	)
+	shadow_surface, panel_surface = _build_panel_surfaces(rect.width, rect.height, tuple(fill_color), radius)
 	screen.blit(shadow_surface, (rect.x + 2, rect.y + 3))
-
-	panel_surface = pygame.Surface((rect.width, rect.height), pygame.SRCALPHA)
-	top_color = _shade_color(fill_color, 8)
-	bottom_color = _shade_color(fill_color, -6)
-	height_denom = max(1, rect.height - 1)
-	for y in range(rect.height):
-		color = _lerp_color(top_color, bottom_color, y / height_denom)
-		pygame.draw.line(panel_surface, color, (0, y), (rect.width, y))
-
-	pygame.draw.rect(
-		panel_surface,
-		(255, 255, 255, 14),
-		pygame.Rect(1, 1, rect.width - 2, max(6, rect.height // 8)),
-		border_radius=max(4, radius - 4),
-	)
 	screen.blit(panel_surface, rect.topleft)
 	pygame.draw.rect(screen, border_color, rect, width=2, border_radius=radius)
 
@@ -3171,6 +3183,25 @@ class QuantumGameScreen:
 
 		return legal_sources
 
+	# (board, key, squares) of the last hint computation, which is too slow to repeat every frame.
+	_hint_cache = None
+
+	def _hint_source_squares(self) -> set[Position]:
+		"""Return the hint squares, recomputed only when the position or screen state changes."""
+		board = self.engine.board
+		# Every committed action logs a move; undo, replay stepping and failed actions swap the board object.
+		key = (
+			len(board.move_log),
+			self.mode,
+			self.analysis_paused,
+			self._active_side_is_bot(),
+			self._game_over(),
+		)
+		cached = self._hint_cache
+		if cached is None or cached[0] is not board or cached[1] != key:
+			cached = self._hint_cache = (board, key, self._legal_source_squares_for_mode())
+		return cached[2]
+
 	def _draw_legal_source_hints(self) -> None:
 		"""Draw subtle rounded-square hints for legal source branches only."""
 		mode_colors: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = {
@@ -3182,7 +3213,7 @@ class QuantumGameScreen:
 		padding = max(3, self.square_size // 12)
 		radius = max(8, self.square_size // 6)
 
-		for source in self._legal_source_squares_for_mode():
+		for source in self._hint_source_squares():
 			x = self.board_offset_x + source.col * self.square_size
 			y = self.board_offset_y + source.row * self.square_size
 			hint_surface = pygame.Surface((self.square_size, self.square_size), pygame.SRCALPHA)
