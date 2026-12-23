@@ -49,7 +49,7 @@ Example:
 
 ### Measurement (State Collapse)
 
-When a capture or attack occurs, the probabilistic state collapses into a single definite outcome.
+When a capture is attempted, the squares involved are observed. Each one turns out to be occupied (the piece collapses onto that square) or empty (the piece loses that branch and keeps its others).
 
 **Simulation view:**
 Uncertainty resolves when an observable event happens.
@@ -58,16 +58,16 @@ Uncertainty resolves when an observable event happens.
 
 ### Entanglement
 
-Two pieces can share a linked probabilistic state. Measuring or collapsing one piece immediately affects the other.
+Two pieces can share a linked probabilistic state. Observing one piece can immediately change the other.
 
 **Simulation view:**
-State dependency between entities, modeled using graphs.
+State dependency between entities, modeled as conditional links between branches.
 
 ---
 
 ### Interference
 
-Probabilities can reinforce or cancel each other when multiple paths lead to the same square.
+Two branches of the same piece can merge on one square, and their probabilities add up.
 
 Example:
 
@@ -80,45 +80,32 @@ Example:
 ## 🛠️ Simulation & Modeling Techniques Used
 
 * **Stochastic Simulation** – probabilistic move resolution
-* **State Space Modeling** – multiple board states
+* **State Space Modeling** – each piece holds a probability distribution over squares
 * **Probability Distributions** – piece position likelihoods
 * **Monte Carlo Methods** – random collapse events
-* **Event-Driven Simulation** – captures and attacks
-* **Graph Modeling** – entanglement relationships
+* **Event-Driven Simulation** – captures trigger observations
+* **Dependency Modeling** – entanglement links between branches
 
 ---
 
 ## 🤖 Bot & Simulation Flow (Short Code Overview)
 
-The current simulation pipeline is implemented around the quantum engine, then wrapped by controllers and a match runner:
+The simulation is built around the quantum engine, wrapped by bot controllers and a match runner:
 
 1. **Legal actions are engine-generated**
-	The AI layer asks the engine for only legal `regular`, `split`, and `merge` actions via `enumerate_legal_actions`, so bots never bypass rule checks.
+	Bots choose from `enumerate_legal_actions` (`regular`, `split` and `merge` actions checked by the engine), so they never bypass the rules.
 
-2. **Bot lineup has been upgraded**
-	- **Heuristic Bot (upgraded):** stronger board scoring based on king survival pressure, expected material, mobility, tactical opportunities (captures/promotions), and quantum branch structure.
-	- **SplitMind Bot:** depth-limited minimax (depth 2) in quantum state-space with expected-value leaf scoring and risk-aware blending against worst-case outcomes.
-	- **Random bot is deprecated/removed** from the current bot-focused workflow.
+2. **Two bots**
+	- **`heuristic_v2` (Heuristic Bot v2):** looks at its move and the opponent's reply. With a time limit it scores its moves over every possible outcome (material, centre control, danger to its king, coming promotions), then checks up to 10 replies to each of its best 12 moves, assuming the opponent picks the strongest, until time runs out. Without a limit it tries every move against every reply, with one random outcome each and a wider score (also mobility, threats and branches).
+	- **`simple_minimax_v1` (SplitMind):** opens from a small built-in book, then searches two plies over at most 20 candidate moves, weighing both the average and the worst outcome, and makes a tactical check (take the king when it can, avoid bad trades). Unless its king is in danger or it chose a capture, it then often plays a split instead, even one that scores up to about a pawn less.
 
 3. **Quantum outcomes are resolved by the engine**
-	Captures and uncertain paths are resolved probabilistically (Bernoulli sampling), with collapse and entanglement side effects handled inside the engine.
+	A capture randomly observes (Bernoulli sampling) the attacker, any pieces in the way and the defender, with collapse and entanglement side effects. A quiet sliding move past a piece in superposition splits the moving piece instead.
 
-4. **SplitMind decision pipeline (high level)**
-	The bot follows: legal action generation -> capped candidate ordering -> depth-2 search -> expected-value branch scoring -> final action selection under a move-time budget.
+4. **`SimulationRunner` runs and records matches**
+	It seeds the random generators, plays each turn, records each ply and computes per-side statistics (action mix, captures, legal actions, live branches, material and king-probability swing, decision time).
 
-5. **`SimulationRunner` executes and tracks full matches**
-	It seeds RNGs deterministically, advances turns, records each ply, and computes per-side analytics (action mix, capture stats, average legal actions, live branches, material swing, king-probability swing, decision time).
-
-6. **Match stop conditions are explicit**
-	A match ends on winner detection, no legal actions, threefold repetition, illegal action, or max full-move limit.
-
-Quick CLI batch example:
-
-```bash
-python main.py --cli simulate --white heuristic_v1 --black <splitmind_controller_key> --games 20 --seed 42
-```
-
-Use the SplitMind key currently exposed by your controller catalog/CLI choices.
+5. **A match ends** when a king is captured, or in a draw when there is no legal action, a position repeats three times or the full-move limit is reached. A bot that returns an illegal action loses.
 
 ---
 
@@ -130,12 +117,10 @@ Use the SplitMind key currently exposed by your controller catalog/CLI choices.
 
 **Libraries**
 
-* `pygame` – GUI & user interaction
-* `numpy` – probability calculations
-* `random` – stochastic events
-* `networkx` – entanglement graphs
-* `matplotlib` – probability visualization
-* `dataclasses` – clean state modeling
+* `pygame` – window, sound and user interaction
+* `cairosvg` – draws the SVG piece images
+* `pytest` – tests
+* Standard library: `sqlite3` (stored games), `random` (stochastic events), `dataclasses` (state modeling)
 
 ## Setup Instructions
 
@@ -146,6 +131,7 @@ Follow the steps below to set up **Quantum Chess** locally.
 * Python **3.10 or newer**
 * Git
 * Internet connection (for installing dependencies)
+* The **Cairo** library, which `cairosvg` needs. Linux desktops usually have it; on macOS run `brew install cairo`; on Windows `libcairo-2.dll` must be on your `PATH`.
 
 ### 1. Clone the Repository
 
@@ -172,7 +158,7 @@ python -m venv venv
 venv\Scripts\Activate.ps1
 ```
 
-### On **Windows (Command Prompt)**
+#### On **Windows (Command Prompt)**
 
 ```cmd
 python -m venv venv
@@ -205,40 +191,67 @@ python -m pip install --upgrade pip
 
 ```bash
 pip install -r requirements.txt
-pip install --upgrade pip
 ```
 
 ---
 
-### 5. Run the Project
+### 5. Play
 
 ```bash
 python main.py
 ```
 
-A Pygame window should open, launching the **Quantum Chess** simulation.
+A Pygame window opens. Choose **New Game** and pick who plays each side: a human or one of the two bots.
 
-### 6. Run Higher-Quality Bot Matches (Optional)
+In a game, `1` / `2` / `3` select Regular, Split and Merge, `P` reviews earlier moves (`←` / `→`), `U` undoes a move (human vs human), `E` ends a match that has a bot, `F11` toggles full screen and `Esc` returns to the menu. The full rules are in [QUANTUM_RULES.md](QUANTUM_RULES.md).
 
-The project now exposes one gameplay bot mode (`heuristic_v2`) for simpler and more consistent matches.
+---
 
-Use the CLI to run automated matches with an explicit think-time budget:
-
-```bash
-python main.py --cli simulate --white heuristic_v2 --black heuristic_v2 --games 8 --move-time-limit-ms 250 --max-full-moves 80
-```
-
-Current controller guidance:
-
-* `heuristic_v2` is the public gameplay bot mode.
-* `heuristic_v2` evaluates moves using strict 2-ply maximin (best worst-case outcome).
-* `mcts_v1` remains in the codebase for separate testing/experiments.
-
-For faster matches, lower the move budget:
+### 6. Run Bot Matches (Optional)
 
 ```bash
-python main.py --cli simulate --white heuristic_v2 --black heuristic_v2 --games 8 --move-time-limit-ms 120 --max-full-moves 80
+python main.py --cli --help
+python main.py --cli botmatch --white heuristic_v2 --black simple_minimax_v1
+python main.py --cli simulate --white heuristic_v2 --black simple_minimax_v1 --games 4 --seed 42
+python main.py --cli simulate --white heuristic_v2 --black heuristic_v2 --games 2 --move-time-limit-ms 120 --max-full-moves 80
 ```
+
+* `--move-time-limit-ms` is the thinking time per move (default 250). `0` means no limit; `heuristic_v2` can then need a minute or more for one move.
+* `--max-full-moves` ends a longer match as a draw (default 200).
+* `--seed` repeats the random numbers. With a time limit, the chosen moves can still differ between runs, because they depend on how far each search gets.
+
+---
+
+### 7. Look at Stored Results
+
+Bot matches are stored in `data/quantum_chess.db`.
+
+```bash
+python main.py --cli botstats
+python main.py --cli botleaderboard
+python main.py --cli dbstats
+python -m backend.db_viewer --help
+python -m backend.db_viewer botstats
+python -m backend.db_viewer botleaderboard 5
+```
+
+Each bot is listed with its version and time limit (for example `v3/250ms`). A match between two copies of the same bot counts as self-play, not as a win or a loss.
+
+To recalculate the statistics from the stored games and matches, back up `data/quantum_chess.db`, then run:
+
+```bash
+python -m backend.db_viewer rebuild-stats
+```
+
+---
+
+### 8. Run the Tests
+
+```bash
+python -m pytest -q tests
+```
+
+See [tests/README.md](tests/README.md).
 
 ---
 

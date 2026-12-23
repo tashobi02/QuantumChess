@@ -1,90 +1,90 @@
-"""Test script to verify Lichess assets are loading correctly."""
+"""The shipped board, piece images and sounds load, and a missing file has a fallback."""
 
-import sys
-from pathlib import Path
+import os
 
-# Add parent directory to path for imports
-sys.path.insert(0, str(Path(__file__).parent.parent))
+os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
 import pygame
-from frontend.assets import get_asset_loader
-from backend.state import PieceType, Color
+import pytest
+
+from backend.state import Color, PieceType
+from frontend.assets import AssetLoader
+
+EVERY_PIECE = {(piece_type, color) for piece_type in PieceType for color in Color}
 
 
-def test_assets():
-	"""Test asset loading."""
+@pytest.fixture
+def loader():
 	pygame.init()
-	
-	print("=" * 60)
-	print("Testing Lichess Asset Loading")
-	print("=" * 60)
-	
-	# Get asset loader
-	assets = get_asset_loader()
-	
-	# List available assets
-	print("\n1. Available Piece Sets:")
-	piece_sets = assets.list_available_piece_sets()
-	for i, piece_set in enumerate(piece_sets[:10], 1):  # Show first 10
-		print(f"   {i}. {piece_set}")
-	if len(piece_sets) > 10:
-		print(f"   ... and {len(piece_sets) - 10} more")
-	
-	print("\n2. Available Boards:")
-	boards = assets.list_available_boards()
-	for i, board in enumerate(boards[:10], 1):  # Show first 10
-		print(f"   {i}. {board}")
-	if len(boards) > 10:
-		print(f"   ... and {len(boards) - 10} more")
-	
-	# Load board
-	print("\n3. Loading Board:")
-	print(f"   Attempting to load: blue.png")
-	board = assets.load_board("blue.png")
-	if board:
-		print(f"   ✓ Board loaded successfully: {board.get_size()}")
-	else:
-		print(f"   ✗ Board failed to load")
-	
-	# Load pieces
-	print("\n4. Loading Pieces:")
-	print(f"   Attempting to load piece set: cburnett")
-	assets.load_pieces("cburnett")
-	
-	piece_count = len(assets.piece_sprites)
-	print(f"   ✓ Loaded {piece_count}/12 piece sprites")
-	
-	# Test individual pieces
-	print("\n5. Testing Individual Pieces:")
-	test_pieces = [
-		(PieceType.KING, Color.WHITE),
-		(PieceType.QUEEN, Color.BLACK),
-		(PieceType.PAWN, Color.WHITE),
-	]
-	
-	for piece_type, color in test_pieces:
-		sprite = assets.get_piece_sprite(piece_type, color)
-		if sprite:
-			print(f"   ✓ {color.value.capitalize()} {piece_type.value}: {sprite.get_size()}")
-		else:
-			print(f"   ✗ {color.value.capitalize()} {piece_type.value}: Failed")
-	
-	# Load sounds
-	print("\n6. Loading Sounds:")
-	assets.load_sounds()
-	sound_count = len([s for s in assets.sounds.values() if s])
-	print(f"   Loaded {sound_count}/{len(assets.sounds)} sounds")
-	
-	for sound_name, sound in assets.sounds.items():
-		status = "✓" if sound else "✗"
-		print(f"   {status} {sound_name}")
-	
-	print("\n" + "=" * 60)
-	print("Asset Loading Test Complete!")
-	print("=" * 60)
-	
-	pygame.quit()
+	pygame.display.set_mode((64, 64))  # image conversion needs a window
+	return AssetLoader()
 
 
-if __name__ == "__main__":
-	test_assets()
+def _forbid(monkeypatch, loader, fallback: str) -> None:
+	monkeypatch.setattr(loader, fallback, lambda *args: pytest.fail(f"{fallback}{args} was used"))
+
+
+def test_default_piece_set_gives_twelve_different_images(loader, monkeypatch) -> None:
+	_forbid(monkeypatch, loader, "_create_placeholder_piece")
+
+	loader.load_pieces(loader.current_piece_set)
+
+	assert set(loader.piece_sprites) == EVERY_PIECE
+	assert len({pygame.image.tobytes(sprite, "RGBA") for sprite in loader.piece_sprites.values()}) == 12
+
+
+def test_default_board_loads(loader, monkeypatch) -> None:
+	_forbid(monkeypatch, loader, "_generate_simple_board")
+
+	board = loader.load_board("blue.png")
+
+	assert loader.get_board() is board
+	assert loader.get_board((320, 320)).get_size() == (320, 320)
+
+
+def test_asset_lists_contain_the_defaults(loader) -> None:
+	assert loader.current_board in loader.list_available_boards()
+	assert loader.current_piece_set in loader.list_available_piece_sets()
+
+
+@pytest.mark.parametrize("content", [None, b"not a png"], ids=["missing", "unreadable"])
+def test_board_that_cannot_load_is_replaced_by_a_plain_one(loader, tmp_path, content) -> None:
+	loader.load_board("blue.png")
+	blue = pygame.image.tobytes(loader.get_board((320, 320)), "RGB")
+	board_dir = tmp_path / "images" / "board"
+	board_dir.mkdir(parents=True)
+	if content is not None:
+		(board_dir / "other.png").write_bytes(content)
+	loader.assets_dir = tmp_path
+
+	plain = loader.load_board("other.png")
+
+	assert loader.get_board() is plain
+	assert pygame.image.tobytes(loader.get_board((320, 320)), "RGB") != blue
+
+
+def test_unknown_piece_set_falls_back_to_the_default_images(loader, monkeypatch) -> None:
+	_forbid(monkeypatch, loader, "_create_placeholder_piece")
+
+	loader.load_pieces("no-such-set")
+
+	assert set(loader.piece_sprites) == EVERY_PIECE
+
+
+def test_missing_piece_files_get_placeholders(loader, tmp_path) -> None:
+	loader.assets_dir = tmp_path
+
+	loader.load_pieces()
+
+	assert set(loader.piece_sprites) == EVERY_PIECE
+	assert all(sprite.get_bounding_rect().width > 0 for sprite in loader.piece_sprites.values())
+
+
+def test_every_game_sound_loads(loader) -> None:
+	pygame.mixer.init()
+
+	loader.load_sounds()
+
+	loaded = {name for name, sound in loader.sounds.items() if sound}
+	assert loaded == {"move", "capture", "select", "check", "checkmate"}

@@ -15,5 +15,5 @@ This package implements the rule set from `QUANTUM_RULES.md` in isolated compone
   - king/pawn/castling/en-passant/promotion rules
   - king-existence end condition
 
-The implementation intentionally does not replace `backend/engine.py` yet, so the existing GUI/classical flow remains stable while quantum logic is validated by unit tests.
+This engine runs the GUI, the bots and the command line. `backend/engine.py` is the older classical engine, used to replay stored classical games.
 

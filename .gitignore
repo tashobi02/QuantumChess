@@ -23,16 +23,7 @@ dist/
 
 .DS_Store
 Documentations/
-*.md
-
 obi-agentic-workflow/
-
-# Workflow runtime and shared project instructions must be versioned.
-!/AGENTS.md
-!/CLAUDE.md
-!/DESIGN.md
-!/agentflow/**/*.md
-!/docs/**/*.md
 
 # Player settings written by the app.
 /data/settings.json
