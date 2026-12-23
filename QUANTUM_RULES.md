@@ -332,11 +332,16 @@ $$O_\beta = 1\ (\beta \text{ is at } m) \implies \text{remove pass branch at des
 
 $$O_\beta = 0\ (\beta \text{ is not at } m) \implies \text{remove blocked branch at source}$$
 
-For **multi-blocker** pass-through — and for a **split move** whose two paths are blocked by different pieces or by the same piece on different squares — the engine registers only present-state dependencies for each blocker:
+When a pass-through or **split move** is blocked by **different pieces**, the engine registers only present-state dependencies for each blocked square (except for the per-path off-path-absent rule below if one of those pieces blocks two or more squares of the same path):
 
 $$O_{\beta_k}=1 \implies \text{remove pass branch at destination}$$
 
-while $O_{\beta_k}=0$ does not remove the source branch because another blocker (or another branch of the same blocker on the other split path) may still have contributed blocked mass there. When only one split path is blocked by a single blocker, or both split paths cross the same blocker on the same square, both present- and absent-state dependencies are registered.
+while $O_{\beta_k}=0$ does not remove the source branch because another blocking piece may still have contributed blocked mass there. When only one split path is blocked by a single blocker on one square, or both split paths cross the same blocker on the same square, both present- and absent-state dependencies are registered.
+
+When a **single piece blocks two or more squares**, the engine registers $O_\beta=1$ at each blocked square to remove that path's pass branch (and does not register on-path $O_\beta=0$ to remove the source branch), plus two off-path rules:
+
+- **Off-path absent removes the pass branch:** when a piece blocks two or more squares of that same path and has exactly one branch off that path, observing that off-path branch absent ($O_\beta=0$) removes that path's pass branch.
+- **Off-path present removes the source branch:** when one piece accounts for every blocker of the move and blocks two or more squares (on one path or over both split paths), observing any branch of that piece outside those blocked squares present ($O_\beta=1$) removes the source branch.
 
 Whenever one of these removals occurs, global normalisation of the affected piece follows.
 
@@ -348,10 +353,12 @@ $$\text{king} \in t_{\text{castle}} \iff \text{rook} \in r_{\text{castle}}, \qqu
 
 In dual split-castling (queen-side + king-side), both rooks are linked both to the king and to each other so that one side castling settles the opposite rook at its starting square.
 
-**Model limits (one-way conditional links).** Pass-through links are one-way conditional branch-removal rules with per-piece renormalisation rather than a full joint whole-board state table. This has two consequences:
+**Model limits (one-way conditional links).** Pass-through links are one-way conditional branch-removal rules with per-piece renormalisation rather than a full joint whole-board state table:
 
-- Observing the **moving piece** of a pass-through does not update the blocker's probability distribution (unlike split castling, which registers symmetric king–rook links).
-- Observing a **blocker** reproduces exact joint conditional probabilities for a whole piece over one path with a single blocker (including one blocker on multiple squares of that path when observed on-path or at its off-path square, and when both split paths share one blocker on one square); split castling reproduces exact joint probabilities when observing either the king or rook(s). When multiple blockers share a source branch or the moving piece holds other unrelated branches, branch removal and renormalisation preserve the exact set of possible squares under blocker observation, but the renormalised weights can differ from exact joint odds (for example, after a split over two independent 50% blockers, observing one blocker absent keeps the source branch at $\frac{1}{2}$ and the two destinations at $\frac{1}{4}$ each, whereas the exact joint odds are $\frac{1}{2}, \frac{1}{4}, \frac{1}{4}$ on the clear destination, the other destination, and the source respectively).
+- **One-way updates:** observing the moving piece of a pass-through does not update the blocker's probability distribution (unlike split castling, which registers symmetric king–rook links).
+- **Exact probabilities:** observing a blocker reproduces exact joint conditional probabilities for a whole piece over a single blocker on one square (one path, or when both split paths cross that same square, when that square is observed or the blocker collapses), and for a whole piece over one path with one blocker on multiple squares of that path when observed present on the path, or present or absent at its single off-path square (or present at any off-path square). Split castling reproduces exact joint probabilities when observing either the king or the rook(s) while their links are intact.
+- **Approximate weights:** when multiple blockers share a source branch, a blocker is observed absent on one of several blocked squares of a path, or the moving piece holds other unrelated branches, renormalised weights can differ from exact joint odds. For example, after a split over two independent 50% blockers, observing one absent leaves the source at $\frac{1}{2}$ and each destination at $\frac{1}{4}$ instead of exact odds $\frac{1}{2}, \frac{1}{4}, \frac{1}{4}$ (clear destination, other destination, source); and for one blocker at `a2` ($\frac{1}{4}$), `a3` ($\frac{1}{4}$), `h8` ($\frac{1}{2}$), observing `a2` absent leaves the mover at $\frac{1}{2}/\frac{1}{2}$ instead of $\frac{2}{3}/\frac{1}{3}$.
+- **Possible squares:** links never rule out a square that is still possible, and one blocker observation right after the move preserves the exact set of possible squares. After several observations (for example, two blockers on one path both observed absent, leaving the source branch present), or after links were dropped by a split or merge, a square that has become impossible can stay.
 
 **Entanglement chains.** Pieces can be entangled with multiple other pieces simultaneously. Observing one piece anywhere in the chain can cascade through all entangled pieces, causing large-scale board-state changes in a single step.
 
