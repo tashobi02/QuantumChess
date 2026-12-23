@@ -1330,39 +1330,27 @@ class GameReplayScreen:
 		self._update_button_states()
 	
 	def _validate_and_filter_moves(self, all_moves: list) -> list:
-		"""Validate moves and return only those that can be successfully applied."""
-		if not all_moves:
-			return []
-		
-		# Test apply all moves and keep only successful ones
+		"""Return the stored moves up to the first missing or failing one."""
 		test_engine = ChessEngine()
 		valid_moves = []
 		
-		for i, move in enumerate(all_moves):
+		for number, move in enumerate(all_moves, start=1):
+			if move['move_number'] != number:
+				break
 			try:
-				from_pos = Position.from_algebraic(move['from_pos'])
-				to_pos = Position.from_algebraic(move['to_pos'])
-				
-				# Try to make the move
-				success = test_engine.make_move(from_pos, to_pos)
-				
-				if success:
-					# Handle promotion if needed
-					if test_engine.promotion_pending:
-						test_engine.promote_pawn(PieceType.QUEEN)
-						test_engine.board.turn = Color.BLACK if test_engine.board.turn == Color.WHITE else Color.WHITE
-						test_engine.board.is_check = test_engine.is_in_check(test_engine.board.turn)
-						test_engine.board.is_checkmate = test_engine.is_checkmate(test_engine.board.turn)
-					
-					valid_moves.append(move)
+				success = test_engine.make_move(
+					Position.from_algebraic(move['from_pos']),
+					Position.from_algebraic(move['to_pos']),
+				)
 			except Exception:
-				# Skip invalid moves silently
-				pass
+				break
+			# The promotion piece was never stored, so it is not guessed.
+			if not success or test_engine.promotion_pending:
+				break
+			valid_moves.append(move)
 		
-		if len(valid_moves) < len(all_moves):
-			skipped = len(all_moves) - len(valid_moves)
-			print(f"Info: Loaded {len(valid_moves)} valid moves (skipped {skipped} invalid)")
-		
+		# total_moves also reveals moves missing after the last stored one.
+		self.replay_incomplete = len(valid_moves) < max(len(all_moves), self.game_data['total_moves'])
 		return valid_moves
 	
 	def _update_button_states(self):
@@ -1389,13 +1377,6 @@ class GameReplayScreen:
 			
 			# Make the move (pre-validated, so should succeed)
 			self.engine.make_move(from_pos, to_pos)
-			
-			# Handle promotion if needed
-			if self.engine.promotion_pending:
-				self.engine.promote_pawn(PieceType.QUEEN)
-				self.engine.board.turn = Color.BLACK if self.engine.board.turn == Color.WHITE else Color.WHITE
-				self.engine.board.is_check = self.engine.is_in_check(self.engine.board.turn)
-				self.engine.board.is_checkmate = self.engine.is_checkmate(self.engine.board.turn)
 			
 			# Save last move for highlighting
 			if i == self.current_move_index - 1:
@@ -1480,7 +1461,9 @@ class GameReplayScreen:
 		# Draw current position info
 		position_y = 110
 		current_turn = "White" if self.engine.board.turn == Color.WHITE else "Black"
-		if self.current_move_index == 0:
+		if self.replay_incomplete and self.current_move_index >= self.max_moves:
+			position_text = "Replay incomplete: stored moves end here"
+		elif self.current_move_index == 0:
 			position_text = "Starting Position"
 		elif self.current_move_index >= self.max_moves:
 			position_text = "Final Position"

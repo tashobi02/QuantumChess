@@ -90,11 +90,11 @@ class _ReplayDb:
 		return []
 
 	def get_game_by_id(self, game_id):
-		return {"id": game_id}
+		return {"id": game_id, "total_moves": 4}
 
 	def get_game_moves(self, game_id):
 		moves = (("e2", "e4"), ("e7", "e5"), ("g1", "f3"), ("b8", "c6"))
-		return [{"from_pos": a, "to_pos": b} for a, b in moves]
+		return [{"move_number": n, "from_pos": a, "to_pos": b} for n, (a, b) in enumerate(moves, start=1)]
 
 
 def _build(name, surface, monkeypatch):
@@ -431,3 +431,87 @@ def test_move_hints_follow_pause_replay_bot_turn_and_game_over(quantum_screen, m
 
     quantum_screen.engine.board.winner = Color.WHITE
     assert _hints(quantum_screen) == set()
+
+
+# --- layout (W3.9, W3.9b) ---
+
+import frontend.pygame_app as app
+from backend import database
+
+NOTICE = "Replay incomplete: stored moves end here"
+
+
+class TextFont:
+	"""Wrap a font and remember which text each rendered surface shows."""
+
+	def __init__(self, font, rendered: dict):
+		self._font = font
+		self._rendered = rendered
+
+	def render(self, text, *args):
+		surface = self._font.render(text, *args)
+		self._rendered[surface] = text
+		return surface
+
+	def __getattr__(self, name):
+		return getattr(self._font, name)
+
+
+@pytest.fixture
+def rendered(monkeypatch):
+	texts: dict = {}
+	load_font = app.load_font
+	monkeypatch.setattr(app, "load_font", lambda size: TextFont(load_font(size), texts))
+	return texts
+
+
+def stored_game(numbered_moves, total_moves: int = 0) -> int:
+	"""Store a classical game with the given (move_number, from, to) rows."""
+	db = database.get_database()
+	game_id = db.start_game()
+	for number, from_pos, to_pos in numbered_moves:
+		color = "white" if number % 2 else "black"
+		db.record_move(game_id, number, color, f"{from_pos}-{to_pos}", from_pos, to_pos, "pawn")
+	if total_moves:
+		db.complete_game(game_id, "white", "checkmate", total_moves, 1)
+	return game_id
+
+
+OPENING = [(1, "e2", "e4"), (2, "e7", "e5"), (3, "g1", "f3"), (4, "b8", "c6")]
+
+
+@pytest.mark.parametrize("moves, total_moves, replayable", [
+	(OPENING[:2] + OPENING[3:], 4, 2),  # move 3 is missing
+	(OPENING[:2] + [(3, "a5", "a6")] + OPENING[3:], 4, 2),  # move 3 cannot be applied
+	(OPENING[:3], 4, 3),  # the last move is missing
+])
+def test_replay_stops_at_the_first_missing_or_failing_move(make_display, rendered, moves, total_moves, replayable):
+	screen = app.GameReplayScreen(make_display(), stored_game(moves, total_moves))
+	assert screen.max_moves == replayable
+	screen.draw()
+	assert NOTICE not in rendered.values()
+
+	screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_END)])
+	screen.draw()
+
+	assert screen.current_move_index == replayable
+	assert NOTICE in rendered.values()
+	assert "Final Position" not in rendered.values()
+
+
+def test_replay_of_a_complete_game_shows_no_notice(make_display, rendered):
+	screen = app.GameReplayScreen(make_display(), stored_game(OPENING, total_moves=4))
+	screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_END)])
+	screen.draw()
+
+	assert screen.max_moves == 4
+	assert "Final Position" in rendered.values()
+	assert NOTICE not in rendered.values()
+
+
+def test_replay_never_chooses_a_promotion_piece(make_display):
+	to_last_rank = [(1, "a2", "a4"), (2, "h7", "h6"), (3, "a4", "a5"), (4, "h6", "h5"),
+		(5, "a5", "a6"), (6, "h5", "h4"), (7, "a6", "b7"), (8, "h4", "h3"), (9, "b7", "a8")]
+	screen = app.GameReplayScreen(make_display(), stored_game(to_last_rank))
+
+	assert screen.max_moves == 8
