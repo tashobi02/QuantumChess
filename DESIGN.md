@@ -1,5 +1,80 @@
 # Project visual contract
 
+Status: APPLICABLE to every Pygame screen (launch redesign, 2026-12-23). The older briefs below stay for
+their behaviour requirements; where they say "keep the existing colours, panels, fonts", this section wins.
+
+## Idea
+
+Chess tables are lined with green baize and quantum theory was worked out in chalk on green boards. The app is
+that board: flat green surfaces, chalk text, coloured chalk for annotations. One rule carries the look:
+**filled means certain, hollow or half-filled means possible.**
+
+## Tokens (`frontend/ui/theme.py` is the only place that defines them)
+
+| Token | Hex | Role |
+|---|---|---|
+| `BOARD` | `17352D` | window background |
+| `SLATE` | `1F4439` | panels, toolbar |
+| `RAISED`, `HOVER` | `2C5749`, `386858` | buttons, and buttons under the pointer |
+| `WELL` = `INK` | `0F2620` | inset areas, text on light fills, outline of board marks |
+| `LINE` | `5E8C7B` | borders, dividers |
+| `CHALK` | `F4F2E8` | text, selected segment |
+| `DUST` | `B7CBBF` | secondary text |
+| `YELLOW` | `F6CB52` | the one accent: primary action, own selection, side to move, text cursor |
+| `BLUE` | `9CD6F2` | only: the same piece on another square, and the split and merge signs |
+| `CORAL` | `FF9D88` | only: capture, observed absent, error |
+
+- Text reaches at least 4.5:1 on its surface (WCAG AA). `CORAL` text never sits on `RAISED` (4.1:1)
+  and `DUST` text never on `HOVER` (3.7:1).
+  `tests/test_ui.py` checks the pairs.
+- Colour is never the only sign: every state also has its own shape or word.
+- Type: Jost for the interface, JetBrains Mono for squares, percentages, moves and seeds. Both are bundled in
+  `assets/fonts/` under the SIL Open Font License. Sizes: 84 (60 in small windows), 34, 20, 17, 15; mono 14, 12.
+- Spacing: 4, 8, 12, 16, 24, 32. Corners: 6 px everywhere; full circles only for probability and observation marks.
+- Surfaces are flat. Buttons stand on a 2 px lower edge that disappears while they are pressed.
+- Interface text: plain verbs, no internal ids or result codes, no em dashes. Buttons and screen titles are in title
+  case ("New Match", "Past Records"); everything else is in sentence case.
+
+## Board marks
+
+Every mark has an `INK` outline, so it reads on every board theme.
+
+| Meaning | Mark |
+|---|---|
+| Piece that can make the chosen move | small corner ticks, hidden while a piece is selected |
+| Own selection | solid yellow ring |
+| The same piece on another square (pointer or selection) | blue ring and dashed straight line |
+| Entangled piece (pointer or selection) | chalk arc with round ends |
+| Move, split and merge, capture target | full dot, half dot, coral corners |
+| Last move | pale wash without an outline |
+| Observed there, observed not there | filled disc with a tick, hollow disc with a cross |
+| Chance below 100% | dark label in the lower right corner |
+| Several pieces on one square | smaller pieces on a diagonal, each with its own label; "+1" counts those without room |
+
+Kings and captured pieces in the side panel stand on small `DUST` squares, because black pieces would vanish on green.
+
+## Screens
+
+- **Main menu:** text and buttons on the left; on the right the real board after the first split from the README,
+  in the chosen theme and piece set. New Match is the only primary button.
+- **Match setup:** one list per side with a line about how each bot plays, then segmented rows, then Start Match.
+- **Settings:** two steppers and the sound switch beside a live preview.
+- **Match:** toolbar, board, the two players with the piece in focus between them, moves, and one line that says what
+  to do next. Below 1200 px the side panels share one column, so that the board can grow.
+- **Past records:** tabs above the list; result labels say who won, drew or stopped.
+- **Both replays:** Back, First, Prev, progress, Next, Last in the toolbar.
+
+## Pinned by tests, kept on purpose
+
+- Board, side panels, Undo and the setup area keep their place at 1280x720.
+- `Button.text` is the name of a control; a segmented control draws its options instead.
+- Home and End do nothing in the quantum replay; First and Last are buttons there.
+- A few hint lines join their parts with a bullet.
+
+# Earlier briefs
+
+## w001 / T001
+
 Status: NOT APPLICABLE to w001 / T001.
 This wave adds CLI help regression tests only and changes no GUI screens or assets.
 Preserve existing Pygame visuals in frontend/pygame_app.py and frontend/pygame_gui.py.
