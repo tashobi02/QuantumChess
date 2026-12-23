@@ -6,7 +6,8 @@ import inspect
 import random
 import time
 from collections import defaultdict
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Any, Optional
 
 from backend.ai.actions import apply_action, enumerate_legal_actions, is_legal_action
 from backend.ai.controllers import build_controller
@@ -37,6 +38,23 @@ SEED_MIN, SEED_MAX = -(2**63), 2**63 - 1
 SEED_RANGE_MESSAGE = f"seed must be between {SEED_MIN} and {SEED_MAX}"
 
 
+@dataclass(frozen=True)
+class PreparedBotTurn:
+    """Isolated inputs prepared on the owner thread for one worker bot search."""
+
+    color: Color
+    controller: Any
+    engine: QuantumChessEngine
+    legal_actions: tuple[BotAction, ...]
+    move_time_limit_ms: Optional[int]
+    accepts_deadline: bool
+    ply_number: int
+    move_number: int
+    move_log_length: int
+    position_key: str
+    _runner_token: object = field(repr=False, compare=False)
+
+
 class SimulationRunner:
     """Run and track one quantum match for bots and/or humans."""
 
@@ -54,6 +72,7 @@ class SimulationRunner:
         self._engine_seed = seed_rng.randrange(2**32)
         self._white_seed = seed_rng.randrange(2**32)
         self._black_seed = seed_rng.randrange(2**32)
+        self._clone_seed_rng = random.Random(seed_rng.randrange(2**32))
 
         self.engine = engine or QuantumChessEngine(
             sampler=RandomBernoulliSampler(seed=self._engine_seed),
@@ -87,7 +106,9 @@ class SimulationRunner:
         self._result_persisted = False
         self._started_at = time.perf_counter()
         self._repetition_counts: dict[str, int] = defaultdict(int)
+        self._runner_token = object()
         self._pending_legal_actions: Optional[list[BotAction]] = None
+        self._pending_prepared: Optional[PreparedBotTurn] = None
         # Keyed by id() because dataclass controllers are unhashable; the value keeps the id alive.
         self._deadline_support: dict[int, tuple[object, bool]] = {}
         self._observe_position()
@@ -137,11 +158,14 @@ class SimulationRunner:
             max_actions=max_actions,
         )
 
-    def _turn_deadline(self) -> Optional[float]:
-        limit_ms = self.config.move_time_limit_ms
+    @staticmethod
+    def _deadline_from_limit_ms(limit_ms: Optional[int]) -> Optional[float]:
         if limit_ms is None or limit_ms <= 0:
             return None
         return time.perf_counter() + (limit_ms / 1000.0)
+
+    def _turn_deadline(self) -> Optional[float]:
+        return self._deadline_from_limit_ms(self.config.move_time_limit_ms)
 
     def _accepts_deadline(self, controller) -> bool:
         """Check once per controller whether it takes the move deadline."""
@@ -154,23 +178,60 @@ class SimulationRunner:
             cached = self._deadline_support[id(controller)] = (controller, accepts)
         return cached[1]
 
-    def _invoke_controller_with_deadline(
-        self,
-        controller,
-        legal_actions: list[BotAction],
-        deadline: Optional[float],
-    ) -> BotDecision:
-        if self._accepts_deadline(controller):
-            return controller.choose_action(
-                self.engine,
-                legal_actions,
-                deadline_at_monotonic=deadline,
-            )
-        # Older custom controllers implement choose_action(engine, legal_actions).
-        return controller.choose_action(self.engine, legal_actions)
+    def _is_prepared_current(self, prepared: PreparedBotTurn) -> bool:
+        if prepared._runner_token is not self._runner_token:
+            return False
+        if self.match_finished or self.engine.board.winner is not None:
+            return False
+        if len(self.action_records) != prepared.ply_number:
+            return False
+        if self.engine.board.turn != prepared.color:
+            return False
+        if self.engine.board.move_number != prepared.move_number:
+            return False
+        if len(self.engine.board.move_log) != prepared.move_log_length:
+            return False
+        if self.controller_for(prepared.color) is not prepared.controller:
+            return False
+        return repetition_key(self.engine.board) == prepared.position_key
 
-    def choose_action_for_current_turn(self) -> Optional[BotDecision]:
-        """Choose one action for the active bot using the configured move-time budget."""
+    def _is_action_currently_legal(self, action: BotAction) -> bool:
+        with self.engine.board.occupancy_index():
+            if action.action_kind == ActionKind.REGULAR:
+                regular = self.engine.legal_regular_targets(action.piece_id, action.source)
+                targets = regular["captures"] if action.is_capture else regular["moves"]
+                return action.target in targets
+            if action.action_kind == ActionKind.SPLIT and action.secondary is not None:
+                first_targets = self.engine.legal_split_targets(action.piece_id, action.source)
+                if action.target not in first_targets:
+                    return False
+                second_targets = self.engine.legal_split_second_targets(
+                    action.piece_id,
+                    action.source,
+                    action.target,
+                    first_targets=first_targets,
+                )
+                return action.secondary in second_targets
+            if action.action_kind == ActionKind.MERGE and action.secondary is not None:
+                second_sources = self.engine.legal_merge_second_sources(
+                    action.piece_id,
+                    action.source,
+                )
+                if action.secondary not in second_sources:
+                    return False
+                merge_targets = self.engine.legal_merge_targets(
+                    action.piece_id,
+                    action.source,
+                    action.secondary,
+                )
+                return action.target in merge_targets
+        return False
+
+    def prepare_bot_turn(self) -> Optional[PreparedBotTurn]:
+        """List legal actions and clone the engine for one bot turn.
+
+        Must run on the owner/GUI thread before starting a worker thread.
+        """
         if self.match_finished:
             return None
 
@@ -179,7 +240,13 @@ class SimulationRunner:
         if controller.agent_identity.kind != "bot":
             raise RuntimeError("Active side is not automated.")
 
-        deadline = self._turn_deadline()
+        if self.engine.board.winner is not None:
+            self._finalize_result(
+                winner=self.engine.board.winner,
+                result_type="king_existence_zero",
+            )
+            return None
+
         legal_actions = self.available_actions()
         if not legal_actions:
             self._finalize_draw("no_legal_action")
@@ -192,16 +259,87 @@ class SimulationRunner:
             print(f"[RUNTIME] Turn color      : {current_color.value}")
             print(f"[RUNTIME] Legal actions   : {len(legal_actions)}")
 
-        self._pending_legal_actions = legal_actions
-        decision = self._invoke_controller_with_deadline(controller, legal_actions, deadline)
-        if decision.action not in legal_actions:
-            self._pending_legal_actions = None
-            self._finalize_illegal_action(current_color)
+        clone_seed = self._clone_seed_rng.randrange(2**32)
+        cloned_engine = self.engine.clone_for_simulation(
+            RandomBernoulliSampler(seed=clone_seed),
+        )
+        return PreparedBotTurn(
+            color=current_color,
+            controller=controller,
+            engine=cloned_engine,
+            legal_actions=tuple(legal_actions),
+            move_time_limit_ms=self.config.move_time_limit_ms,
+            accepts_deadline=self._accepts_deadline(controller),
+            ply_number=len(self.action_records),
+            move_number=self.engine.board.move_number,
+            move_log_length=len(self.engine.board.move_log),
+            position_key=repetition_key(self.engine.board),
+            _runner_token=self._runner_token,
+        )
+
+    @staticmethod
+    def think_bot_turn(prepared: PreparedBotTurn) -> BotDecision:
+        """Choose one bot decision on the prepared clone using a fresh deadline.
+
+        Safe to run in a worker thread; never accesses the live runner, engine, or database.
+        """
+        deadline = SimulationRunner._deadline_from_limit_ms(prepared.move_time_limit_ms)
+        legal_actions = list(prepared.legal_actions)
+        if prepared.accepts_deadline:
+            return prepared.controller.choose_action(
+                prepared.engine,
+                legal_actions,
+                deadline_at_monotonic=deadline,
+            )
+        # Older custom controllers implement choose_action(engine, legal_actions).
+        return prepared.controller.choose_action(prepared.engine, legal_actions)
+
+    def accept_bot_turn(self, prepared: PreparedBotTurn, decision: BotDecision) -> MoveOutcome:
+        """Verify freshness and live legality, then apply one bot decision.
+
+        Must run on the owner/GUI thread; refuses stale or illegal decisions without changing the match.
+        """
+        if not self._is_prepared_current(prepared):
+            return MoveOutcome(False, "Refused stale bot decision for an older position.")
+
+        if decision.action not in prepared.legal_actions or not self._is_action_currently_legal(
+            decision.action
+        ):
+            return MoveOutcome(
+                False,
+                f"Refused bot action that is no longer legal: {decision.action.short_label()}",
+            )
+
+        return self.apply_action(
+            decision.action,
+            decision=decision,
+            precomputed_legal_actions=list(prepared.legal_actions),
+        )
+
+    def choose_action_for_current_turn(self) -> Optional[BotDecision]:
+        """Choose one action for the active bot using the configured move-time budget."""
+        self._pending_legal_actions = None
+        self._pending_prepared = None
+        prepared = self.prepare_bot_turn()
+        if prepared is None:
             return None
+
+        decision = self.think_bot_turn(prepared)
+        if decision.action not in prepared.legal_actions:
+            self._finalize_illegal_action(prepared.color)
+            return None
+
+        self._pending_legal_actions = list(prepared.legal_actions)
+        self._pending_prepared = prepared
         return decision
 
     def apply_chosen_decision(self, decision: BotDecision):
         """Apply a previously selected bot decision using cached legal actions."""
+        prepared = self._pending_prepared
+        self._pending_prepared = None
+        if prepared is not None:
+            self._pending_legal_actions = None
+            return self.accept_bot_turn(prepared, decision)
         return self.apply_action(
             decision.action,
             decision=decision,
@@ -226,6 +364,7 @@ class SimulationRunner:
         current_color = self.engine.board.turn
         legal_actions = precomputed_legal_actions if precomputed_legal_actions is not None else self.available_actions()
         self._pending_legal_actions = None
+        self._pending_prepared = None
         if not legal_actions:
             self._finalize_draw("no_legal_action")
             return self.result

@@ -1,9 +1,11 @@
 """Tests for the quantum AI action enumeration and simulation runner."""
 
 import contextlib
+import copy
 import io
 import os
 import sys
+import threading
 import time
 import unittest.mock
 from pathlib import Path
@@ -26,6 +28,8 @@ from backend.database import GameDatabase
 from backend.quantum import RandomBernoulliSampler
 from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
+from backend.quantum.entanglement import EntanglementManager
+from backend.replay_state import deserialize_quantum_board, serialize_quantum_board
 from backend.state import Color, PieceType, Position
 from frontend.cli import _build_parser
 
@@ -2378,6 +2382,581 @@ def test_setup_screen_seed_box_stops_at_18_digits() -> None:
 	assert setup._build_match_config().seed == int("9" * 18)
 
 
+def _compact_quantum_duel_board() -> QuantumBoard:
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "a1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "a2", piece_id="wpa", has_moved=True)
+	_add_piece(
+		board,
+		PieceType.PAWN,
+		Color.WHITE,
+		"b2",
+		piece_id="wpb",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("b2"): 0.5,
+			Position.from_algebraic("c4"): 0.5,
+		},
+	)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.BLACK, "h7", piece_id="bph", has_moved=True)
+	_add_piece(
+		board,
+		PieceType.PAWN,
+		Color.BLACK,
+		"g7",
+		piece_id="bpg",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("g7"): 0.5,
+			Position.from_algebraic("d5"): 0.5,
+		},
+	)
+	return board
+
+
+def _run_three_phase_match(runner: SimulationRunner):
+	while not runner.match_finished:
+		prepared = runner.prepare_bot_turn()
+		if prepared is None:
+			break
+		decision = SimulationRunner.think_bot_turn(prepared)
+		outcome = runner.accept_bot_turn(prepared, decision)
+		assert outcome.success
+	return runner.result
+
+
+def test_bot_turn_three_phases_match_base_seeded_matches() -> None:
+	# Baseline move sequences recorded from the original SimulationRunner before W3.6.
+	expected_compact = {
+		"heuristic_v2": [
+			("regular:c4xd5", "X:c4xd5", False),
+			("regular:h8->g8", "C:h8->g8", None),
+			("regular:a1->b1", "C:a1->b1", None),
+			("split:g8->f7|f8", "S:g8->f7|f8", None),
+		],
+		"simple_minimax_v1": [
+			("regular:c4xd5", "X:c4xd5", False),
+			("regular:d5->d4", "C:d5->d4", None),
+			("regular:a1->b1", "C:a1->b1", None),
+			("regular:d4->d3", "C:d4->d3", None),
+		],
+	}
+
+	for bot_key, expected_moves in expected_compact.items():
+		config = MatchConfig(
+			white_controller_key=bot_key,
+			black_controller_key=bot_key,
+			seed=17,
+			max_full_moves=2,
+			move_time_limit_ms=None,
+		)
+		cli_runner = SimulationRunner(
+			config,
+			engine=QuantumChessEngine(_compact_quantum_duel_board(), sampler=RandomBernoulliSampler(seed=17)),
+		)
+		cli_result = cli_runner.run()
+
+		phased_runner = SimulationRunner(
+			config,
+			engine=QuantumChessEngine(_compact_quantum_duel_board(), sampler=RandomBernoulliSampler(seed=17)),
+		)
+		phased_result = _run_three_phase_match(phased_runner)
+
+		cli_moves = [
+			(record.action.short_label(), record.notation, record.capture_succeeded)
+			for record in cli_result.action_records
+		]
+		phased_moves = [
+			(record.action.short_label(), record.notation, record.capture_succeeded)
+			for record in phased_result.action_records
+		]
+
+		assert cli_moves == expected_moves
+		assert phased_moves == expected_moves
+		assert cli_result.result_type == phased_result.result_type == "max_full_moves"
+		assert cli_result.final_board_state == phased_result.final_board_state
+
+	# Also verify standard start-board seeded matches (runner-owned engine & controller seeds).
+	expected_start = {
+		("simple_minimax_v1", 2): [
+			("regular:e2->e4", "C:e2->e4", None),
+			("split:g8->f6|h6", "S:g8->f6|h6", None),
+			("split:g1->f3|h3", "S:g1->f3|h3", None),
+			("regular:d7->d5", "C:d7->d5", None),
+		],
+		("random_v1", 3): [
+			("regular:b2->b3", "C:b2->b3", None),
+			("regular:g8->f6", "C:g8->f6", None),
+			("regular:f2->f4", "C:f2->f4", None),
+			("regular:g7->g5", "C:g7->g5", None),
+			("regular:e2->e4", "C:e2->e4", None),
+			("split:f8->g7|h6", "S:f8->g7|h6", None),
+		],
+	}
+	for (bot_key, max_full_moves), expected_moves in expected_start.items():
+		config = MatchConfig(
+			white_controller_key=bot_key,
+			black_controller_key=bot_key,
+			seed=17,
+			max_full_moves=max_full_moves,
+			move_time_limit_ms=None,
+		)
+		cli_result = SimulationRunner(config).run()
+		phased_result = _run_three_phase_match(SimulationRunner(config))
+
+		assert [
+			(record.action.short_label(), record.notation, record.capture_succeeded)
+			for record in cli_result.action_records
+		] == expected_moves
+		assert [
+			(record.action.short_label(), record.notation, record.capture_succeeded)
+			for record in phased_result.action_records
+		] == expected_moves
+
+
+def test_bot_turn_worker_thread_never_touches_live_board_or_sampler() -> None:
+	class _MainThreadOnlyBoard(QuantumBoard):
+		def __init__(self, source_board: QuantumBoard, owner_thread_id: int) -> None:
+			object.__setattr__(self, "_owner_thread_id", owner_thread_id)
+			object.__setattr__(self, "_guard_enabled", False)
+			for key, value in source_board.__getstate__().items():
+				object.__setattr__(self, key, copy.deepcopy(value))
+			object.__setattr__(self, "_guard_enabled", True)
+
+		def _check_thread(self, attr_name: str) -> None:
+			if (
+				object.__getattribute__(self, "_guard_enabled")
+				and threading.get_ident() != object.__getattribute__(self, "_owner_thread_id")
+			):
+				raise AssertionError(f"Worker thread touched live board attribute {attr_name!r}")
+
+		def __getattribute__(self, name: str):
+			if name not in ("_owner_thread_id", "_guard_enabled", "_check_thread"):
+				object.__getattribute__(self, "_check_thread")(name)
+			return object.__getattribute__(self, name)
+
+		def __setattr__(self, name: str, value) -> None:
+			if name not in ("_owner_thread_id", "_guard_enabled"):
+				object.__getattribute__(self, "_check_thread")(name)
+			object.__setattr__(self, name, value)
+
+		def __getstate__(self):
+			state = super().__getstate__()
+			state.pop("_owner_thread_id", None)
+			state.pop("_guard_enabled", None)
+			return state
+
+		def __deepcopy__(self, memo):
+			object.__getattribute__(self, "_check_thread")("__deepcopy__")
+			plain = QuantumBoard.__new__(QuantumBoard)
+			memo[id(self)] = plain
+			for key, value in self.__getstate__().items():
+				setattr(plain, key, copy.deepcopy(value, memo))
+			return plain
+
+	class _MainThreadOnlySampler:
+		def __init__(self, seed: int, owner_thread_id: int) -> None:
+			self._inner = RandomBernoulliSampler(seed=seed)
+			self._owner_thread_id = owner_thread_id
+			self.calls = 0
+
+		def bernoulli(self, probability: float) -> bool:
+			if threading.get_ident() != self._owner_thread_id:
+				raise AssertionError("Worker thread touched live engine sampler")
+			self.calls += 1
+			return self._inner.bernoulli(probability)
+
+	class _MutatingWorkerBot:
+		agent_identity = type("Agent", (), {"kind": "bot", "name": "Mutating Bot", "strategy_name": "mut"})()
+
+		def choose_action(self, engine, legal_actions, *, deadline_at_monotonic=None):
+			# Exercise board occupancy index, enumeration, mutation, and sampler draws on the clone.
+			_ = enumerate_legal_actions(engine)
+			with engine.board.occupancy_index():
+				_ = engine.board.pieces_at(Position.from_algebraic("a1"))
+			_ = engine.sampler.bernoulli(0.5)
+			chosen = legal_actions[0]
+			apply_action(engine, chosen)
+			legal_actions.clear()
+			return BotDecision(chosen, 1.0, 1, 2.5)
+
+	main_thread_id = threading.get_ident()
+
+	def _run_in_worker(fn):
+		box: dict[str, object] = {}
+
+		def _target():
+			try:
+				box["result"] = fn()
+			except BaseException as exc:
+				box["error"] = exc
+
+		worker = threading.Thread(target=_target, daemon=True)
+		worker.start()
+		worker.join(timeout=15.0)
+		assert not worker.is_alive()
+		return box
+
+	# Sanity check that the guard genuinely fires if a worker touches the live board.
+	probe_board = _MainThreadOnlyBoard(_compact_quantum_duel_board(), main_thread_id)
+	probe_box = _run_in_worker(lambda: probe_board.turn)
+	assert isinstance(probe_box.get("error"), AssertionError)
+
+	for bot_key in ("heuristic_v2", "simple_minimax_v1", "mutating_custom"):
+		live_board = _MainThreadOnlyBoard(_compact_quantum_duel_board(), main_thread_id)
+		live_sampler = _MainThreadOnlySampler(seed=17, owner_thread_id=main_thread_id)
+		engine = QuantumChessEngine(live_board, sampler=live_sampler)
+		config = MatchConfig(
+			white_controller_key="heuristic_v2" if bot_key == "mutating_custom" else bot_key,
+			black_controller_key="random_v1",
+			seed=17,
+			move_time_limit_ms=250,
+		)
+		runner = SimulationRunner(config, engine=engine)
+		if bot_key == "mutating_custom":
+			runner.white_controller = _MutatingWorkerBot()
+
+		prepared = runner.prepare_bot_turn()
+		assert prepared is not None
+		assert prepared.engine is not runner.engine
+		assert prepared.engine.board is not runner.engine.board
+		assert prepared.engine.sampler is not runner.engine.sampler
+		assert prepared.engine.entanglement is not runner.engine.entanglement
+
+		live_snapshot_before = serialize_quantum_board(runner.engine.board)
+		sampler_calls_before = live_sampler.calls
+
+		worker_box = _run_in_worker(lambda p=prepared: SimulationRunner.think_bot_turn(p))
+		assert "error" not in worker_box, f"Worker failed for {bot_key}: {worker_box['error']}"
+		decision = worker_box["result"]
+
+		assert live_sampler.calls == sampler_calls_before
+		assert serialize_quantum_board(runner.engine.board) == live_snapshot_before
+		assert runner.engine.board._occupancy_index is None
+
+		outcome = runner.accept_bot_turn(prepared, decision)
+		assert outcome.success
+		assert len(runner.action_records) == 1
+
+
+def test_bot_turn_refuses_stale_prepared_and_illegal_actions_without_mutating_match() -> None:
+	def _snapshot_match(runner: SimulationRunner):
+		return (
+			runner.match_finished,
+			runner.result,
+			len(runner.action_records),
+			runner.white_summary.turns,
+			runner.black_summary.turns,
+			dict(runner._repetition_counts),
+			serialize_quantum_board(runner.engine.board),
+		)
+
+	# 1) Stale prepared object after another move was applied, and double-accept after applying once.
+	runner = SimulationRunner(
+		MatchConfig(
+			white_controller_key="random_v1",
+			black_controller_key="random_v1",
+			seed=21,
+			max_full_moves=4,
+		)
+	)
+	prepared_ply0 = runner.prepare_bot_turn()
+	assert prepared_ply0 is not None
+	decision_ply0 = SimulationRunner.think_bot_turn(prepared_ply0)
+
+	first_outcome = runner.accept_bot_turn(prepared_ply0, decision_ply0)
+	assert first_outcome.success
+	after_first = _snapshot_match(runner)
+
+	duplicate_outcome = runner.accept_bot_turn(prepared_ply0, decision_ply0)
+	assert duplicate_outcome.success is False
+	assert _snapshot_match(runner) == after_first
+
+	# 2) Stale after match already moved on (another move applied before accept).
+	prepared_ply1 = runner.prepare_bot_turn()
+	assert prepared_ply1 is not None
+	decision_ply1 = SimulationRunner.think_bot_turn(prepared_ply1)
+	other_action = next(action for action in prepared_ply1.legal_actions if action != decision_ply1.action)
+	assert runner.apply_action(other_action).success
+	after_other = _snapshot_match(runner)
+
+	stale_outcome = runner.accept_bot_turn(prepared_ply1, decision_ply1)
+	assert stale_outcome.success is False
+	assert _snapshot_match(runner) == after_other
+
+	# 3) Prepared object from another runner instance is refused.
+	other_runner = SimulationRunner(
+		MatchConfig(white_controller_key="random_v1", black_controller_key="random_v1", seed=21)
+	)
+	other_prepared = other_runner.prepare_bot_turn()
+	assert other_prepared is not None
+	other_decision = SimulationRunner.think_bot_turn(other_prepared)
+	before_foreign = _snapshot_match(runner)
+	foreign_outcome = runner.accept_bot_turn(other_prepared, other_decision)
+	assert foreign_outcome.success is False
+	assert _snapshot_match(runner) == before_foreign
+
+	# 4) Replay pause/resume round-trip: refused while viewing older snapshot, accepted once on resume.
+	prepared_pause = runner.prepare_bot_turn()
+	assert prepared_pause is not None
+	decision_pause = SimulationRunner.think_bot_turn(prepared_pause)
+	live_snapshot = serialize_quantum_board(runner.engine.board)
+	older_snapshot = runner.action_records[0].board_state
+
+	runner.engine.board = deserialize_quantum_board(older_snapshot)
+	runner.engine.entanglement = EntanglementManager(runner.engine.board)
+	while_paused_snapshot = _snapshot_match(runner)
+	paused_outcome = runner.accept_bot_turn(prepared_pause, decision_pause)
+	assert paused_outcome.success is False
+	assert _snapshot_match(runner) == while_paused_snapshot
+
+	runner.engine.board = deserialize_quantum_board(live_snapshot)
+	runner.engine.entanglement = EntanglementManager(runner.engine.board)
+	resumed_outcome = runner.accept_bot_turn(prepared_pause, decision_pause)
+	assert resumed_outcome.success is True
+	after_resumed = _snapshot_match(runner)
+	assert runner.accept_bot_turn(prepared_pause, decision_pause).success is False
+	assert _snapshot_match(runner) == after_resumed
+
+	# 5) Stale after finalize_aborted().
+	prepared_before_abort = runner.prepare_bot_turn()
+	assert prepared_before_abort is not None
+	decision_before_abort = SimulationRunner.think_bot_turn(prepared_before_abort)
+	runner.finalize_aborted()
+	after_abort = _snapshot_match(runner)
+	aborted_outcome = runner.accept_bot_turn(prepared_before_abort, decision_before_abort)
+	assert aborted_outcome.success is False
+	assert _snapshot_match(runner) == after_abort
+
+	# 6) Action no longer legal at accept (both board mutation and illegal decision) refused cleanly.
+	fresh_runner = SimulationRunner(
+		MatchConfig(white_controller_key="random_v1", black_controller_key="random_v1", seed=33)
+	)
+	fresh_prepared = fresh_runner.prepare_bot_turn()
+	assert fresh_prepared is not None
+	sample = fresh_prepared.legal_actions[0]
+	illegal_decision = BotDecision(
+		action=BotAction(
+			action_kind=sample.action_kind,
+			piece_id="missing_piece",
+			source=sample.source,
+			target=sample.target,
+			secondary=sample.secondary,
+			is_capture=sample.is_capture,
+		),
+		chosen_score=None,
+		candidate_count=1,
+		decision_time_ms=0.5,
+	)
+	before_illegal = _snapshot_match(fresh_runner)
+	illegal_outcome = fresh_runner.accept_bot_turn(fresh_prepared, illegal_decision)
+	assert illegal_outcome.success is False
+	assert _snapshot_match(fresh_runner) == before_illegal
+
+	# Mutate the live board so a previously legal action is no longer legal.
+	valid_decision = SimulationRunner.think_bot_turn(fresh_prepared)
+	fresh_runner.engine.board.remove_piece(valid_decision.action.piece_id)
+	before_mutated = _snapshot_match(fresh_runner)
+	mutated_outcome = fresh_runner.accept_bot_turn(fresh_prepared, valid_decision)
+	assert mutated_outcome.success is False
+	assert _snapshot_match(fresh_runner) == before_mutated
+
+	# 7) Live legality check rejects an action even if the position stamp still matches,
+	#    and accepts a legal merge move through all three phases.
+	merge_board = _empty_board()
+	_add_piece(merge_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(merge_board, PieceType.KING, Color.BLACK, "e8", piece_id="bk", has_moved=True)
+	_add_piece(
+		merge_board,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"b1",
+		piece_id="wn",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("b1"): 0.5,
+			Position.from_algebraic("c3"): 0.5,
+		},
+	)
+	merge_runner = SimulationRunner(
+		MatchConfig(white_controller_key="random_v1", black_controller_key="random_v1", seed=41),
+		engine=QuantumChessEngine(merge_board, sampler=RandomBernoulliSampler(seed=41)),
+	)
+	merge_prepared = merge_runner.prepare_bot_turn()
+	assert merge_prepared is not None
+	regular_action = next(a for a in merge_prepared.legal_actions if a.action_kind.value == "regular")
+	merge_action = next(a for a in merge_prepared.legal_actions if a.action_kind.value == "merge")
+
+	before_live_reject = _snapshot_match(merge_runner)
+	with unittest.mock.patch.object(
+		merge_runner.engine,
+		"legal_regular_targets",
+		return_value={"moves": [], "captures": []},
+	):
+		live_reject = merge_runner.accept_bot_turn(
+			merge_prepared,
+			BotDecision(regular_action, None, 1, 0.2),
+		)
+	assert live_reject.success is False
+	assert _snapshot_match(merge_runner) == before_live_reject
+
+	merge_outcome = merge_runner.accept_bot_turn(
+		merge_prepared,
+		BotDecision(merge_action, None, 1, 0.2),
+	)
+	assert merge_outcome.success is True
+	assert merge_runner.white_summary.merge_actions == 1
+
+
+def test_bot_turn_exception_in_think_propagates_and_leaves_runner_usable() -> None:
+	class _BoomController:
+		agent_identity = type("Agent", (), {"kind": "bot", "name": "Boom Bot", "strategy_name": "boom"})()
+
+		def choose_action(self, engine, legal_actions, *, deadline_at_monotonic=None):
+			raise RuntimeError("worker search failed")
+
+	# Case 1: failure on ply 0 in a worker thread.
+	runner = SimulationRunner(
+		MatchConfig(white_controller_key="random_v1", black_controller_key="random_v1", seed=7)
+	)
+	runner.white_controller = _BoomController()
+	prepared = runner.prepare_bot_turn()
+	assert prepared is not None
+
+	caught: list[BaseException] = []
+
+	def _worker():
+		try:
+			SimulationRunner.think_bot_turn(prepared)
+		except BaseException as exc:
+			caught.append(exc)
+
+	thread = threading.Thread(target=_worker, daemon=True)
+	thread.start()
+	thread.join(timeout=5.0)
+	assert not thread.is_alive()
+	assert len(caught) == 1
+	assert isinstance(caught[0], RuntimeError)
+	assert str(caught[0]) == "worker search failed"
+
+	assert not runner.match_finished
+	assert runner.result is None
+	assert runner.action_records == []
+	assert runner.white_summary.turns == 0
+
+	aborted = runner.finalize_aborted()
+	assert aborted.result_type == "aborted"
+	assert aborted.winner is None
+	assert aborted.total_plies == 0
+	assert runner.match_finished
+
+	# Case 2: failure after one committed ply preserves prior record on finalize_aborted().
+	runner_mid = SimulationRunner(
+		MatchConfig(white_controller_key="random_v1", black_controller_key="random_v1", seed=8)
+	)
+	runner_mid.black_controller = _BoomController()
+	runner_mid.step()
+	assert len(runner_mid.action_records) == 1
+
+	prepared_black = runner_mid.prepare_bot_turn()
+	assert prepared_black is not None
+	try:
+		SimulationRunner.think_bot_turn(prepared_black)
+	except RuntimeError as exc:
+		assert str(exc) == "worker search failed"
+	else:
+		raise AssertionError("Expected RuntimeError from think_bot_turn")
+
+	assert not runner_mid.match_finished
+	aborted_mid = runner_mid.finalize_aborted()
+	assert aborted_mid.result_type == "aborted"
+	assert aborted_mid.winner is None
+	assert aborted_mid.total_plies == 1
+	assert len(aborted_mid.action_records) == 1
+
+
+def test_bot_turn_deadline_starts_at_think_not_prepare() -> None:
+	received_deadlines: list[object] = []
+
+	class _DeadlineRecorder:
+		agent_identity = type("Agent", (), {"kind": "bot", "name": "Recorder", "strategy_name": "rec"})()
+
+		def choose_action(self, engine, legal_actions, *, deadline_at_monotonic=None):
+			received_deadlines.append(deadline_at_monotonic)
+			return BotDecision(legal_actions[0], 0.0, len(legal_actions), 12.5)
+
+	class _LegacyTwoArgBot:
+		agent_identity = type("Agent", (), {"kind": "bot", "name": "Legacy", "strategy_name": "leg"})()
+
+		def __init__(self) -> None:
+			self.calls = 0
+
+		def choose_action(self, engine, legal_actions):
+			self.calls += 1
+			return BotDecision(legal_actions[0], None, len(legal_actions), 3.25)
+
+	clock = {"now": 100.0}
+
+	def _fake_perf_counter() -> float:
+		return clock["now"]
+
+	with unittest.mock.patch("backend.ai.simulation.time.perf_counter", side_effect=_fake_perf_counter):
+		runner = SimulationRunner(
+			MatchConfig(
+				white_controller_key="random_v1",
+				black_controller_key="random_v1",
+				seed=19,
+				move_time_limit_ms=250,
+			)
+		)
+		runner.white_controller = _DeadlineRecorder()
+		legacy_bot = _LegacyTwoArgBot()
+		runner.black_controller = legacy_bot
+
+		prepared = runner.prepare_bot_turn()
+		assert prepared is not None
+
+		# Simulate 5 seconds elapsing between prepare (GUI) and think (worker start).
+		clock["now"] = 105.0
+		decision = SimulationRunner.think_bot_turn(prepared)
+		assert len(received_deadlines) == 1
+		assert abs(received_deadlines[0] - 105.25) <= 1e-9
+
+		# Waiting before accept (e.g. bot_delay_ms or pause) must not inflate decision_time_ms.
+		clock["now"] = 112.0
+		outcome = runner.accept_bot_turn(prepared, decision)
+		assert outcome.success
+		assert abs(runner.action_records[-1].decision_time_ms - 12.5) <= 1e-9
+		assert abs(runner.white_summary.decision_time_total_ms - 12.5) <= 1e-9
+
+		# Legacy 2-argument controller works without deadline kwarg or touching runner state in think.
+		prepared_black = runner.prepare_bot_turn()
+		assert prepared_black is not None
+		assert prepared_black.accepts_deadline is False
+		clock["now"] = 120.0
+		decision_black = SimulationRunner.think_bot_turn(prepared_black)
+		assert legacy_bot.calls == 1
+		assert runner.accept_bot_turn(prepared_black, decision_black).success
+		assert abs(runner.action_records[-1].decision_time_ms - 3.25) <= 1e-9
+
+		# Unlimited time limit passes deadline_at_monotonic=None.
+		unlimited_runner = SimulationRunner(
+			MatchConfig(
+				white_controller_key="random_v1",
+				black_controller_key="random_v1",
+				seed=19,
+				move_time_limit_ms=None,
+			)
+		)
+		unlimited_runner.white_controller = _DeadlineRecorder()
+		prepared_unlimited = unlimited_runner.prepare_bot_turn()
+		assert prepared_unlimited is not None
+		clock["now"] = 130.0
+		_ = SimulationRunner.think_bot_turn(prepared_unlimited)
+		assert received_deadlines[-1] is None
+
+
 def run_all_tests():
 	"""Run the AI simulation tests."""
 	test_enumerator_includes_castling_split_castling_and_merge()
@@ -2432,6 +3011,11 @@ def run_all_tests():
 	test_cli_rejects_out_of_range_seed_with_exit_code_2()
 	test_boundary_seeds_are_saved()
 	test_setup_screen_seed_box_stops_at_18_digits()
+	test_bot_turn_three_phases_match_base_seeded_matches()
+	test_bot_turn_worker_thread_never_touches_live_board_or_sampler()
+	test_bot_turn_refuses_stale_prepared_and_illegal_actions_without_mutating_match()
+	test_bot_turn_exception_in_think_propagates_and_leaves_runner_usable()
+	test_bot_turn_deadline_starts_at_think_not_prepare()
 	return True
 
 
