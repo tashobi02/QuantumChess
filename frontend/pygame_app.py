@@ -1493,22 +1493,14 @@ class QuantumGameScreen:
 		settings: Optional[AppSettings] = None,
 		match_config: Optional[MatchConfig] = None,
 	):
-		from backend.quantum import QuantumChessEngine
-
 		self.screen = screen
 		self.screen_width = screen.get_width()
 		self.screen_height = screen.get_height()
 		self.settings = settings or AppSettings()
 		self.match_config = match_config or MatchConfig()
-		self.runner: Optional[SimulationRunner] = None
-		self.db = None
-
-		if self.match_config.mode == "human_vs_human":
-			self.engine = QuantumChessEngine()
-		else:
-			self.runner = SimulationRunner(self.match_config)
-			self.engine = self.runner.engine
-			self.db = get_database()
+		self.runner = SimulationRunner(self.match_config)
+		self.engine = self.runner.engine
+		self.db = get_database()
 		self.initial_board_state = serialize_quantum_board(self.engine.board)
 
 		self.assets = get_asset_loader()
@@ -1569,28 +1561,31 @@ class QuantumGameScreen:
 		self.resize(screen)
 
 	def _game_over(self) -> bool:
-		return self.runner.match_finished if self.runner else self.engine.board.winner is not None
+		return self.runner.match_finished or self.engine.board.winner is not None
 
 	def _active_side_is_bot(self) -> bool:
-		return bool(
-			self.runner
-			and self.runner.current_controller.agent_identity.kind == "bot"
+		return (
+			self.runner.current_controller.agent_identity.kind == "bot"
 			and not self.runner.match_finished
 		)
 
 	def _allow_undo(self) -> bool:
-		return self.runner is None and self.engine.can_undo()
+		return self.match_config.mode == "human_vs_human" and self.engine.can_undo()
+
+	def _undo_last_move(self) -> None:
+		if not self.runner.undo_last_action():
+			return
+		self._clear_selection()
+		self.status_message = "Undid last move."
+		self.status_color = UI_TEXT_PRIMARY
+		self.event_lines = []
 
 	def _player_label(self, color: Color) -> str:
-		if self.runner:
-			summary = self.runner.summary_for(color)
-			return f"{summary.agent.name} ({color.value.capitalize()})"
-		if color == Color.WHITE:
-			return "Player 1 (White)"
-		return "Player 2 (Black)"
+		summary = self.runner.summary_for(color)
+		return f"{summary.agent.name} ({color.value.capitalize()})"
 
 	def _match_result(self):
-		return self.runner.result if self.runner else None
+		return self.runner.result
 
 	def _schedule_next_bot_turn(self, *, immediate: bool = False) -> None:
 		delay = 0 if immediate else self.match_config.bot_delay_ms
@@ -1601,7 +1596,7 @@ class QuantumGameScreen:
 		self.engine.entanglement = EntanglementManager(self.engine.board)
 
 	def _build_analysis_snapshots(self) -> list[dict]:
-		if self.runner is not None:
+		if self.runner.action_records:
 			snapshots = [self.initial_board_state]
 			snapshots.extend(record.board_state for record in self.runner.action_records)
 			return snapshots
@@ -1654,7 +1649,7 @@ class QuantumGameScreen:
 		self.status_color = (189, 212, 244)
 
 	def _end_current_match(self) -> None:
-		if self.runner is None or self._game_over():
+		if self._game_over():
 			return
 		if self.analysis_paused:
 			self._toggle_analysis_pause()
@@ -1681,7 +1676,7 @@ class QuantumGameScreen:
 			self.status_color = (255, 215, 110)
 
 	def _persist_runner_result_if_needed(self, *, aborted: bool = False) -> None:
-		if self.runner is None or self.match_recorded:
+		if self.match_recorded:
 			return
 		if aborted and not self.runner.match_finished:
 			if not self.engine.board.move_log:
@@ -1704,8 +1699,6 @@ class QuantumGameScreen:
 		self.bot_search = None
 
 	def _maybe_finalize_runner_state(self) -> None:
-		if self.runner is None:
-			return
 		self.runner.refresh_state()
 		if self.runner.match_finished:
 			self._persist_runner_result_if_needed()
@@ -1714,22 +1707,18 @@ class QuantumGameScreen:
 		if _MOVE_DEBUG:
 			_legal = is_legal_action(self.engine, action)
 			print(f"[MOVE] {action.short_label()} | legal={_legal} | turn={self.engine.board.turn.value}")
-		if self.runner:
-			if prepared is not None:
-				outcome = self.runner.accept_bot_turn(prepared, decision)
-			else:
-				outcome = self.runner.apply_action(action)
+		if prepared is not None:
+			outcome = self.runner.accept_bot_turn(prepared, decision)
 		else:
-			outcome = apply_ai_action(self.engine, action)
+			outcome = self.runner.apply_action(action)
 		if hasattr(outcome, "success"):
 			self._set_outcome_feedback(outcome)
 			if outcome.success:
 				self._clear_selection()
 				self.assets.play_sound("capture" if outcome.capture_succeeded else "move")
-				if self.runner:
-					self._persist_runner_result_if_needed()
-					if not self._game_over() and self._active_side_is_bot() and not self.analysis_paused:
-						self._schedule_next_bot_turn()
+				self._persist_runner_result_if_needed()
+				if not self._game_over() and self._active_side_is_bot() and not self.analysis_paused:
+					self._schedule_next_bot_turn()
 			return outcome
 
 		self._persist_runner_result_if_needed()
@@ -1737,8 +1726,7 @@ class QuantumGameScreen:
 
 	def _perform_bot_turn(self) -> None:
 		if (
-			not self.runner
-			or not self._active_side_is_bot()
+			not self._active_side_is_bot()
 			or self._game_over()
 			or self.analysis_paused
 		):
@@ -2050,7 +2038,7 @@ class QuantumGameScreen:
 		self.undo_button.update(mouse_pos)
 		self.end_match_button.update(mouse_pos)
 		self.undo_button.disabled = game_over or bot_turn or self.analysis_paused or not self._allow_undo()
-		self.end_match_button.disabled = game_over or self.runner is None
+		self.end_match_button.disabled = game_over
 
 		for event in events:
 			if event.type == pygame.KEYDOWN:
@@ -2073,11 +2061,7 @@ class QuantumGameScreen:
 						return "new_game"
 					continue
 				if event.key in (pygame.K_u, pygame.K_z) and self._allow_undo():
-					self.engine.undo_move()
-					self._clear_selection()
-					self.status_message = "Undid last move."
-					self.status_color = UI_TEXT_PRIMARY
-					self.event_lines = []
+					self._undo_last_move()
 				elif event.key == pygame.K_1:
 					self._set_mode("regular")
 				elif event.key == pygame.K_2:
@@ -2088,7 +2072,7 @@ class QuantumGameScreen:
 			elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
 				if game_over:
 					continue
-				if self.runner is not None and self.end_match_button.rect.collidepoint(event.pos):
+				if self.end_match_button.rect.collidepoint(event.pos):
 					self._end_current_match()
 					return None
 				if self.analysis_paused:
@@ -2099,11 +2083,7 @@ class QuantumGameScreen:
 						return None
 
 				if self.undo_button.rect.collidepoint(event.pos) and self._allow_undo():
-					self.engine.undo_move()
-					self._clear_selection()
-					self.status_message = "Undid last move."
-					self.status_color = UI_TEXT_PRIMARY
-					self.event_lines = []
+					self._undo_last_move()
 					return None
 
 				board_x = event.pos[0] - self.board_offset_x
@@ -2122,13 +2102,10 @@ class QuantumGameScreen:
 		title_surface = self.title_font.render("QUANTUM CHESS", True, UI_TEXT_PRIMARY)
 		self.screen.blit(title_surface, title_surface.get_rect(centerx=self.screen_width // 2, top=self.title_y))
 
-		if self.runner:
-			subtitle = (
-				f"{self._player_label(Color.WHITE)} vs {self._player_label(Color.BLACK)}"
-				" • 1:Regular  2:Split  3:Merge"
-			)
-		else:
-			subtitle = "Quantum Rules • 1:Regular  2:Split  3:Merge"
+		subtitle = (
+			f"{self._player_label(Color.WHITE)} vs {self._player_label(Color.BLACK)}"
+			" • 1:Regular  2:Split  3:Merge"
+		)
 		subtitle = self._clip_text_to_width(subtitle, self.small_font, self.screen_width - 16)
 		subtitle_surface = self.small_font.render(subtitle, True, UI_TEXT_MUTED)
 		self.screen.blit(subtitle_surface, subtitle_surface.get_rect(centerx=self.screen_width // 2, top=self.subtitle_y))
@@ -2147,8 +2124,7 @@ class QuantumGameScreen:
 				button.hover_border_color = (144, 162, 186)
 			button.draw(self.screen)
 		self.undo_button.draw(self.screen)
-		if self.runner is not None:
-			self.end_match_button.draw(self.screen)
+		self.end_match_button.draw(self.screen)
 
 	@staticmethod
 	def _clip_text_to_width(text: str, font: pygame.font.Font, max_width: int) -> str:
@@ -2675,6 +2651,8 @@ class QuantumGameScreen:
 
 	def _winner_popup_message(self) -> Optional[str]:
 		"""Return centered winner text once the game has ended."""
+		if self.analysis_paused:
+			return None  # it would hide the reviewed board
 		if self.bot_failed:
 			return "Match aborted: the bot failed"
 		result = self._match_result()

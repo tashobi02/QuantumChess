@@ -203,7 +203,7 @@ python main.py
 
 A Pygame window opens. Choose **New Game** and pick who plays each side: a human or one of the two bots.
 
-In a game, `1` / `2` / `3` select Regular, Split and Merge, `P` reviews earlier moves (`←` / `→`), `U` undoes a move (human vs human), `E` ends a match that has a bot, `F11` toggles full screen and `Esc` returns to the menu. The full rules are in [QUANTUM_RULES.md](QUANTUM_RULES.md).
+In a game, `1` / `2` / `3` select Regular, Split and Merge, `P` reviews earlier moves (`←` / `→`), `U` undoes a move (human vs human), `E` ends the match, `F11` toggles full screen and `Esc` returns to the menu. The full rules are in [QUANTUM_RULES.md](QUANTUM_RULES.md).
 
 ---
 
@@ -224,7 +224,7 @@ python main.py --cli simulate --white heuristic_v2 --black heuristic_v2 --games 
 
 ### 7. Look at Stored Results
 
-Bot matches are stored in `data/quantum_chess.db`.
+Matches between bots, people or both are stored in `data/quantum_chess.db`.
 
 ```bash
 python main.py --cli botstats

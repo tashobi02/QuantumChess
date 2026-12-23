@@ -839,6 +839,7 @@ def test_the_screen_keeps_running_while_a_bot_thinks(make_display, monkeypatch, 
 	run_frames(screen)
 	assert [record.action for record in screen.runner.action_records][1:] == [bot.chosen]
 	assert bot.calls == 1
+	assert screen.undo_button.disabled and screen.engine.can_undo()  # only two humans may undo
 
 
 def test_the_search_thread_never_touches_the_live_board(make_display, gated_bot):
@@ -1080,3 +1081,152 @@ def test_ending_a_match_during_a_search_draws_the_result_popup(searching, monkey
 	screen.draw()
 
 	assert len(drawn) == 2 and popups == ["Draw by aborted"]
+
+# --- two-human matches are recorded (W3.7) ---
+import json
+
+from backend.ai import MatchConfig, SimulationRunner, simulation
+from backend.state import PieceType
+
+KNIGHT_SHUFFLE = ("regular:g1->f3", "regular:g8->f6", "regular:f3->g1", "regular:f6->g8")
+
+
+def two_humans(make_display, seed: int = 1):
+	return app.QuantumGameScreen(make_display(), app.AppSettings(sound_enabled=False), MatchConfig(seed=seed))
+
+
+def listed_action(engine, label: str):
+	return next(action for action in enumerate_legal_actions(engine) if action.short_label() == label)
+
+
+def play(screen, *labels) -> None:
+	for label in labels:
+		screen._commit_action(listed_action(screen.engine, label))
+		screen.handle_events([])  # the next frame, where a position without a move is noticed
+
+
+def stored_plies() -> list:
+	with closing(sqlite3.connect(database.get_database().db_path)) as connection:
+		return connection.execute(
+			"SELECT notation, board_state_json FROM quantum_match_actions ORDER BY ply_number").fetchall()
+
+
+def test_undone_moves_leave_nothing_in_a_stored_two_human_match(make_display):
+	screen = two_humans(make_display)
+	play(screen, *KNIGHT_SHUFFLE, *KNIGHT_SHUFFLE)  # ply 8: this position for the second time
+	press_key(screen, pygame.K_u)
+	play(screen, KNIGHT_SHUFFLE[3])  # still the second time, not the third
+	assert not screen.runner.match_finished
+	click(screen, screen.undo_button.rect.center)
+	press_key(screen, pygame.K_z)
+	play(screen, "split:b1->a3|c3")  # a different move, taken back again
+	press_key(screen, pygame.K_u)
+	play(screen, *KNIGHT_SHUFFLE[2:], KNIGHT_SHUFFLE[0])
+	assert not screen.runner.match_finished
+	play(screen, KNIGHT_SHUFFLE[1])  # both knights out for the third time, after plies 2 and 6
+
+	straight = SimulationRunner(MatchConfig(seed=1))  # the same game without any undo
+	for label in (KNIGHT_SHUFFLE * 3)[:10]:
+		straight.apply_action(listed_action(straight.engine, label))
+
+	assert straight.result.result_type == "threefold_repetition"
+	assert stored_matches() == [("threefold_repetition", 10)]
+	assert stored_plies() == [(record.notation, json.dumps(record.board_state)) for record in straight.action_records]
+	assert screen.runner.result.white_summary == straight.result.white_summary
+	assert screen.runner.result.black_summary == straight.result.black_summary
+
+
+def test_a_two_human_match_ends_when_the_next_player_has_no_move(make_display):
+	screen = two_humans(make_display)
+	board = screen.engine.board
+	board.pieces.clear()
+	for kind, color, square in (
+		(PieceType.KING, Color.WHITE, "e1"), (PieceType.PAWN, Color.WHITE, "a4"), (PieceType.PAWN, Color.BLACK, "a5"),
+	):
+		board.add_piece(kind, color, Position.from_algebraic(square), has_moved=True)
+
+	play(screen, "regular:e1->e2")
+
+	assert screen.runner.result.result_type == "no_legal_action"
+	assert stored_matches() == [("no_legal_action", 1)]
+
+	assert "no legal action" in screen._winner_popup_message()
+	press_key(screen, pygame.K_p)
+	assert screen.analysis_paused and screen._winner_popup_message() is None  # it would hide the reviewed board
+	press_key(screen, pygame.K_p)
+	assert "no legal action" in screen._winner_popup_message()
+	assert press_key(screen, pygame.K_n) == "new_game"
+
+
+def test_the_manual_seed_decides_the_observations_of_a_two_human_match(make_display):
+	def capture_a_split_knight(seed: int):
+		screen = two_humans(make_display, seed)
+		play(screen, "regular:e2->e4", "split:b8->a6|c6", "regular:f1xa6")
+		record = screen.runner.action_records[-1]
+		return record.capture_succeeded, record.events
+
+	first = [capture_a_split_knight(seed) for seed in range(12)]
+
+	assert first == [capture_a_split_knight(seed) for seed in range(12)]
+	assert {succeeded for succeeded, _ in first} == {True, False}
+
+
+@pytest.mark.parametrize("leave", ["end_key", "end_button", "exit"])
+def test_a_two_human_match_is_stored_as_aborted_only_if_a_move_stands(make_display, leave):
+	screen = two_humans(make_display)
+
+	def end() -> None:
+		if leave == "end_key":
+			press_key(screen, pygame.K_e)
+		elif leave == "end_button":
+			click(screen, screen.end_match_button.rect.center)
+		else:
+			screen.finalize_before_exit()
+
+	end()  # no move yet
+	play(screen, "regular:e2->e4")
+	press_key(screen, pygame.K_u)
+	end()  # every move taken back
+	assert stored_matches() == [] and not screen.runner.match_finished
+
+	play(screen, "regular:d2->d4")
+	end()
+	end()
+	press_key(screen, pygame.K_u)  # a stored match stays as it is
+
+	assert stored_matches() == [("aborted", 1)]
+	assert len(screen.runner.action_records) == len(screen.engine.board.move_log) == 1
+
+
+@pytest.mark.parametrize("seed, captured", [(1, False), (2, True)])  # the knight branch is absent or removed
+def test_undo_restores_the_position_after_a_capture_and_a_replay_pause(make_display, seed, captured):
+	screen = two_humans(make_display, seed)
+	play(screen, "regular:e2->e4", "split:b8->a6|c6")
+	before = serialize_quantum_board(screen.engine.board)
+	play(screen, "regular:f1xa6")
+	assert screen.runner.action_records[-1].capture_succeeded is captured
+	after_capture = serialize_quantum_board(screen.engine.board)
+
+	for key in (pygame.K_p, pygame.K_LEFT, pygame.K_LEFT):
+		press_key(screen, key)
+	assert screen.analysis_paused and screen.analysis_cursor == 1
+	press_key(screen, pygame.K_u)  # no undo while replaying
+	press_key(screen, pygame.K_p)
+	assert serialize_quantum_board(screen.engine.board) == after_capture
+	press_key(screen, pygame.K_u)
+
+	assert serialize_quantum_board(screen.engine.board) == before
+	assert screen.runner.action_records[-1].board_state == before
+	assert screen.runner.summary_for(Color.WHITE).capture_attempts == 0
+
+
+def test_a_quiet_two_human_frame_stops_listing_moves_at_the_first_one(make_display, monkeypatch):
+	screen = two_humans(make_display)
+	play(screen, "regular:e2->e4")
+	asked, listing = [], simulation.enumerate_legal_actions
+	monkeypatch.setattr(simulation, "enumerate_legal_actions",
+		lambda engine, **kwargs: asked.append(kwargs.get("max_actions")) or listing(engine, **kwargs))
+
+	run_frames(screen, 5)
+
+	assert asked == [1] * 5

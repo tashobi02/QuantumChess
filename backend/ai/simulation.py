@@ -6,7 +6,7 @@ import inspect
 import random
 import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 from backend.ai.actions import apply_action, enumerate_legal_actions, is_legal_action
@@ -104,6 +104,8 @@ class SimulationRunner:
         self._result_persisted = False
         self._started_at = time.perf_counter()
         self._repetition_counts: dict[str, int] = defaultdict(int)
+        # Two-human matches only: (white summary, black summary, repetition counts) before each action.
+        self._undo_stack: list[tuple[SideMetricsSummary, SideMetricsSummary, dict[str, int]]] = []
         self._runner_token = object()
         self._pending_legal_actions: Optional[list[BotAction]] = None
         self._pending_prepared: Optional[PreparedBotTurn] = None
@@ -340,6 +342,10 @@ class SimulationRunner:
                 return self.result
             return MoveOutcome(False, f"Illegal move: {action.short_label()}")
 
+        before = None
+        if self.config.mode == "human_vs_human":
+            before = (replace(self.white_summary), replace(self.black_summary), self._repetition_counts.copy())
+
         summary = self._summary_for(current_color)
         summary.turns += 1
         summary.actions_total += 1
@@ -368,6 +374,8 @@ class SimulationRunner:
                 self._finalize_illegal_action(current_color)
             return outcome
 
+        if before is not None:
+            self._undo_stack.append(before)
         if outcome.capture_succeeded:
             summary.capture_successes += 1
         if outcome.promoted_piece_id:
@@ -392,6 +400,21 @@ class SimulationRunner:
         self._refresh_final_metrics()
         self._finalize_if_needed()
         return outcome
+
+    def undo_last_action(self) -> bool:
+        """Take back the last action of an unfinished two-human match.
+
+        The sampler is not rewound, so a repeated observation can come out differently.
+        """
+        if self.match_finished or self.config.mode != "human_vs_human" or not self.engine.undo_move():
+            return False
+        # Empty when the position was played straight on the engine: there is nothing to restore here.
+        if self._undo_stack:
+            self.white_summary, self.black_summary, self._repetition_counts = self._undo_stack.pop()
+            self.action_records.pop()
+        self._pending_legal_actions = None
+        self._pending_prepared = None
+        return True
 
     def step(self) -> MatchResult:
         """Advance the match by one automated turn."""
@@ -427,7 +450,7 @@ class SimulationRunner:
                 winner=self.engine.board.winner,
                 result_type="king_existence_zero",
             )
-        elif not self.available_actions():
+        elif not self.available_actions(max_actions=1):  # the screen asks every frame
             self._finalize_draw("no_legal_action")
         return self.result
 
