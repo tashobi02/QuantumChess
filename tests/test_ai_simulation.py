@@ -275,7 +275,7 @@ def test_heuristic_bot_prefers_promotion() -> None:
 	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk")
 	_add_piece(board, PieceType.PAWN, Color.WHITE, "a7", piece_id="wp")
 	engine = QuantumChessEngine(board)
-	controller = build_controller("heuristic_v1", Color.WHITE, seed=5)
+	controller = build_controller("heuristic_v2", Color.WHITE, seed=5)
 	actions = enumerate_legal_actions(engine)
 
 	decision = controller.choose_action(engine, actions)
@@ -286,6 +286,17 @@ def test_heuristic_bot_prefers_promotion() -> None:
 def test_automated_controller_catalog_exposes_public_bots() -> None:
 	keys = automated_controller_keys()
 	assert keys == ["heuristic_v2", "simple_minimax_v1"]
+
+
+def test_removed_bots_are_gone_from_the_catalog() -> None:
+	assert sorted(CONTROLLER_CATALOG) == ["heuristic_v2", "human", "random_v1", "simple_minimax_v1"]
+	for key in ("heuristic_v1", "mcts_v1", "hybrid_v1"):
+		try:
+			build_controller(key, Color.WHITE)
+		except KeyError:
+			pass
+		else:
+			raise AssertionError(f"{key} can still be built")
 
 
 def test_heuristic_v2_prefers_promotion() -> None:
@@ -2208,37 +2219,6 @@ def test_setup_screen_removes_off_move_time_limit_and_defaults_to_250ms() -> Non
 		assert "Off" not in setup.move_time_limit_button.text
 
 
-def test_mcts_v1_prefers_promotion() -> None:
-	board = _empty_board()
-	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
-	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk")
-	_add_piece(board, PieceType.PAWN, Color.WHITE, "a7", piece_id="wp")
-	engine = QuantumChessEngine(board)
-	controller = build_controller("mcts_v1", Color.WHITE, seed=5, move_time_limit_ms=280)
-	actions = enumerate_legal_actions(engine)
-
-	decision = controller.choose_action(engine, actions)
-	assert decision.action.piece_id == "wp"
-	assert decision.action.target == Position.from_algebraic("a8")
-	assert decision.diagnostics.get("progressive_widening") is True
-	assert decision.diagnostics.get("hybridized_mcts") is not True
-	assert decision.diagnostics.get("heuristic_primary") is None
-
-def test_hybrid_v1_prefers_promotion() -> None:
-	board = _empty_board()
-	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
-	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk")
-	_add_piece(board, PieceType.PAWN, Color.WHITE, "a7", piece_id="wp")
-	engine = QuantumChessEngine(board)
-	controller = build_controller("hybrid_v1", Color.WHITE, seed=5, move_time_limit_ms=320)
-	actions = enumerate_legal_actions(engine)
-
-	decision = controller.choose_action(engine, actions)
-	assert decision.action.piece_id == "wp"
-	assert decision.action.target == Position.from_algebraic("a8")
-	assert decision.diagnostics.get("hybrid") is True
-
-
 def test_bot_type_error_surfaces_after_one_call() -> None:
 	calls = []
 
@@ -2407,6 +2387,7 @@ def run_all_tests():
 	test_illegal_bot_actions_are_converted_into_losses()
 	test_heuristic_bot_prefers_promotion()
 	test_automated_controller_catalog_exposes_public_bots()
+	test_removed_bots_are_gone_from_the_catalog()
 	test_heuristic_v2_prefers_promotion()
 	test_heuristic_v2_matches_strict_maximin()
 	test_heuristic_v2_takes_free_king_at_250ms()
@@ -2443,8 +2424,6 @@ def run_all_tests():
 	test_simple_minimax_opening_book_does_not_sleep_and_reports_honest_determinism()
 	test_public_bots_same_seed_no_limit_match_move_for_move()
 	test_setup_screen_removes_off_move_time_limit_and_defaults_to_250ms()
-	test_mcts_v1_prefers_promotion()
-	test_hybrid_v1_prefers_promotion()
 	test_bot_type_error_surfaces_after_one_call()
 	test_bot_with_keyword_arguments_receives_deadline()
 	test_white_win_on_ply_five_counts_three_full_moves()
