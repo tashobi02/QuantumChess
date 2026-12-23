@@ -271,9 +271,11 @@ If either branch would fall below $p_{\min}$, the pass-through move is **illegal
 
 ### Multiple Blockers
 
-If $\alpha$ must pass through $n$ squares $m_1, m_2, \ldots, m_n$ occupied by pieces $\beta_1, \beta_2, \ldots, \beta_n$ with respective probabilities $q_1, q_2, \ldots, q_n$, the probability of the branch that successfully reaches $d$ is:
+If $\alpha$ must pass through intermediate squares $M = \{m_1, m_2, \ldots, m_n\}$ occupied by a set of distinct blocking pieces $B$, branches of the **same** piece are mutually exclusive rather than independent, so piece $\beta \in B$ leaves the path clear with probability $\max\!\left(0,\ 1 - \sum_{m \in M} P(\beta \in m)\right)$. Multiplying over distinct blocking pieces gives:
 
-$$p_\alpha^{\,\text{pass}} = p_\alpha \cdot \prod_{k=1}^{n} (1 - q_k)$$
+$$p_\alpha^{\,\text{pass}} = p_\alpha \cdot \prod_{\beta \in B} \max\!\left(0,\ 1 - \sum_{m \in M} P(\beta \in m)\right)$$
+
+For example, if one piece occupies two path squares with probabilities $0.5$ and $0.5$, its clear probability is $1 - (0.5 + 0.5) = 0$ and the move is illegal; if it occupies two path squares with $0.25$ and $0.25$ (and $0.5$ off the path), its clear probability is $1 - (0.25 + 0.25) = 0.5$. When every occupied square on the path belongs to a distinct piece $\beta_k$ with probability $q_k$, this reduces to $p_\alpha \cdot \prod_{k=1}^{n} (1 - q_k)$.
 
 In the current engine, all non-passing mass is aggregated back to the **source** branch (not split into per-blocker intermediate branches):
 
@@ -349,7 +351,7 @@ In dual split-castling (queen-side + king-side), both rooks are linked both to t
 **Model limits (one-way conditional links).** Pass-through links are one-way conditional branch-removal rules with per-piece renormalisation rather than a full joint whole-board state table. This has two consequences:
 
 - Observing the **moving piece** of a pass-through does not update the blocker's probability distribution (unlike split castling, which registers symmetric king–rook links).
-- Observing a **blocker** reproduces exact joint conditional probabilities for a whole piece over one path with a single blocker (and when both split paths share one blocker on one square); split castling reproduces exact joint probabilities when observing either the king or rook(s). When multiple blockers share a source branch or the moving piece holds other unrelated branches, branch removal and renormalisation preserve the exact set of possible squares under blocker observation, but the renormalised weights can differ from exact joint odds (for example, after a split over two independent 50% blockers, observing one blocker absent keeps the source branch at $\frac{1}{2}$ and the two destinations at $\frac{1}{4}$ each, whereas the exact joint odds are $\frac{1}{2}, \frac{1}{4}, \frac{1}{4}$ on the clear destination, the other destination, and the source respectively).
+- Observing a **blocker** reproduces exact joint conditional probabilities for a whole piece over one path with a single blocker (including one blocker on multiple squares of that path when observed on-path or at its off-path square, and when both split paths share one blocker on one square); split castling reproduces exact joint probabilities when observing either the king or rook(s). When multiple blockers share a source branch or the moving piece holds other unrelated branches, branch removal and renormalisation preserve the exact set of possible squares under blocker observation, but the renormalised weights can differ from exact joint odds (for example, after a split over two independent 50% blockers, observing one blocker absent keeps the source branch at $\frac{1}{2}$ and the two destinations at $\frac{1}{4}$ each, whereas the exact joint odds are $\frac{1}{2}, \frac{1}{4}, \frac{1}{4}$ on the clear destination, the other destination, and the source respectively).
 
 **Entanglement chains.** Pieces can be entangled with multiple other pieces simultaneously. Observing one piece anywhere in the chain can cascade through all entangled pieces, causing large-scale board-state changes in a single step.
 

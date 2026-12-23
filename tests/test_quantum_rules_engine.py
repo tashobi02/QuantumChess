@@ -7,6 +7,7 @@ from typing import Iterable, List
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from backend.ai.actions import apply_action, enumerate_legal_actions
 from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
 from backend.quantum.geometry import squares_between
@@ -2121,3 +2122,278 @@ def test_split_castling_links_survive_snapshot_roundtrip_and_capture() -> None:
             assert restored_rook.probability_at(Position.from_algebraic("h1")) == 1.0
             assert restored_king.probability_at(Position.from_algebraic("d1")) == 1.0
         restored_engine.validate_state()
+
+
+def test_same_blocker_on_two_path_squares_summing_to_one_is_illegal_and_unlisted() -> None:
+    board = _empty_board()
+    rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    _add_piece(
+        board,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("a3"): 0.5,
+        },
+    )
+    _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board, _record_history=False)
+    before = engine.board.copy()
+
+    # Classical and split moves across a2+a3 must be rejected cleanly without mutating state.
+    regular = engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a5"))
+    assert regular.success is False
+    assert engine.board == before
+
+    split = engine.split_move(
+        "wr1",
+        Position.from_algebraic("a1"),
+        Position.from_algebraic("a5"),
+        Position.from_algebraic("d1"),
+    )
+    assert split.success is False
+    assert engine.board == before
+
+    # Prechecks and enumerate_legal_actions must not list any move over a2+a3 to a5.
+    assert Position.from_algebraic("a5") not in engine.legal_regular_targets("wr1", Position.from_algebraic("a1"))["moves"]
+    assert Position.from_algebraic("a5") not in engine.legal_split_targets("wr1", Position.from_algebraic("a1"))
+    actions = enumerate_legal_actions(engine)
+    assert not any(
+        a.piece_id == rook.piece_id
+        and (a.target == Position.from_algebraic("a5") or a.secondary == Position.from_algebraic("a5"))
+        for a in actions
+    )
+    # Every listed action must succeed when applied.
+    for action in actions:
+        probe = engine.clone_for_simulation(ScriptedSampler([True, True, True, True]))
+        assert apply_action(probe, action).success, f"Listed action rejected: {action}"
+
+    # Capture over two squares of one blocker summing to 1.0 must also be unlisted.
+    board_cap = _empty_board()
+    _add_piece(board_cap, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    _add_piece(
+        board_cap,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("a3"): 0.5,
+        },
+    )
+    _add_piece(board_cap, PieceType.PAWN, Color.BLACK, "a5", piece_id="bp1")
+    _add_piece(board_cap, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board_cap, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    eng_cap = QuantumChessEngine(board_cap)
+    assert Position.from_algebraic("a5") not in eng_cap.legal_regular_targets("wr1", Position.from_algebraic("a1"))["captures"]
+    assert not any(
+        a.piece_id == "wr1" and a.target == Position.from_algebraic("a5")
+        for a in enumerate_legal_actions(eng_cap)
+    )
+
+
+def test_same_blocker_on_two_path_squares_matches_brute_force_exact() -> None:
+    # 3-branch blocker: a2 (0.25), a3 (0.25), h8 (0.5). Clear prob = 1 - (0.25 + 0.25) = 0.5.
+    worlds = _joint_from_independent(
+        {
+            "wr1": {"a1": 1.0},
+            "bn1": {"a2": 0.25, "a3": 0.25, "h8": 0.5},
+        }
+    )
+    worlds = _joint_classical_move(worlds, "wr1", "a1", "a5")
+
+    for obs_sq in ("a2", "a3", "h8"):
+        for present in (True, False):
+            board = _empty_board()
+            rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+            knight = _add_piece(
+                board,
+                PieceType.KNIGHT,
+                Color.BLACK,
+                "a2",
+                piece_id="bn1",
+                branches={
+                    Position.from_algebraic("a2"): 0.25,
+                    Position.from_algebraic("a3"): 0.25,
+                    Position.from_algebraic("h8"): 0.5,
+                },
+            )
+            engine = QuantumChessEngine(board)
+            assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a5")).success
+            _assert_marginals_close(_piece_marginal(rook), _joint_marginal(worlds, "wr1"))
+
+            events: List[str] = []
+            engine._apply_observation(knight, Position.from_algebraic(obs_sq), present, events)
+            expected = _joint_marginal(_joint_condition(worlds, "bn1", obs_sq, present), "wr1")
+            if present or obs_sq == "h8":
+                _assert_marginals_close(_piece_marginal(rook), expected)
+            else:
+                assert set(_piece_marginal(rook).keys()) == set(expected.keys())
+                # Observing the second on-path square absent settles knight to h8 and rook to a5.
+                other_on_path = "a3" if obs_sq == "a2" else "a2"
+                engine._apply_observation(knight, Position.from_algebraic(other_on_path), False, events)
+                _assert_marginals_close(_piece_marginal(rook), {"a5": 1.0})
+            engine.validate_state()
+
+    # 4-branch blocker: a2 (0.25), a3 (0.25), g7 (0.25), h8 (0.25).
+    worlds4 = _joint_from_independent(
+        {
+            "wr1": {"a1": 1.0},
+            "bn1": {"a2": 0.25, "a3": 0.25, "g7": 0.25, "h8": 0.25},
+        }
+    )
+    worlds4 = _joint_classical_move(worlds4, "wr1", "a1", "a5")
+    for obs_sq in ("a2", "a3", "g7", "h8"):
+        for present in (True, False):
+            board = _empty_board()
+            rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+            knight = _add_piece(
+                board,
+                PieceType.KNIGHT,
+                Color.BLACK,
+                "a2",
+                piece_id="bn1",
+                branches={
+                    Position.from_algebraic("a2"): 0.25,
+                    Position.from_algebraic("a3"): 0.25,
+                    Position.from_algebraic("g7"): 0.25,
+                    Position.from_algebraic("h8"): 0.25,
+                },
+            )
+            engine = QuantumChessEngine(board)
+            assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a5")).success
+            _assert_marginals_close(_piece_marginal(rook), _joint_marginal(worlds4, "wr1"))
+
+            events: List[str] = []
+            engine._apply_observation(knight, Position.from_algebraic(obs_sq), present, events)
+            expected = _joint_marginal(_joint_condition(worlds4, "bn1", obs_sq, present), "wr1")
+            if present:
+                _assert_marginals_close(_piece_marginal(rook), expected)
+            else:
+                assert set(_piece_marginal(rook).keys()) == set(expected.keys())
+            engine.validate_state()
+
+
+def test_same_blocker_on_two_path_squares_in_split_and_mixed_multi_blocker() -> None:
+    # Split move where one path crosses two branches of one blocker: 0.5 * (1 - 0.5) = 0.25.
+    split_worlds = _joint_from_independent(
+        {
+            "wr1": {"a1": 1.0},
+            "bn1": {"a2": 0.25, "a3": 0.25, "h8": 0.5},
+        }
+    )
+    split_worlds = _joint_split_move(split_worlds, "wr1", "a1", "a5", "d1")
+    for obs_sq in ("a2", "a3", "h8"):
+        for present in (True, False):
+            board = _empty_board()
+            rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+            knight = _add_piece(
+                board,
+                PieceType.KNIGHT,
+                Color.BLACK,
+                "a2",
+                piece_id="bn1",
+                branches={
+                    Position.from_algebraic("a2"): 0.25,
+                    Position.from_algebraic("a3"): 0.25,
+                    Position.from_algebraic("h8"): 0.5,
+                },
+            )
+            engine = QuantumChessEngine(board)
+            assert engine.split_move(
+                "wr1",
+                Position.from_algebraic("a1"),
+                Position.from_algebraic("a5"),
+                Position.from_algebraic("d1"),
+            ).success
+            _assert_marginals_close(_piece_marginal(rook), _joint_marginal(split_worlds, "wr1"))
+
+            events: List[str] = []
+            engine._apply_observation(knight, Position.from_algebraic(obs_sq), present, events)
+            expected = _joint_marginal(_joint_condition(split_worlds, "bn1", obs_sq, present), "wr1")
+            assert set(_piece_marginal(rook).keys()) == set(expected.keys())
+            engine.validate_state()
+
+    # Split threshold edge: a2=0.4, a3=0.4, h8=0.2 -> clear=0.2, split pass=0.10 < 0.125 (illegal),
+    # while classical pass=0.20 >= 0.125 (legal). Naive product 0.5*0.6*0.6=0.18 wrongly allowed split.
+    board_edge = _empty_board()
+    _add_piece(board_edge, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    _add_piece(
+        board_edge,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.4,
+            Position.from_algebraic("a3"): 0.4,
+            Position.from_algebraic("h8"): 0.2,
+        },
+    )
+    _add_piece(board_edge, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    _add_piece(board_edge, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    eng_edge = QuantumChessEngine(board_edge)
+    assert Position.from_algebraic("a5") not in eng_edge.legal_split_targets("wr1", Position.from_algebraic("a1"))
+    assert Position.from_algebraic("a5") in eng_edge.legal_regular_targets("wr1", Position.from_algebraic("a1"))["moves"]
+    assert not eng_edge.split_move(
+        "wr1",
+        Position.from_algebraic("a1"),
+        Position.from_algebraic("a5"),
+        Position.from_algebraic("d1"),
+    ).success
+    for action in enumerate_legal_actions(eng_edge):
+        probe = eng_edge.clone_for_simulation(ScriptedSampler([True, True, True, True]))
+        assert apply_action(probe, action).success, f"Listed action rejected: {action}"
+
+    # Mixed blockers: bn1 on a2 (0.25) + a3 (0.25) and bb1 on a4 (0.5).
+    # Pass prob = (1 - 0.5) * (1 - 0.5) = 0.25.
+    mixed_worlds = _joint_from_independent(
+        {
+            "wr1": {"a1": 1.0},
+            "bn1": {"a2": 0.25, "a3": 0.25, "h8": 0.5},
+            "bb1": {"a4": 0.5, "g8": 0.5},
+        }
+    )
+    mixed_worlds = _joint_classical_move(mixed_worlds, "wr1", "a1", "a6")
+    for obs_pid, obs_sq in (("bn1", "a2"), ("bn1", "a3"), ("bn1", "h8"), ("bb1", "a4"), ("bb1", "g8")):
+        for present in (True, False):
+            board = _empty_board()
+            rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+            _add_piece(
+                board,
+                PieceType.KNIGHT,
+                Color.BLACK,
+                "a2",
+                piece_id="bn1",
+                branches={
+                    Position.from_algebraic("a2"): 0.25,
+                    Position.from_algebraic("a3"): 0.25,
+                    Position.from_algebraic("h8"): 0.5,
+                },
+            )
+            _add_piece(
+                board,
+                PieceType.BISHOP,
+                Color.BLACK,
+                "a4",
+                piece_id="bb1",
+                branches={
+                    Position.from_algebraic("a4"): 0.5,
+                    Position.from_algebraic("g8"): 0.5,
+                },
+            )
+            engine = QuantumChessEngine(board)
+            assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a6")).success
+            _assert_marginals_close(_piece_marginal(rook), _joint_marginal(mixed_worlds, "wr1"))
+
+            obs_piece = board.get_piece(obs_pid)
+            assert obs_piece is not None
+            events: List[str] = []
+            engine._apply_observation(obs_piece, Position.from_algebraic(obs_sq), present, events)
+            expected = _joint_marginal(_joint_condition(mixed_worlds, obs_pid, obs_sq, present), "wr1")
+            assert set(_piece_marginal(rook).keys()) == set(expected.keys())
+            engine.validate_state()

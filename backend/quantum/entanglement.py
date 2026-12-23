@@ -139,6 +139,10 @@ class EntanglementManager:
         ]
         self._append_unique_rules(rules_to_add)
 
+    def register_rules(self, rules: Sequence[EntanglementRule]) -> None:
+        """Register pre-built entanglement rules, skipping duplicates."""
+        self._append_unique_rules(rules)
+
     def _append_unique_rules(self, rules_to_add: Sequence[EntanglementRule]) -> None:
         for candidate in rules_to_add:
             exists = any(
