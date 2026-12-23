@@ -555,6 +555,338 @@ def test_heuristic_v2_version_outcomes_and_anti_repetition() -> None:
 	assert rep_decision.action != reversal
 
 
+def _exact_king_loss_risk(engine: QuantumChessEngine, action: BotAction) -> float:
+	from backend.ai.outcomes import exact_action_outcomes
+
+	mover = engine.board.turn
+	opponent = opponent_color(mover)
+	risk = 0.0
+	outcomes = exact_action_outcomes(engine, action)
+	assert outcomes is not None
+	for prob, state in outcomes:
+		if state.board.winner is not None:
+			if state.board.winner == opponent:
+				risk += prob
+			continue
+		king_squares = {
+			sq
+			for piece in state.board.pieces.values()
+			if piece.color == mover and piece.piece_type == PieceType.KING
+			for sq in piece.branches
+		}
+		worst = 0.0
+		for reply in enumerate_legal_actions(state, color=opponent):
+			if not reply.is_capture or reply.target not in king_squares:
+				continue
+			reply_outcomes = exact_action_outcomes(state, reply)
+			assert reply_outcomes is not None
+			loss_prob = sum(rp for rp, end_state in reply_outcomes if end_state.board.winner == opponent)
+			if loss_prob > worst:
+				worst = loss_prob
+		risk += prob * worst
+	return risk
+
+
+def test_heuristic_v2_step1_king_risk_saves_attacked_king() -> None:
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "g1", piece_id="wk", has_moved=True)
+	for sq in ("f2", "g2", "h2", "c4", "d3"):
+		_add_piece(board, PieceType.PAWN, Color.WHITE, sq, piece_id=f"wp_{sq}", has_moved=True)
+	_add_piece(board, PieceType.KNIGHT, Color.WHITE, "c3", piece_id="wn_c3", has_moved=True)
+	_add_piece(board, PieceType.KNIGHT, Color.WHITE, "f3", piece_id="wn_f3", has_moved=True)
+	_add_piece(board, PieceType.BISHOP, Color.WHITE, "b5", piece_id="wb_b5", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "a1", piece_id="br_a1", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.BLACK, "h7", piece_id="bp_h7", has_moved=True)
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	bot = build_controller("heuristic_v2", Color.WHITE, seed=1, move_time_limit_ms=250)
+	decision = bot.choose_action(engine, actions)
+
+	assert decision.action in actions
+	assert _exact_king_loss_risk(engine, decision.action) == 0.0
+	assert decision.chosen_score is None or decision.chosen_score > -1000.0
+
+	# Verify quantum blocker geometry risk directly: attacker's own branches do not block,
+	# one piece spanning multiple path squares uses (1 - sum(q)), and distinct pieces multiply.
+	qboard = _empty_board(turn=Color.BLACK)
+	_add_piece(
+		qboard,
+		PieceType.KING,
+		Color.WHITE,
+		"g1",
+		piece_id="wk",
+		has_moved=True,
+		branches={Position.from_algebraic("g1"): 0.5, Position.from_algebraic("h2"): 0.5},
+	)
+	_add_piece(
+		qboard,
+		PieceType.ROOK,
+		Color.BLACK,
+		"a1",
+		piece_id="br",
+		has_moved=True,
+		branches={Position.from_algebraic("a1"): 0.5, Position.from_algebraic("b1"): 0.5},
+	)
+	_add_piece(
+		qboard,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"c1",
+		piece_id="wn",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("c1"): 0.25,
+			Position.from_algebraic("d1"): 0.5,
+			Position.from_algebraic("c3"): 0.25,
+		},
+	)
+	_add_piece(
+		qboard,
+		PieceType.BISHOP,
+		Color.WHITE,
+		"e1",
+		piece_id="wb",
+		has_moved=True,
+		branches={Position.from_algebraic("e1"): 0.5, Position.from_algebraic("e5"): 0.5},
+	)
+	_add_piece(qboard, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	# From a1 (0.5): b1 is br's own branch (does not block); wn blocks c1+d1 (1-0.75=0.25);
+	# wb blocks e1 (1-0.5=0.5) -> 0.5 * 0.5 * 0.25 * 0.5 = 0.03125.
+	# From b1 (0.5): same wn and wb blockers -> 0.03125.
+	assert abs(bot._king_capture_risk(qboard, Color.BLACK) - 0.03125) <= 1e-9
+
+	# When one blocking piece has 100% mass across two path squares, sliding path is fully blocked.
+	blocked_board = _empty_board(turn=Color.BLACK)
+	_add_piece(blocked_board, PieceType.KING, Color.WHITE, "g1", piece_id="wk", has_moved=True)
+	_add_piece(blocked_board, PieceType.ROOK, Color.BLACK, "a1", piece_id="br", has_moved=True)
+	_add_piece(
+		blocked_board,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"b1",
+		piece_id="wn",
+		has_moved=True,
+		branches={Position.from_algebraic("b1"): 0.5, Position.from_algebraic("d1"): 0.5},
+	)
+	_add_piece(blocked_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	assert bot._king_capture_risk(blocked_board, Color.BLACK) == 0.0
+
+
+def test_heuristic_v2_timed_replies_prioritize_opponent_promotion() -> None:
+	# Position 2 from review: quiet promotion b2->b1 must not be hidden by the 10-reply cap.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "h3", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "f1", piece_id="wr", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "a5", piece_id="wp", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.BLACK, "b2", piece_id="bp", has_moved=True)
+	_add_piece(board, PieceType.BISHOP, Color.BLACK, "e5", piece_id="bb", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "g6", piece_id="br", has_moved=True)
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	bot = build_controller("heuristic_v2", Color.WHITE, seed=1, move_time_limit_ms=500)
+
+	# _reply_priority itself stays unchanged so no-limit mode ordering is preserved.
+	probe_black = engine.clone_for_simulation(RandomBernoulliSampler(seed=1))
+	probe_black.board.turn = Color.BLACK
+	promo_reply = next(
+		a
+		for a in enumerate_legal_actions(probe_black, color=Color.BLACK)
+		if a.piece_id == "bp" and a.target == Position.from_algebraic("b1")
+	)
+	assert bot._reply_priority(probe_black, promo_reply, Color.BLACK) == 0.0
+
+	decision = bot.choose_action(engine, actions)
+	assert decision.chosen_score is not None
+	if decision.action.short_label() == "regular:f1->f3":
+		assert decision.chosen_score < -90.0
+
+	# Position where blocking the opponent's promotion is in the top 12 roots:
+	# Na3->b1 stops b2->b1=Q, whereas Na3->c4 only looks better if b2->b1 is cut at 10 replies.
+	block_board = _empty_board()
+	_add_piece(block_board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(block_board, PieceType.KNIGHT, Color.WHITE, "a3", piece_id="wn", has_moved=True)
+	_add_piece(block_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(block_board, PieceType.PAWN, Color.BLACK, "b2", piece_id="bp", has_moved=True)
+	_add_piece(block_board, PieceType.BISHOP, Color.BLACK, "e5", piece_id="bb", has_moved=True)
+	_add_piece(block_board, PieceType.ROOK, Color.BLACK, "g6", piece_id="br", has_moved=True)
+
+	block_engine = QuantumChessEngine(block_board, seed=1)
+	block_actions = enumerate_legal_actions(block_engine)
+	block_bot = build_controller("heuristic_v2", Color.WHITE, seed=1, move_time_limit_ms=500)
+	block_decision = block_bot.choose_action(block_engine, block_actions)
+	assert block_decision.action.piece_id == "wn"
+	assert block_decision.action.target == Position.from_algebraic("b1")
+
+
+def test_heuristic_v2_timed_min_over_replies_decides_move() -> None:
+	# Rb4xb7 wins a pawn immediately (best step-1 score = 0.0), but Black's best reply Ra7xb7
+	# wins the rook (-50.0). Under min over replies, White must avoid b7 and play a safe center
+	# move (-8.2); under max over replies, White would assume Black ignores the rook and pick b7.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "b4", piece_id="wr", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "a7", piece_id="br", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.BLACK, "b7", piece_id="bp", has_moved=True)
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	bot = build_controller("heuristic_v2", Color.WHITE, seed=1, move_time_limit_ms=500)
+	decision = bot.choose_action(engine, actions)
+
+	assert decision.action in actions
+	assert decision.action.target != Position.from_algebraic("b7")
+	assert decision.action.is_capture is False
+	assert decision.chosen_score is not None
+	assert abs(decision.chosen_score - (-8.2)) <= 1e-6
+
+
+def test_heuristic_v2_timed_outcome_probabilities_decide_move_and_score() -> None:
+	# 1) Root outcome probabilities: Wr@{a2: 0.2, g3: 0.8}.
+	#    g3xh3 (p=0.8, +10): 0.8*30 + 0.2*20 = 28.0 (uniform 0.5/0.5 gives 25.0).
+	#    a2xa8 (p=0.2, +30): 0.2*50 + 0.8*20 = 26.0 (uniform 0.5/0.5 gives 35.0).
+	root_board = _empty_board()
+	_add_piece(root_board, PieceType.KING, Color.WHITE, "b1", piece_id="wk", has_moved=True)
+	_add_piece(root_board, PieceType.PAWN, Color.WHITE, "h2", piece_id="wp", has_moved=True)
+	_add_piece(
+		root_board,
+		PieceType.ROOK,
+		Color.WHITE,
+		"a2",
+		piece_id="wr",
+		has_moved=True,
+		branches={Position.from_algebraic("a2"): 0.2, Position.from_algebraic("g3"): 0.8},
+	)
+	_add_piece(root_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(root_board, PieceType.KNIGHT, Color.BLACK, "a8", piece_id="bn", has_moved=True)
+	_add_piece(root_board, PieceType.PAWN, Color.BLACK, "h3", piece_id="bp", has_moved=True)
+
+	root_engine = QuantumChessEngine(root_board, seed=1)
+	root_actions = enumerate_legal_actions(root_engine)
+	root_bot = build_controller("heuristic_v2", Color.WHITE, seed=1, move_time_limit_ms=500)
+	root_decision = root_bot.choose_action(root_engine, root_actions)
+
+	assert root_decision.action.piece_id == "wr"
+	assert root_decision.action.source == Position.from_algebraic("g3")
+	assert root_decision.action.target == Position.from_algebraic("h3")
+	assert root_decision.chosen_score is not None
+	assert abs(root_decision.chosen_score - 28.0) <= 1e-6
+
+	# 2) Reply outcome probabilities: Black Br@{a8: 0.2, g8: 0.8} defends Na6 with p=0.2.
+	#    b6xa6 -> Black replies a8xa6 (p=0.2): 0.2*(-60) + 0.8*(-10) = -20.0 (uniform gives -35.0).
+	#    b6xb5 -> Black has no recapture: -30.9 (or -30.0), beating -35.0 but losing to -20.0.
+	reply_board = _empty_board()
+	_add_piece(reply_board, PieceType.KING, Color.WHITE, "b1", piece_id="wk", has_moved=True)
+	_add_piece(reply_board, PieceType.ROOK, Color.WHITE, "b6", piece_id="wr", has_moved=True)
+	_add_piece(reply_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(reply_board, PieceType.KNIGHT, Color.BLACK, "a6", piece_id="bn", has_moved=True)
+	_add_piece(reply_board, PieceType.PAWN, Color.BLACK, "b5", piece_id="bp", has_moved=True)
+	_add_piece(
+		reply_board,
+		PieceType.ROOK,
+		Color.BLACK,
+		"a8",
+		piece_id="br",
+		has_moved=True,
+		branches={Position.from_algebraic("a8"): 0.2, Position.from_algebraic("g8"): 0.8},
+	)
+
+	reply_engine = QuantumChessEngine(reply_board, seed=1)
+	reply_actions = enumerate_legal_actions(reply_engine)
+	reply_bot = build_controller("heuristic_v2", Color.WHITE, seed=1, move_time_limit_ms=500)
+	reply_decision = reply_bot.choose_action(reply_engine, reply_actions)
+
+	assert reply_decision.action.piece_id == "wr"
+	assert reply_decision.action.source == Position.from_algebraic("b6")
+	assert reply_decision.action.target == Position.from_algebraic("a6")
+	assert reply_decision.chosen_score is not None
+	assert abs(reply_decision.chosen_score - (-20.0)) <= 1e-6
+
+
+def test_heuristic_v2_timed_falls_back_from_losing_root_on_timeout() -> None:
+	# Position 4 from review: White Kg1, pawns f2 g2 h2, Nc1; Black Qd3, Ra1, Kh8, pawn h7.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "g1", piece_id="wk", has_moved=True)
+	for sq in ("f2", "g2", "h2"):
+		_add_piece(board, PieceType.PAWN, Color.WHITE, sq, piece_id=f"wp_{sq}", has_moved=True)
+	_add_piece(board, PieceType.KNIGHT, Color.WHITE, "c1", piece_id="wn", has_moved=True)
+	_add_piece(board, PieceType.QUEEN, Color.BLACK, "d3", piece_id="bq", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "a1", piece_id="br", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.BLACK, "h7", piece_id="bp", has_moved=True)
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+
+	# 1) When root #0 finishes with a king-loss score and time runs out on root #1 while
+	#    unsearched root #1 has a clearly better step-1 score, return root #1 with chosen_score=None.
+	bot = build_controller("heuristic_v2", Color.WHITE, seed=1, move_time_limit_ms=500)
+	seen_roots: list[int] = []
+
+	def stub_losing_first_then_timeout(root_outcomes, opponent, reply_limit, search_deadline):
+		seen_roots.append(len(seen_roots))
+		if len(seen_roots) == 1:
+			return (-100000.0, 4, True)
+		return (0.0, 1, False)
+
+	with unittest.mock.patch.object(bot, "_two_ply_expected_score", side_effect=stub_losing_first_then_timeout):
+		decision = bot.choose_action(engine, actions)
+
+	# Also compute which move was root #0 (ordinary non-king loss keeps today's behaviour).
+	bot_ref = build_controller("heuristic_v2", Color.WHITE, seed=1, move_time_limit_ms=500)
+	non_loss_calls = {"n": 0}
+
+	def stub_ordinary_loss_then_timeout(root_outcomes, opponent, reply_limit, search_deadline):
+		non_loss_calls["n"] += 1
+		if non_loss_calls["n"] == 1:
+			return (-50.0, 4, True)
+		return (0.0, 1, False)
+
+	with unittest.mock.patch.object(bot_ref, "_two_ply_expected_score", side_effect=stub_ordinary_loss_then_timeout):
+		ordinary_decision = bot_ref.choose_action(engine, actions)
+
+	assert decision.action in actions
+	assert decision.action != ordinary_decision.action
+	assert decision.chosen_score is None
+	assert decision.diagnostics["root_scored"] == 1
+	assert decision.diagnostics["deadline_hit"] is True
+
+	# 2) Ordinary non-king loss (-50.0) keeps today's behaviour (returns searched root #0 and score).
+	assert ordinary_decision.chosen_score is not None
+	assert abs(ordinary_decision.chosen_score - (-50.0)) <= 1e-6
+	assert ordinary_decision.diagnostics["root_scored"] == 1
+	assert ordinary_decision.diagnostics["deadline_hit"] is True
+
+	# 3) If every unsearched candidate also has a king-loss step-1 score, keep searched root #0.
+	doomed_board = _empty_board()
+	_add_piece(doomed_board, PieceType.KING, Color.WHITE, "g1", piece_id="wk", has_moved=True)
+	for sq in ("f2", "g2", "h2"):
+		_add_piece(doomed_board, PieceType.PAWN, Color.WHITE, sq, piece_id=f"wp_{sq}", has_moved=True)
+	_add_piece(doomed_board, PieceType.ROOK, Color.BLACK, "a1", piece_id="br", has_moved=True)
+	_add_piece(doomed_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	doomed_engine = QuantumChessEngine(doomed_board, seed=1)
+	doomed_actions = enumerate_legal_actions(doomed_engine)
+	doomed_bot = build_controller("heuristic_v2", Color.WHITE, seed=1, move_time_limit_ms=500)
+	doomed_calls = {"n": 0}
+
+	def stub_doomed_timeout(root_outcomes, opponent, reply_limit, search_deadline):
+		doomed_calls["n"] += 1
+		if doomed_calls["n"] == 1:
+			return (-100000.0, 3, True)
+		return (0.0, 1, False)
+
+	with unittest.mock.patch.object(doomed_bot, "_two_ply_expected_score", side_effect=stub_doomed_timeout):
+		doomed_decision = doomed_bot.choose_action(doomed_engine, doomed_actions)
+
+	assert doomed_decision.chosen_score is not None
+	assert abs(doomed_decision.chosen_score - (-100000.0)) <= 1e-6
+	assert doomed_decision.diagnostics["root_scored"] == 1
+
+
 def test_simple_minimax_prefers_promotion() -> None:
 	board = _empty_board()
 	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
@@ -880,6 +1212,11 @@ def run_all_tests():
 	test_heuristic_v2_never_reports_partly_searched_move_as_scored()
 	test_heuristic_v2_returns_legal_move_with_1ms_limit()
 	test_heuristic_v2_version_outcomes_and_anti_repetition()
+	test_heuristic_v2_step1_king_risk_saves_attacked_king()
+	test_heuristic_v2_timed_replies_prioritize_opponent_promotion()
+	test_heuristic_v2_timed_min_over_replies_decides_move()
+	test_heuristic_v2_timed_outcome_probabilities_decide_move_and_score()
+	test_heuristic_v2_timed_falls_back_from_losing_root_on_timeout()
 	test_simple_minimax_prefers_promotion()
 	test_simple_minimax_considers_all_action_types()
 	test_simple_minimax_uses_expected_value_for_low_probability_capture()

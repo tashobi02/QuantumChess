@@ -20,8 +20,10 @@ from backend.ai.evaluation import (
 from backend.ai.models import ActionKind, AgentIdentity, BotAction, BotDecision, Color, Controller
 from backend.ai.outcomes import exact_action_outcomes
 from backend.ai.simple_minimax import SplitMindBotController
-from backend.quantum import QuantumChessEngine, RandomBernoulliSampler
-from backend.state import PieceType
+from backend.quantum import QuantumBoard, QuantumChessEngine, RandomBernoulliSampler
+from backend.quantum.constants import EPSILON
+from backend.quantum.geometry import is_sliding_piece, is_valid_geometry, squares_between
+from backend.state import PieceType, Position
 
 
 @dataclass(frozen=True)
@@ -301,7 +303,7 @@ class HeuristicV2BotController:
             if not outcomes:
                 continue
             expected_static = sum(
-                probability * self._fast_static_score(outcome_engine, opponent)
+                probability * self._step1_static_score(outcome_engine, opponent)
                 for probability, outcome_engine in outcomes
             )
             static_scored.append((expected_static, action, outcomes))
@@ -375,6 +377,16 @@ class HeuristicV2BotController:
         if root_scored == 0:
             best_action = candidates[0][1]
             chosen_score: Optional[float] = None
+        elif (
+            deadline_hit
+            and root_scored < len(candidates)
+            and best_score < -50000.0
+            and candidates[root_scored][0] > best_score + 5000.0
+        ):
+            # Avoid returning a searched king-loss root when time expired before checking
+            # unsearched candidates whose step-1 score does not share that king-loss risk.
+            best_action = candidates[root_scored][1]
+            chosen_score = None
         else:
             chosen_score = best_score
 
@@ -405,6 +417,133 @@ class HeuristicV2BotController:
         material_delta = expected_material(board, self.color) - expected_material(board, opponent)
         center_delta = center_control_score(board, self.color) - center_control_score(board, opponent)
         return (10.0 * material_delta) + (1.8 * center_delta)
+
+    def _step1_static_score(self, engine: QuantumChessEngine, opponent: Color) -> float:
+        score = self._fast_static_score(engine, opponent)
+        if engine.board.winner is not None:
+            return score
+        risk = self._king_capture_risk(engine.board, opponent)
+        if risk > 0.0:
+            score -= 100000.0 * risk
+        return score
+
+    def _king_capture_risk(self, board: QuantumBoard, opponent: Color) -> float:
+        """Largest single-capture probability that `opponent` can take our king."""
+        king_branches: list[tuple[str, Position, float]] = []
+        opponent_pieces = []
+        for piece in board.pieces.values():
+            if piece.is_eliminated():
+                continue
+            if piece.color == self.color:
+                if piece.piece_type == PieceType.KING:
+                    for square, prob in piece.branches.items():
+                        if prob > EPSILON:
+                            king_branches.append((piece.piece_id, square, prob))
+            elif piece.color == opponent:
+                opponent_pieces.append(piece)
+
+        if not king_branches or not opponent_pieces:
+            return 0.0
+
+        pawn_dir = -1 if opponent == Color.WHITE else 1
+        max_risk = 0.0
+        sliding_checks: list[tuple[str, str, Position, Position, float]] = []
+
+        for attacker in opponent_pieces:
+            ptype = attacker.piece_type
+            for src, src_prob in attacker.branches.items():
+                if src_prob <= EPSILON:
+                    continue
+                src_row = src.row
+                src_col = src.col
+                for king_id, king_sq, king_prob in king_branches:
+                    base_chance = src_prob * king_prob
+                    if base_chance <= max_risk:
+                        continue
+                    dr = king_sq.row - src_row
+                    dc = king_sq.col - src_col
+                    if dr == 0 and dc == 0:
+                        continue
+
+                    if ptype == PieceType.PAWN:
+                        if dr != pawn_dir or (dc != 1 and dc != -1):
+                            continue
+                    elif ptype == PieceType.KNIGHT:
+                        ar = -dr if dr < 0 else dr
+                        ac = -dc if dc < 0 else dc
+                        if not ((ar == 1 and ac == 2) or (ar == 2 and ac == 1)):
+                            continue
+                    elif ptype == PieceType.KING:
+                        if dr < -1 or dr > 1 or dc < -1 or dc > 1:
+                            continue
+                    elif ptype == PieceType.BISHOP:
+                        ar = -dr if dr < 0 else dr
+                        ac = -dc if dc < 0 else dc
+                        if ar != ac:
+                            continue
+                    elif ptype == PieceType.ROOK:
+                        if dr != 0 and dc != 0:
+                            continue
+                    elif ptype == PieceType.QUEEN:
+                        if dr != 0 and dc != 0:
+                            ar = -dr if dr < 0 else dr
+                            ac = -dc if dc < 0 else dc
+                            if ar != ac:
+                                continue
+                    else:
+                        continue
+
+                    if not is_valid_geometry(attacker, src, king_sq, capture=True):
+                        continue
+
+                    if not is_sliding_piece(ptype) or (-1 <= dr <= 1 and -1 <= dc <= 1):
+                        max_risk = base_chance
+                        if max_risk >= 1.0 - EPSILON:
+                            return 1.0
+                    else:
+                        sliding_checks.append((attacker.piece_id, king_id, src, king_sq, base_chance))
+
+        if not sliding_checks or max_risk >= 1.0 - EPSILON:
+            return max_risk
+
+        with board.occupancy_index():
+            for attacker_id, king_id, src, king_sq, base_chance in sliding_checks:
+                if base_chance <= max_risk:
+                    continue
+                totals_by_piece: dict[str, float] = {}
+                blocked = False
+                for path_square in squares_between(src, king_sq):
+                    for blocker, prob in board.pieces_at(path_square):
+                        blocker_id = blocker.piece_id
+                        # Attacker's own branches never block; king's own other branches on the
+                        # path cancel out upon absent-observation normalization.
+                        if blocker_id == attacker_id or blocker_id == king_id:
+                            continue
+                        if prob <= EPSILON:
+                            continue
+                        total_q = totals_by_piece.get(blocker_id, 0.0) + prob
+                        if total_q >= 1.0 - EPSILON:
+                            blocked = True
+                            break
+                        totals_by_piece[blocker_id] = total_q
+                    if blocked:
+                        break
+                if blocked:
+                    continue
+
+                clear_prob = 1.0
+                for total_q in totals_by_piece.values():
+                    clear_prob *= 1.0 - total_q
+                if clear_prob <= EPSILON:
+                    continue
+
+                chance = base_chance * clear_prob
+                if chance > max_risk:
+                    max_risk = chance
+                    if max_risk >= 1.0 - EPSILON:
+                        return 1.0
+
+        return max_risk
 
     def _two_ply_expected_score(
         self,
@@ -439,7 +578,8 @@ class HeuristicV2BotController:
             with root_engine.board.occupancy_index():
                 reply_actions.sort(
                     key=lambda reply: (
-                        self._reply_priority(root_engine, reply, opponent),
+                        self._reply_priority(root_engine, reply, opponent)
+                        + self._promotion_priority_bonus(root_engine, reply),
                         reply.short_label(),
                     ),
                     reverse=True,
@@ -550,22 +690,20 @@ class HeuristicV2BotController:
             priority += 0.01
         return priority
 
+    def _promotion_priority_bonus(self, engine: QuantumChessEngine, action: BotAction) -> float:
+        if action.action_kind != ActionKind.REGULAR:
+            return 0.0
+        piece = engine.board.get_piece(action.piece_id)
+        if piece is None or piece.piece_type != PieceType.PAWN:
+            return 0.0
+        promotion_row = 0 if piece.color == Color.WHITE else 7
+        return 12.0 if action.target.row == promotion_row else 0.0
+
     def _root_priority(self, engine: QuantumChessEngine, action: BotAction) -> float:
         priority = expected_capture_value(engine, action, self.color)
         if action.is_capture:
             priority += 0.8
-
-        piece = engine.board.get_piece(action.piece_id)
-        if (
-            piece is not None
-            and piece.piece_type == PieceType.PAWN
-            and action.action_kind == ActionKind.REGULAR
-            and (
-                (piece.color == Color.WHITE and action.target.row == 0)
-                or (piece.color == Color.BLACK and action.target.row == 7)
-            )
-        ):
-            priority += 12.0
+        priority += self._promotion_priority_bonus(engine, action)
 
         if action.action_kind == ActionKind.SPLIT:
             priority += 0.02
