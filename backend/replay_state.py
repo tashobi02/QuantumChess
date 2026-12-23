@@ -6,7 +6,7 @@ from typing import Any
 
 from backend.quantum.board import QuantumBoard
 from backend.quantum.models import EnPassantState, EntanglementRule
-from backend.state import ChessBoard, Color, Piece, PieceType, Position
+from backend.state import Color, PieceType, Position
 
 
 def _serialize_position(position: Position | None) -> str | None:
@@ -19,83 +19,6 @@ def _deserialize_position(position: str | None) -> Position | None:
 	if position is None:
 		return None
 	return Position.from_algebraic(position)
-
-
-def _serialize_piece(piece: Piece) -> dict[str, Any]:
-	return {
-		"piece_type": piece.piece_type.value,
-		"color": piece.color.value,
-		"positions": {
-			position.to_algebraic(): probability
-			for position, probability in piece.positions.items()
-		},
-		"has_moved": piece.has_moved,
-	}
-
-
-def _deserialize_piece(payload: dict[str, Any]) -> Piece:
-	piece = Piece(
-		PieceType(payload["piece_type"]),
-		Color(payload["color"]),
-		{
-			Position.from_algebraic(position): probability
-			for position, probability in payload["positions"].items()
-		},
-	)
-	piece.has_moved = bool(payload.get("has_moved", False))
-	return piece
-
-
-def serialize_classical_board(board: ChessBoard) -> dict[str, Any]:
-	"""Serialize a classical board state into a JSON-friendly payload."""
-	return {
-		"variant": "classical",
-		"turn": board.turn.value,
-		"pieces": [_serialize_piece(piece) for piece in board.pieces],
-		"move_history": [
-			[source.to_algebraic(), target.to_algebraic()]
-			for source, target in board.move_history
-		],
-		"move_history_notation": list(board.move_history_notation),
-		"en_passant_target": _serialize_position(board.en_passant_target),
-		"en_passant_capture_pos": _serialize_position(board.en_passant_capture_pos),
-		"captured_pieces": {
-			color.value: [_serialize_piece(piece) for piece in board.captured_pieces[color]]
-			for color in (Color.WHITE, Color.BLACK)
-		},
-		"is_check": board.is_check,
-		"is_checkmate": board.is_checkmate,
-	}
-
-
-def deserialize_classical_board(payload: dict[str, Any]) -> ChessBoard:
-	"""Restore a classical board from a serialized snapshot."""
-	board = ChessBoard()
-	board.pieces = [_deserialize_piece(piece) for piece in payload.get("pieces", [])]
-	board.turn = Color(payload.get("turn", Color.WHITE.value))
-	board.move_history = [
-		(
-			Position.from_algebraic(source),
-			Position.from_algebraic(target),
-		)
-		for source, target in payload.get("move_history", [])
-	]
-	board.move_history_notation = list(payload.get("move_history_notation", []))
-	board.en_passant_target = _deserialize_position(payload.get("en_passant_target"))
-	board.en_passant_capture_pos = _deserialize_position(payload.get("en_passant_capture_pos"))
-	board.captured_pieces = {
-		Color.WHITE: [
-			_deserialize_piece(piece)
-			for piece in payload.get("captured_pieces", {}).get(Color.WHITE.value, [])
-		],
-		Color.BLACK: [
-			_deserialize_piece(piece)
-			for piece in payload.get("captured_pieces", {}).get(Color.BLACK.value, [])
-		],
-	}
-	board.is_check = bool(payload.get("is_check", False))
-	board.is_checkmate = bool(payload.get("is_checkmate", False))
-	return board
 
 
 def serialize_quantum_board(board: QuantumBoard) -> dict[str, Any]:
