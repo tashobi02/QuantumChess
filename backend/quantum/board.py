@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from backend.quantum.models import EnPassantState, EntanglementRule, QuantumPiece
 from backend.state import Color, PieceType, Position
@@ -22,14 +23,44 @@ class QuantumBoard:
     en_passant: EnPassantState = field(default_factory=EnPassantState)
     winner: Optional[Color] = None
     _id_counter: int = 0
+    _occupancy_index: Optional[Dict[Position, List[Tuple[QuantumPiece, float]]]] = field(
+        default=None,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         if not self.pieces:
             self.setup_initial_position()
 
+    def __getstate__(self) -> Dict[str, object]:
+        # Strip transient lookup state so copy/deepcopy/pickle never carry an active index.
+        state = self.__dict__.copy()
+        state["_occupancy_index"] = None
+        return state
+
     def copy(self) -> "QuantumBoard":
         """Return a deep copy of the board."""
         return copy.deepcopy(self)
+
+    @contextmanager
+    def occupancy_index(self) -> Iterator[None]:
+        """Cache square occupancy while the board is read-only."""
+        previous = self._occupancy_index
+        if previous is None:
+            index: Dict[Position, List[Tuple[QuantumPiece, float]]] = {}
+            for piece in self.pieces.values():
+                if piece.is_eliminated():
+                    continue
+                for square, probability in piece.branches.items():
+                    if probability > 0.0:
+                        index.setdefault(square, []).append((piece, probability))
+            self._occupancy_index = index
+        try:
+            yield
+        finally:
+            self._occupancy_index = previous
 
     def _next_piece_id(self, piece_type: PieceType, color: Color, square: Position) -> str:
         self._id_counter += 1
@@ -71,6 +102,9 @@ class QuantumBoard:
 
     def pieces_at(self, square: Position) -> List[Tuple[QuantumPiece, float]]:
         """Return all active pieces with non-zero probability on `square`."""
+        if self._occupancy_index is not None:
+            entries = self._occupancy_index.get(square)
+            return list(entries) if entries else []
         result: List[Tuple[QuantumPiece, float]] = []
         for piece in self.active_pieces():
             probability = piece.probability_at(square)
@@ -106,6 +140,7 @@ class QuantumBoard:
         self.en_passant = EnPassantState()
         self.winner = None
         self._id_counter = 0
+        self._occupancy_index = None
 
         back_rank = [
             PieceType.ROOK,
