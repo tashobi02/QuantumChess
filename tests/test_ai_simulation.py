@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import unittest.mock
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -2762,8 +2763,8 @@ def test_bot_turn_refuses_stale_prepared_and_illegal_actions_without_mutating_ma
 	assert mutated_outcome.success is False
 	assert _snapshot_match(fresh_runner) == before_mutated
 
-	# 7) Live legality check rejects an action even if the position stamp still matches,
-	#    and accepts a legal merge move through all three phases.
+	# 7) An action the position does not offer is rejected even if the position stamp matches,
+	#    and a legal merge move is accepted through all three phases.
 	merge_board = _empty_board()
 	_add_piece(merge_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
 	_add_piece(merge_board, PieceType.KING, Color.BLACK, "e8", piece_id="bk", has_moved=True)
@@ -2789,15 +2790,10 @@ def test_bot_turn_refuses_stale_prepared_and_illegal_actions_without_mutating_ma
 	merge_action = next(a for a in merge_prepared.legal_actions if a.action_kind.value == "merge")
 
 	before_live_reject = _snapshot_match(merge_runner)
-	with unittest.mock.patch.object(
-		merge_runner.engine,
-		"legal_regular_targets",
-		return_value={"moves": [], "captures": []},
-	):
-		live_reject = merge_runner.accept_bot_turn(
-			merge_prepared,
-			BotDecision(regular_action, None, 1, 0.2),
-		)
+	live_reject = merge_runner.accept_bot_turn(
+		merge_prepared,
+		BotDecision(replace(regular_action, piece_id="bk"), None, 1, 0.2),
+	)
 	assert live_reject.success is False
 	assert _snapshot_match(merge_runner) == before_live_reject
 

@@ -4,6 +4,8 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 import json
+import threading
+import traceback
 from backend.ai import (
 	ActionKind,
 	BotAction,
@@ -155,6 +157,30 @@ def draw_panel(
 	screen.blit(shadow_surface, (rect.x + 2, rect.y + 3))
 	screen.blit(panel_surface, rect.topleft)
 	pygame.draw.rect(screen, border_color, rect, width=2, border_radius=radius)
+
+
+class _BotSearch:
+	"""One bot search on a daemon thread. The screen polls it and never waits for it."""
+
+	_latest: Optional[threading.Thread] = None  # shared: a match that was left may still be searching
+
+	def __init__(self, prepared):
+		self.prepared = prepared
+		self.decision = None
+		self.error: Optional[BaseException] = None
+		self.thread = _BotSearch._latest = threading.Thread(target=self._think, daemon=True)
+		self.thread.start()
+
+	@classmethod
+	def busy(cls) -> bool:
+		return cls._latest is not None and cls._latest.is_alive()
+
+	def _think(self) -> None:
+		# Only the prepared clone and controller are used here: no pygame, database or live engine.
+		try:
+			self.decision = SimulationRunner.think_bot_turn(self.prepared)
+		except BaseException as error:
+			self.error = error
 
 
 @dataclass
@@ -1522,7 +1548,8 @@ class QuantumGameScreen:
 		self.match_recorded = False
 		self.match_id: Optional[int] = None
 		self.next_bot_turn_at_ms = pygame.time.get_ticks() + self.match_config.bot_delay_ms
-		self.pending_bot_decision = None
+		self.bot_search: Optional[_BotSearch] = None
+		self.bot_failed = False
 		self.analysis_paused = False
 		self.analysis_cursor = 0
 		self.analysis_snapshots: list[dict] = []
@@ -1564,7 +1591,6 @@ class QuantumGameScreen:
 	def _schedule_next_bot_turn(self, *, immediate: bool = False) -> None:
 		delay = 0 if immediate else self.match_config.bot_delay_ms
 		self.next_bot_turn_at_ms = pygame.time.get_ticks() + delay
-		self.pending_bot_decision = None
 
 	def _set_board_from_snapshot(self, snapshot: dict) -> None:
 		self.engine.board = deserialize_quantum_board(snapshot)
@@ -1605,7 +1631,6 @@ class QuantumGameScreen:
 		self.analysis_paused = True
 		self.analysis_snapshots = snapshots
 		self.analysis_cursor = len(snapshots) - 1
-		self.pending_bot_decision = None
 		self.status_message = "Replay paused. Use Left/Right to navigate, P to resume."
 		self.status_color = (189, 212, 244)
 
@@ -1635,7 +1660,7 @@ class QuantumGameScreen:
 			return
 		self.runner.finalize_aborted()
 		self._persist_runner_result_if_needed()
-		self.pending_bot_decision = None
+		self.bot_search = None
 
 	def _set_result_feedback(self) -> None:
 		result = self._match_result()
@@ -1672,6 +1697,7 @@ class QuantumGameScreen:
 		if self.analysis_paused:
 			self._toggle_analysis_pause()
 		self._persist_runner_result_if_needed(aborted=True)
+		self.bot_search = None
 
 	def _maybe_finalize_runner_state(self) -> None:
 		if self.runner is None:
@@ -1680,13 +1706,13 @@ class QuantumGameScreen:
 		if self.runner.match_finished:
 			self._persist_runner_result_if_needed()
 
-	def _commit_action(self, action: BotAction, *, decision=None):
+	def _commit_action(self, action: BotAction, *, prepared=None, decision=None):
 		if _MOVE_DEBUG:
 			_legal = is_legal_action(self.engine, action)
 			print(f"[MOVE] {action.short_label()} | legal={_legal} | turn={self.engine.board.turn.value}")
 		if self.runner:
-			if decision is not None:
-				outcome = self.runner.apply_chosen_decision(decision)
+			if prepared is not None:
+				outcome = self.runner.accept_bot_turn(prepared, decision)
 			else:
 				outcome = self.runner.apply_action(action)
 		else:
@@ -1714,24 +1740,42 @@ class QuantumGameScreen:
 		):
 			return
 
-		if self.pending_bot_decision is None:
-			decision = self.runner.choose_action_for_current_turn()
-			if decision is None:
+		search = self.bot_search
+		if search is None and not _BotSearch.busy():  # one search at a time
+			prepared = self.runner.prepare_bot_turn()
+			if prepared is None:
 				self._maybe_finalize_runner_state()
 				return
-			self.pending_bot_decision = decision
+			search = self.bot_search = _BotSearch(prepared)
 
-		if pygame.time.get_ticks() < self.next_bot_turn_at_ms:
+		if search is None or search.thread.is_alive() or pygame.time.get_ticks() < self.next_bot_turn_at_ms:
 			self.status_message = f"{self._player_label(self.engine.board.turn)} is thinking..."
 			self.status_color = (204, 220, 255)
 			return
 
-		decision = self.pending_bot_decision
-		self.pending_bot_decision = None
-		self._commit_action(decision.action, decision=decision)
-		if not self._game_over() and self._active_side_is_bot():
-			self.status_message = f"{self._player_label(self.engine.board.turn)} is thinking..."
-			self.status_color = (204, 220, 255)
+		self.bot_search = None
+		if not self.runner.is_prepared_current(search.prepared):
+			return  # the next frame searches the position as it is now
+		if search.decision is None:
+			self._abort_after_bot_error(search.error)
+		elif self.runner.finalize_if_illegal(search.prepared, search.decision):
+			self._persist_runner_result_if_needed()
+		else:
+			self._commit_action(search.decision.action, prepared=search.prepared, decision=search.decision)
+			if not self._game_over() and self._active_side_is_bot():
+				self.status_message = f"{self._player_label(self.engine.board.turn)} is thinking..."
+				self.status_color = (204, 220, 255)
+
+	def _abort_after_bot_error(self, error: Optional[BaseException]) -> None:
+		if error is not None:
+			traceback.print_exception(error)
+		self.bot_failed = True
+		self.runner.finalize_aborted()
+		# A match without a move is not stored, as when leaving the screen.
+		self.match_recorded = not self.engine.board.move_log
+		self._persist_runner_result_if_needed()
+		self.status_message = f"Match aborted, the bot failed: {error!r}"
+		self.status_color = (255, 135, 135)
 
 	def _clear_selection(self) -> None:
 		self.selected_piece_id = None
@@ -1987,7 +2031,8 @@ class QuantumGameScreen:
 			self._handle_merge_click(square)
 
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
-		if not self.analysis_paused:
+		# prepare_bot_turn checks a bot's position once; listing its moves every frame would starve the search.
+		if not self.analysis_paused and not self._active_side_is_bot():
 			self._maybe_finalize_runner_state()
 		mouse_pos = pygame.mouse.get_pos()
 		game_over = self._game_over()
@@ -2624,6 +2669,8 @@ class QuantumGameScreen:
 
 	def _winner_popup_message(self) -> Optional[str]:
 		"""Return centered winner text once the game has ended."""
+		if self.bot_failed:
+			return "Match aborted: the bot failed"
 		result = self._match_result()
 		if result is not None:
 			if result.winner is None:

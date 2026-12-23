@@ -49,8 +49,6 @@ class PreparedBotTurn:
     move_time_limit_ms: Optional[int]
     accepts_deadline: bool
     ply_number: int
-    move_number: int
-    move_log_length: int
     position_key: str
     _runner_token: object = field(repr=False, compare=False)
 
@@ -178,54 +176,14 @@ class SimulationRunner:
             cached = self._deadline_support[id(controller)] = (controller, accepts)
         return cached[1]
 
-    def _is_prepared_current(self, prepared: PreparedBotTurn) -> bool:
-        if prepared._runner_token is not self._runner_token:
-            return False
-        if self.match_finished or self.engine.board.winner is not None:
-            return False
-        if len(self.action_records) != prepared.ply_number:
-            return False
-        if self.engine.board.turn != prepared.color:
-            return False
-        if self.engine.board.move_number != prepared.move_number:
-            return False
-        if len(self.engine.board.move_log) != prepared.move_log_length:
-            return False
-        if self.controller_for(prepared.color) is not prepared.controller:
-            return False
-        return repetition_key(self.engine.board) == prepared.position_key
-
-    def _is_action_currently_legal(self, action: BotAction) -> bool:
-        with self.engine.board.occupancy_index():
-            if action.action_kind == ActionKind.REGULAR:
-                regular = self.engine.legal_regular_targets(action.piece_id, action.source)
-                targets = regular["captures"] if action.is_capture else regular["moves"]
-                return action.target in targets
-            if action.action_kind == ActionKind.SPLIT and action.secondary is not None:
-                first_targets = self.engine.legal_split_targets(action.piece_id, action.source)
-                if action.target not in first_targets:
-                    return False
-                second_targets = self.engine.legal_split_second_targets(
-                    action.piece_id,
-                    action.source,
-                    action.target,
-                    first_targets=first_targets,
-                )
-                return action.secondary in second_targets
-            if action.action_kind == ActionKind.MERGE and action.secondary is not None:
-                second_sources = self.engine.legal_merge_second_sources(
-                    action.piece_id,
-                    action.source,
-                )
-                if action.secondary not in second_sources:
-                    return False
-                merge_targets = self.engine.legal_merge_targets(
-                    action.piece_id,
-                    action.source,
-                    action.secondary,
-                )
-                return action.target in merge_targets
-        return False
+    def is_prepared_current(self, prepared: PreparedBotTurn) -> bool:
+        """True while the match still stands at the position `prepared` was made for."""
+        return (
+            prepared._runner_token is self._runner_token
+            and not self.match_finished
+            and len(self.action_records) == prepared.ply_number
+            and repetition_key(self.engine.board) == prepared.position_key
+        )
 
     def prepare_bot_turn(self) -> Optional[PreparedBotTurn]:
         """List legal actions and clone the engine for one bot turn.
@@ -271,8 +229,6 @@ class SimulationRunner:
             move_time_limit_ms=self.config.move_time_limit_ms,
             accepts_deadline=self._accepts_deadline(controller),
             ply_number=len(self.action_records),
-            move_number=self.engine.board.move_number,
-            move_log_length=len(self.engine.board.move_log),
             position_key=repetition_key(self.engine.board),
             _runner_token=self._runner_token,
         )
@@ -295,16 +251,15 @@ class SimulationRunner:
         return prepared.controller.choose_action(prepared.engine, legal_actions)
 
     def accept_bot_turn(self, prepared: PreparedBotTurn, decision: BotDecision) -> MoveOutcome:
-        """Verify freshness and live legality, then apply one bot decision.
+        """Verify freshness and legality, then apply one bot decision.
 
         Must run on the owner/GUI thread; refuses stale or illegal decisions without changing the match.
         """
-        if not self._is_prepared_current(prepared):
+        if not self.is_prepared_current(prepared):
             return MoveOutcome(False, "Refused stale bot decision for an older position.")
 
-        if decision.action not in prepared.legal_actions or not self._is_action_currently_legal(
-            decision.action
-        ):
+        # The position is unchanged, so the list made by prepare_bot_turn is still exact.
+        if decision.action not in prepared.legal_actions:
             return MoveOutcome(
                 False,
                 f"Refused bot action that is no longer legal: {decision.action.short_label()}",
@@ -316,6 +271,13 @@ class SimulationRunner:
             precomputed_legal_actions=list(prepared.legal_actions),
         )
 
+    def finalize_if_illegal(self, prepared: PreparedBotTurn, decision: BotDecision) -> bool:
+        """End the match as `illegal_action` if the bot chose a move its position does not offer."""
+        if decision.action in prepared.legal_actions:
+            return False
+        self._finalize_illegal_action(prepared.color)
+        return True
+
     def choose_action_for_current_turn(self) -> Optional[BotDecision]:
         """Choose one action for the active bot using the configured move-time budget."""
         self._pending_legal_actions = None
@@ -325,8 +287,7 @@ class SimulationRunner:
             return None
 
         decision = self.think_bot_turn(prepared)
-        if decision.action not in prepared.legal_actions:
-            self._finalize_illegal_action(prepared.color)
+        if self.finalize_if_illegal(prepared, decision):
             return None
 
         self._pending_legal_actions = list(prepared.legal_actions)
