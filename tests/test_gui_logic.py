@@ -839,6 +839,7 @@ def test_the_screen_keeps_running_while_a_bot_thinks(make_display, monkeypatch, 
 	run_frames(screen)
 	assert [record.action for record in screen.runner.action_records][1:] == [bot.chosen]
 	assert bot.calls == 1
+	assert screen.undo_button.disabled and screen.engine.can_undo()  # only two humans may undo
 
 
 def test_the_search_thread_never_touches_the_live_board(make_display, gated_bot):
@@ -1148,6 +1149,13 @@ def test_a_two_human_match_ends_when_the_next_player_has_no_move(make_display):
 
 	assert screen.runner.result.result_type == "no_legal_action"
 	assert stored_matches() == [("no_legal_action", 1)]
+
+	assert "no legal action" in screen._winner_popup_message()
+	press_key(screen, pygame.K_p)
+	assert screen.analysis_paused and screen._winner_popup_message() is None  # it would hide the reviewed board
+	press_key(screen, pygame.K_p)
+	assert "no legal action" in screen._winner_popup_message()
+	assert press_key(screen, pygame.K_n) == "new_game"
 
 
 def test_the_manual_seed_decides_the_observations_of_a_two_human_match(make_display):

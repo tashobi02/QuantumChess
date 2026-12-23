@@ -2651,6 +2651,8 @@ class QuantumGameScreen:
 
 	def _winner_popup_message(self) -> Optional[str]:
 		"""Return centered winner text once the game has ended."""
+		if self.analysis_paused:
+			return None  # it would hide the reviewed board
 		if self.bot_failed:
 			return "Match aborted: the bot failed"
 		result = self._match_result()
