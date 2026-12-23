@@ -26,7 +26,7 @@ W3.9b, W5.2 and W5.3. All of them change behaviour, speed or stored data. None i
 
 - Quantum replay shows a finished match in the look of the quantum match screen. It cannot move, undo,
   end or resume a match, never writes to the database, and Esc returns to Past records.
-- W5.2 removes the classical play screens that nothing opens any more (`GameScreen`,
+- W5.2 removed the classical play screens that nothing opened any more (`GameScreen`,
   `PromotionDialog`, `VictoryScreen`). Classical replay and the stored classical games stay.
 
 ### Fixed requirements
@@ -38,10 +38,10 @@ W3.9b, W5.2 and W5.3. All of them change behaviour, speed or stored data. None i
 - **Keyboard**, all of it exists today and must keep working:
   - Every screen: Esc goes back.
   - Quantum match: 1, 2, 3 choose regular, split and merge; U or Z undo (human vs human only); E ends
-    the match (before W3.7 only against a bot); P pauses and resumes; Left and Right step while
+    the match; P pauses and resumes; Left and Right step while
     paused; N or Enter starts a new match from the game over dialog, which has no buttons.
   - Match setup with a manual seed: digits and Backspace edit it, Enter starts the match.
-  - Past records: Up and Down select, Enter opens.
+  - Past records: Up and Down select, Tab switches between quantum matches and classical games, Enter opens.
   - Replay: Left and Right step. Classical replay also has Home and End for the first and last position.
 - **Mouse:** a button acts once per left click, on the press, at the position of that click.
 - **Speed:** 95th-percentile frame time below 16.7 ms at 1280x720, also while a bot thinks.
