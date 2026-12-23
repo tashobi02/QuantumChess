@@ -1196,7 +1196,9 @@ class QuantumChessEngine:
 
         for square, probability in additions:
             if probability <= EPSILON:
-                continue
+                raise QuantumRuleError(
+                    f"Non-positive branch probability for {piece.piece_id} at {square.to_algebraic()}."
+                )
             prospective[square] = prospective.get(square, 0.0) + probability
 
         candidate = QuantumPiece(

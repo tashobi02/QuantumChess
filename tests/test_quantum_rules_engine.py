@@ -1226,3 +1226,24 @@ def test_pawn_split_leaves_no_en_passant_square() -> None:
     assert board.en_passant.target_square is None
     assert board.en_passant.capture_square is None
     assert board.en_passant.pawn_piece_id is None
+
+
+def test_failed_split_over_classical_blocker_without_history_leaves_board_unchanged() -> None:
+    board = _empty_board(turn=Color.WHITE)
+    rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    _add_piece(board, PieceType.PAWN, Color.BLACK, "a2", piece_id="bp1")
+    engine = QuantumChessEngine(board, _record_history=False)
+    before = engine.board.copy()
+
+    outcome = engine.split_move(
+        rook.piece_id,
+        Position.from_algebraic("a1"),
+        Position.from_algebraic("a4"),
+        Position.from_algebraic("h1"),
+    )
+    assert outcome.success is False
+    assert engine.board == before
+    assert rook.branches == {Position.from_algebraic("a1"): 1.0}
+    assert rook.has_moved is False
+    assert board.entanglement_rules == []
+    engine.validate_state()
