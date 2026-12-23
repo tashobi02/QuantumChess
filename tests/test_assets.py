@@ -51,6 +51,7 @@ def test_asset_lists_contain_the_defaults(loader) -> None:
 @pytest.mark.parametrize("content", [None, b"not a png"], ids=["missing", "unreadable"])
 def test_board_that_cannot_load_is_replaced_by_a_plain_one(loader, tmp_path, content) -> None:
 	loader.load_board("blue.png")
+	blue = pygame.image.tobytes(loader.get_board((320, 320)), "RGB")
 	board_dir = tmp_path / "images" / "board"
 	board_dir.mkdir(parents=True)
 	if content is not None:
@@ -60,7 +61,7 @@ def test_board_that_cannot_load_is_replaced_by_a_plain_one(loader, tmp_path, con
 	plain = loader.load_board("other.png")
 
 	assert loader.get_board() is plain
-	assert loader.get_board((320, 320)).get_size() == (320, 320)
+	assert pygame.image.tobytes(loader.get_board((320, 320)), "RGB") != blue
 
 
 def test_unknown_piece_set_falls_back_to_the_default_images(loader, monkeypatch) -> None:

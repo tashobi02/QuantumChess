@@ -49,7 +49,7 @@ Example:
 
 ### Measurement (State Collapse)
 
-When a capture is attempted, the pieces involved are observed and their probabilistic state collapses into a definite outcome.
+When a capture is attempted, the squares involved are observed. Each one turns out to be occupied (the piece collapses onto that square) or empty (the piece loses that branch and keeps its others).
 
 **Simulation view:**
 Uncertainty resolves when an observable event happens.
@@ -97,7 +97,7 @@ The simulation is built around the quantum engine, wrapped by bot controllers an
 
 2. **Two bots**
 	- **`heuristic_v2` (Heuristic Bot v2):** looks at its move and the opponent's reply. With a time limit it scores its moves over every possible outcome (material, centre control, danger to its king, coming promotions), then checks up to 10 replies to each of its best 12 moves, assuming the opponent picks the strongest, until time runs out. Without a limit it tries every move against every reply, with one random outcome each and a wider score (also mobility, threats and branches).
-	- **`simple_minimax_v1` (SplitMind):** opens from a small built-in book, then searches two plies over at most 20 candidate moves, weighing both the average and the worst outcome, and finishes with a tactical check (take the king when it can, avoid bad trades).
+	- **`simple_minimax_v1` (SplitMind):** opens from a small built-in book, then searches two plies over at most 20 candidate moves, weighing both the average and the worst outcome, and makes a tactical check (take the king when it can, avoid bad trades). Unless its king is in danger or it chose a capture, it then often plays a split instead, even one that scores up to about a pawn less.
 
 3. **Quantum outcomes are resolved by the engine**
 	A capture randomly observes (Bernoulli sampling) the attacker, any pieces in the way and the defender, with collapse and entanglement side effects. A quiet sliding move past a piece in superposition splits the moving piece instead.
