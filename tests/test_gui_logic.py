@@ -974,3 +974,104 @@ def test_a_result_for_another_position_is_dropped_and_searched_again(make_displa
 	assert bot.started.wait(5) and bot.calls == 2
 	assert len(screen.runner.action_records) == 1 and not screen.runner.match_finished
 	assert "thinking" in screen.status_message
+
+
+@pytest.fixture
+def clock(monkeypatch):
+	"""Replace pygame's millisecond clock with one that only the test moves."""
+	now = {"ms": 1000}
+	monkeypatch.setattr(pygame.time, "get_ticks", lambda: now["ms"])
+	return now
+
+
+@pytest.fixture
+def searching(make_display, monkeypatch, gated_bot, clock):
+	"""A match drawn once while its black bot searches, and the moves each later real draw showed."""
+	bot = gated_bot()
+	screen = bot_match(make_display, bot)
+	drawn, paint = [], app.draw_app_background  # every real draw starts with the background
+	monkeypatch.setattr(app, "draw_app_background",
+		lambda surface: drawn.append(len(screen.engine.board.move_log)) or paint(surface))
+	white_opens(screen, bot)
+	screen.draw()
+	return screen, bot, drawn
+
+
+def quiet_frames(screen, count: int = 1) -> None:
+	for _ in range(count):
+		screen.handle_events([])
+		screen.draw()
+
+
+def test_a_quiet_screen_is_redrawn_less_often_while_a_bot_searches(searching, clock):
+	screen, _, drawn = searching
+
+	quiet_frames(screen, 5)
+	clock["ms"] += app.BOT_SEARCH_REDRAW_MS - 1
+	quiet_frames(screen)
+	assert drawn == [1]
+
+	clock["ms"] += 1
+	quiet_frames(screen, 5)
+	assert drawn == [1, 1]
+
+
+@pytest.mark.parametrize("change", ["mouse", "key", "resize"])
+def test_input_and_resize_redraw_at_once_during_a_search(searching, make_display, change):
+	screen, _, drawn = searching
+
+	if change == "mouse":
+		screen.handle_events([pygame.event.Event(pygame.MOUSEMOTION, pos=(5, 5), rel=(1, 1), buttons=(0, 0, 0))])
+	elif change == "key":
+		press_key(screen, pygame.K_a)  # a key that changes nothing
+	else:
+		screen.resize(make_display((800, 600)))
+	screen.draw()
+	assert drawn == [1, 1]
+
+	quiet_frames(screen, 3)
+	assert drawn == [1, 1]
+
+
+def test_the_next_draw_after_a_search_is_real(searching, clock):
+	screen, bot, drawn = searching
+	screen.next_bot_turn_at_ms = clock["ms"] + 1000
+	quiet_frames(screen)
+	assert drawn == [1]
+
+	bot.finish()
+	quiet_frames(screen)
+	assert drawn == [1, 1]  # the search is over, although the bot delay still holds its move
+
+	screen.next_bot_turn_at_ms = clock["ms"]
+	quiet_frames(screen)
+	assert drawn == [1, 1, 2]  # the new position, without waiting for the clock
+
+
+def test_pause_resume_and_the_returning_thinking_message_redraw_at_once(searching):
+	screen, _, drawn = searching
+
+	press_key(screen, pygame.K_p)
+	screen.draw()
+	assert len(drawn) == 2 and "paused" in screen.status_message
+
+	press_key(screen, pygame.K_p)
+	screen.draw()
+	assert len(drawn) == 3 and "Resumed" in screen.status_message
+
+	quiet_frames(screen)  # no input, but "is thinking" replaces "Resumed"
+	assert len(drawn) == 4 and "thinking" in screen.status_message
+	quiet_frames(screen, 3)
+	assert len(drawn) == 4
+
+
+def test_ending_a_match_during_a_search_draws_the_result_popup(searching, monkeypatch):
+	screen, _, drawn = searching
+	popups, popup = [], screen._draw_winner_popup
+	monkeypatch.setattr(screen, "_draw_winner_popup",
+		lambda: popups.append(screen._winner_popup_message()) or popup())
+
+	click(screen, screen.end_match_button.rect.center)
+	screen.draw()
+
+	assert len(drawn) == 2 and popups == ["Draw by aborted"]

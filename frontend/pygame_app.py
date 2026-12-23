@@ -26,6 +26,9 @@ from frontend.assets import get_asset_loader
 
 _MOVE_DEBUG = False  # set True to print move/legality traces for validation debugging
 
+# Drawing takes processor time from a bot search, so a quiet match screen redraws only this often meanwhile.
+BOT_SEARCH_REDRAW_MS = 50
+
 SETTINGS_PATH = Path(__file__).resolve().parent.parent / "data" / "settings.json"
 
 FONT_FILE_CANDIDATES = (
@@ -1550,6 +1553,7 @@ class QuantumGameScreen:
 		self.next_bot_turn_at_ms = pygame.time.get_ticks() + self.match_config.bot_delay_ms
 		self.bot_search: Optional[_BotSearch] = None
 		self.bot_failed = False
+		self._last_draw: Optional[tuple[int, str]] = None  # (ticks, status) shown; None: draw at once
 		self.analysis_paused = False
 		self.analysis_cursor = 0
 		self.analysis_snapshots: list[dict] = []
@@ -2031,6 +2035,8 @@ class QuantumGameScreen:
 			self._handle_merge_click(square)
 
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
+		if events:
+			self._last_draw = None
 		# prepare_bot_turn checks a bot's position once; listing its moves every frame would starve the search.
 		if not self.analysis_paused and not self._active_side_is_bot():
 			self._maybe_finalize_runner_state()
@@ -2771,6 +2777,16 @@ class QuantumGameScreen:
 		)
 
 	def draw(self) -> None:
+		now = pygame.time.get_ticks()
+		if (
+			self._last_draw is not None
+			and self.bot_search is not None
+			and self.bot_search.thread.is_alive()
+			and self._last_draw[1] == self.status_message
+			and now - self._last_draw[0] < BOT_SEARCH_REDRAW_MS
+		):
+			return  # the surface still holds the last picture
+		self._last_draw = (now, self.status_message)
 		draw_app_background(self.screen)
 		self._draw_header()
 		self._draw_mode_buttons()
@@ -2801,6 +2817,7 @@ class QuantumGameScreen:
 		self.screen = screen
 		self.screen_width = screen.get_width()
 		self.screen_height = screen.get_height()
+		self._last_draw = None
 
 		if self.screen_width < 1220:
 			self.left_panel_width = 200
