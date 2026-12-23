@@ -384,9 +384,9 @@ A king branch may only be split if its probability is at least 50%. In practice,
 
 $$P(\text{king exists}) = \sum_{(s_i,\ p_i)\,\in\,\mathcal{S}(\text{king})} p_i = 0$$
 
-As long as $P(\text{king exists}) > 0$ — regardless of how small — the game continues. There is no concept of check or checkmate; a player loses only when their king's existence probability reaches exactly zero.
+As long as $P(\text{king exists}) > 0$ the game continues. There is no concept of check or checkmate; a player loses only when their king's existence probability reaches exactly zero.
 
-> *Strategic note: Splitting the king distributes elimination risk across two branches. Each branch lost reduces $P(\text{king exists})$ proportionally. Once $P = 0$, the game ends immediately.*
+> *Strategic note: Splitting the king makes its location uncertain, not its existence. When an observation removes one branch, the others are renormalised, so $P(\text{king exists})$ is always exactly 1 or 0. It drops to 0 only when the king itself is captured, and the game ends immediately. A king split never creates a branch below 25%.*
 
 ---
 
