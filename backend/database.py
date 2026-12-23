@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -17,6 +17,15 @@ class GameDatabase:
     _COMPLETED_QUANTUM_MATCHES_WHERE = (
         "result_type IS NOT NULL AND result_type NOT IN ('aborted', 'incomplete')"
     )
+    # Derived rows plus the self-play count, which is computed on read (it has no column).
+    _SELECT_AGENT_STATS = f"""
+        SELECT s.*, (
+            SELECT COUNT(*) FROM quantum_matches
+            WHERE white_agent_id = s.agent_id AND black_agent_id = s.agent_id
+              AND {_COMPLETED_QUANTUM_MATCHES_WHERE}
+        ) AS self_play_matches
+        FROM quantum_agent_stats s
+    """
 
     def __init__(self, db_path: Optional[Path] = None):
         """Initialize database connection."""
@@ -307,6 +316,7 @@ class GameDatabase:
                 a.strategy_name AS strategy_name,
                 a.version AS version,
                 q.end_time AS end_time,
+                q.white_agent_id = q.black_agent_id AS self_play,
                 s.*
             FROM quantum_agent_match_stats s
             JOIN agents a ON a.id = s.agent_id
@@ -321,10 +331,14 @@ class GameDatabase:
             grouped.setdefault(row["agent_id"], []).append(row)
 
         for agent_id, agent_rows in grouped.items():
-            matches_played = len(agent_rows)
-            matches_won = sum(int(row["won"]) for row in agent_rows)
-            matches_lost = sum(int(row["lost"]) for row in agent_rows)
-            matches_drawn = sum(int(row["drawn"]) for row in agent_rows)
+            # Self-play has no opponent: left out of the match record, kept in the action figures.
+            versus_rows = [row for row in agent_rows if not row["self_play"]]
+            matches_played = len(versus_rows)
+            matches_won = sum(int(row["won"]) for row in versus_rows)
+            matches_lost = sum(int(row["lost"]) for row in versus_rows)
+            matches_drawn = sum(int(row["drawn"]) for row in versus_rows)
+            # One row per side played, so self-play contributes two.
+            sides_played = len(agent_rows)
             actions_total = sum(row["actions_total"] for row in agent_rows)
             regular_actions = sum(row["regular_actions"] for row in agent_rows)
             split_actions = sum(row["split_actions"] for row in agent_rows)
@@ -332,23 +346,24 @@ class GameDatabase:
             capture_attempts = sum(row["capture_attempts"] for row in agent_rows)
             capture_successes = sum(row["capture_successes"] for row in agent_rows)
             promotions = sum(row["promotions"] for row in agent_rows)
-            average_full_moves = sum(row["full_moves"] for row in agent_rows) / matches_played
-            average_legal_actions = sum(row["average_legal_actions"] for row in agent_rows) / matches_played
-            average_live_branches = sum(row["average_live_branches"] for row in agent_rows) / matches_played
+            full_moves_by_match = {row["match_id"]: row["full_moves"] for row in agent_rows}
+            average_full_moves = sum(full_moves_by_match.values()) / len(full_moves_by_match)
+            average_legal_actions = sum(row["average_legal_actions"] for row in agent_rows) / sides_played
+            average_live_branches = sum(row["average_live_branches"] for row in agent_rows) / sides_played
             average_expected_material = (
-                sum(row["average_expected_material"] for row in agent_rows) / matches_played
+                sum(row["average_expected_material"] for row in agent_rows) / sides_played
             )
             average_king_existence = (
-                sum(row["average_king_existence"] for row in agent_rows) / matches_played
+                sum(row["average_king_existence"] for row in agent_rows) / sides_played
             )
             average_decision_time_ms = (
-                sum(row["average_decision_time_ms"] for row in agent_rows) / matches_played
+                sum(row["average_decision_time_ms"] for row in agent_rows) / sides_played
             )
             average_expected_material_swing = (
-                sum(row["expected_material_swing"] for row in agent_rows) / matches_played
+                sum(row["expected_material_swing"] for row in agent_rows) / sides_played
             )
             average_king_probability_swing = (
-                sum(row["king_probability_swing"] for row in agent_rows) / matches_played
+                sum(row["king_probability_swing"] for row in agent_rows) / sides_played
             )
             last_played = max(row["end_time"] for row in agent_rows)
             first_row = agent_rows[0]
@@ -585,8 +600,9 @@ class GameDatabase:
             cursor = conn.cursor()
             white_agent_id = self._ensure_agent(cursor, result.white_agent)
             black_agent_id = self._ensure_agent(cursor, result.black_agent)
-            start_time = datetime.now().isoformat()
-            end_time = datetime.now().isoformat()
+            end = datetime.now()
+            start_time = (end - timedelta(seconds=int(result.duration_seconds))).isoformat()
+            end_time = end.isoformat()
 
             cursor.execute(
                 """
@@ -733,8 +749,8 @@ class GameDatabase:
             cursor = conn.cursor()
             if agent_name:
                 cursor.execute(
-                    """
-                    SELECT * FROM quantum_agent_stats
+                    f"""
+                    {self._SELECT_AGENT_STATS}
                     WHERE kind = 'bot' AND agent_name = ?
                     ORDER BY matches_won DESC, matches_played DESC, agent_name ASC
                     """,
@@ -742,8 +758,8 @@ class GameDatabase:
                 )
             else:
                 cursor.execute(
-                    """
-                    SELECT * FROM quantum_agent_stats
+                    f"""
+                    {self._SELECT_AGENT_STATS}
                     WHERE kind = 'bot'
                     ORDER BY matches_won DESC, matches_played DESC, agent_name ASC
                     """
@@ -755,8 +771,8 @@ class GameDatabase:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                """
-                SELECT * FROM quantum_agent_stats
+                f"""
+                {self._SELECT_AGENT_STATS}
                 WHERE kind = 'bot' AND matches_played > 0
                 ORDER BY matches_won DESC, matches_played DESC, agent_name ASC
                 LIMIT ?

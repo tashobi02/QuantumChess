@@ -1520,11 +1520,15 @@ def build_controller(
             ),
         )
 
+    version = definition.version
+    if move_time_limit_ms is not None and move_time_limit_ms > 0:
+        # Results at different time limits are not comparable, so each limit is its own agent.
+        version = f"{version}/{move_time_limit_ms}ms"
     agent_identity = AgentIdentity(
         name=definition.label,
         kind="bot",
         strategy_name=definition.strategy_name,
-        version=definition.version,
+        version=version,
         config_json={
             "seeded": seed is not None,
             "move_time_limit_ms": move_time_limit_ms,
