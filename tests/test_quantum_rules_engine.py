@@ -11,6 +11,7 @@ from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
 from backend.quantum.geometry import squares_between
 from backend.quantum.models import EntanglementRule
+from backend.replay_state import deserialize_quantum_board, serialize_quantum_board
 from backend.state import Color, PieceType, Position
 
 
@@ -1949,3 +1950,174 @@ def test_sequential_pass_through_and_mover_split_merge_link_lifecycle() -> None:
     ).success
     assert len(board_mg.entanglement_rules) == 1
     assert board_mg.entanglement_rules[0].affected_square == Position.from_algebraic("a4")
+
+
+def test_split_castling_links_king_and_rook_exact_brute_force() -> None:
+    # Exact joint worlds after white kingside split castling e1 -> g1 | d1 with rook h1 -> f1 | h1.
+    worlds = {
+        (("wk", "g1"), ("wr", "f1")): 0.5,
+        (("wk", "d1"), ("wr", "h1")): 0.5,
+    }
+
+    for obs_piece_id, obs_sq in (("wk", "g1"), ("wk", "d1"), ("wr", "f1"), ("wr", "h1")):
+        for present in (True, False):
+            board = _empty_board()
+            king = _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+            rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "h1", piece_id="wr")
+            _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+            engine = QuantumChessEngine(board)
+
+            outcome = engine.split_move(
+                "wk",
+                Position.from_algebraic("e1"),
+                Position.from_algebraic("g1"),
+                Position.from_algebraic("d1"),
+            )
+            assert outcome.success
+            assert board.entanglement_rules
+
+            obs_piece = board.get_piece(obs_piece_id)
+            assert obs_piece is not None
+            events: List[str] = []
+            engine._apply_observation(obs_piece, Position.from_algebraic(obs_sq), present, events)
+
+            cond = _joint_condition(worlds, obs_piece_id, obs_sq, present)
+            _assert_marginals_close(_piece_marginal(king), _joint_marginal(cond, "wk"))
+            _assert_marginals_close(_piece_marginal(rook), _joint_marginal(cond, "wr"))
+            assert board.entanglement_rules == []
+            engine.validate_state()
+
+    # Follow-up relocation of a split-castled rook branch keeps the link intact.
+    moved_worlds = _joint_classical_move(worlds, "wr", "f1", "f4")
+    for present in (True, False):
+        board = _empty_board()
+        king = _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+        rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "h1", piece_id="wr")
+        _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+        engine = QuantumChessEngine(board)
+        assert engine.split_move(
+            "wk",
+            Position.from_algebraic("e1"),
+            Position.from_algebraic("g1"),
+            Position.from_algebraic("d1"),
+        ).success
+        board.turn = Color.WHITE
+        assert engine.classical_move("wr", Position.from_algebraic("f1"), Position.from_algebraic("f4")).success
+
+        events: List[str] = []
+        engine._apply_observation(rook, Position.from_algebraic("f4"), present, events)
+        cond = _joint_condition(moved_worlds, "wr", "f4", present)
+        _assert_marginals_close(_piece_marginal(king), _joint_marginal(cond, "wk"))
+        _assert_marginals_close(_piece_marginal(rook), _joint_marginal(cond, "wr"))
+        engine.validate_state()
+
+
+def test_double_split_castling_links_king_and_both_rooks_exact_brute_force() -> None:
+    worlds = {
+        (("wk", "c1"), ("wr_k", "h1"), ("wr_q", "d1")): 0.5,
+        (("wk", "g1"), ("wr_k", "f1"), ("wr_q", "a1")): 0.5,
+    }
+
+    for obs_piece_id, obs_sq in (
+        ("wk", "c1"),
+        ("wk", "g1"),
+        ("wr_q", "d1"),
+        ("wr_q", "a1"),
+        ("wr_k", "f1"),
+        ("wr_k", "h1"),
+    ):
+        for present in (True, False):
+            board = _empty_board()
+            king = _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+            rook_q = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr_q")
+            rook_k = _add_piece(board, PieceType.ROOK, Color.WHITE, "h1", piece_id="wr_k")
+            _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+            engine = QuantumChessEngine(board)
+
+            outcome = engine.split_move(
+                "wk",
+                Position.from_algebraic("e1"),
+                Position.from_algebraic("c1"),
+                Position.from_algebraic("g1"),
+            )
+            assert outcome.success
+            assert board.entanglement_rules
+
+            obs_piece = board.get_piece(obs_piece_id)
+            assert obs_piece is not None
+            events: List[str] = []
+            engine._apply_observation(obs_piece, Position.from_algebraic(obs_sq), present, events)
+
+            cond = _joint_condition(worlds, obs_piece_id, obs_sq, present)
+            _assert_marginals_close(_piece_marginal(king), _joint_marginal(cond, "wk"))
+            _assert_marginals_close(_piece_marginal(rook_q), _joint_marginal(cond, "wr_q"))
+            _assert_marginals_close(_piece_marginal(rook_k), _joint_marginal(cond, "wr_k"))
+            assert board.entanglement_rules == []
+            engine.validate_state()
+
+    # Even if the king later splits one of its castling branches, the two rooks stay linked.
+    board = _empty_board()
+    _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+    rook_q = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr_q")
+    rook_k = _add_piece(board, PieceType.ROOK, Color.WHITE, "h1", piece_id="wr_k")
+    _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+    engine = QuantumChessEngine(board)
+    assert engine.split_move(
+        "wk",
+        Position.from_algebraic("e1"),
+        Position.from_algebraic("c1"),
+        Position.from_algebraic("g1"),
+    ).success
+    board.turn = Color.WHITE
+    assert engine.split_move(
+        "wk",
+        Position.from_algebraic("c1"),
+        Position.from_algebraic("b1"),
+        Position.from_algebraic("c2"),
+    ).success
+
+    events: List[str] = []
+    engine._apply_observation(rook_q, Position.from_algebraic("d1"), False, events)
+    assert rook_q.probability_at(Position.from_algebraic("a1")) == 1.0
+    assert rook_k.probability_at(Position.from_algebraic("f1")) == 1.0
+    engine.validate_state()
+
+
+def test_split_castling_links_survive_snapshot_roundtrip_and_capture() -> None:
+    for defender_present in (True, False):
+        board = _empty_board()
+        _add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+        _add_piece(board, PieceType.ROOK, Color.WHITE, "h1", piece_id="wr")
+        _add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk")
+        _add_piece(board, PieceType.ROOK, Color.BLACK, "f8", piece_id="br")
+        engine = QuantumChessEngine(board)
+
+        assert engine.split_move(
+            "wk",
+            Position.from_algebraic("e1"),
+            Position.from_algebraic("g1"),
+            Position.from_algebraic("d1"),
+        ).success
+
+        # Round-trip through replay snapshot serialization using existing EntanglementRule format.
+        restored_board = deserialize_quantum_board(serialize_quantum_board(board))
+        restored_engine = QuantumChessEngine(
+            restored_board,
+            sampler=ScriptedSampler([True, defender_present]),
+        )
+
+        # Black rook captures white rook on f1; king must settle to match.
+        cap = restored_engine.capture("br", Position.from_algebraic("f8"), Position.from_algebraic("f1"))
+        assert cap.success
+        assert cap.capture_succeeded is defender_present
+
+        restored_king = restored_board.get_piece("wk")
+        restored_rook = restored_board.get_piece("wr")
+        assert restored_king is not None and restored_rook is not None
+        if defender_present:
+            assert restored_rook.is_eliminated()
+            assert restored_king.probability_at(Position.from_algebraic("g1")) == 1.0
+        else:
+            assert restored_rook.probability_at(Position.from_algebraic("h1")) == 1.0
+            assert restored_king.probability_at(Position.from_algebraic("d1")) == 1.0
+        restored_engine.validate_state()

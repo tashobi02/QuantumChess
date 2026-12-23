@@ -959,6 +959,15 @@ class QuantumChessEngine:
         validate_piece(rook)
         self.entanglement.drop_branch_links(king.piece_id, source)
         self.entanglement.drop_branch_links(rook.piece_id, rook_source)
+        self.entanglement.register_paired_branches(
+            piece_a_id=king.piece_id,
+            piece_a_primary=castling_target,
+            piece_a_secondary=other_target,
+            piece_b_id=rook.piece_id,
+            piece_b_primary=rook_target,
+            piece_b_secondary=rook_source,
+            reason="split castling",
+        )
         events.append(
             f"Split-castled king into {castling_target.to_algebraic()} and {other_target.to_algebraic()} "
             f"with rook split between {rook_source.to_algebraic()} and {rook_target.to_algebraic()}."
@@ -1057,6 +1066,33 @@ class QuantumChessEngine:
         self.entanglement.drop_branch_links(king.piece_id, source)
         self.entanglement.drop_branch_links(rook_a.piece_id, rook_source_a)
         self.entanglement.drop_branch_links(rook_b.piece_id, rook_source_b)
+        self.entanglement.register_paired_branches(
+            piece_a_id=king.piece_id,
+            piece_a_primary=target_a,
+            piece_a_secondary=target_b,
+            piece_b_id=rook_a.piece_id,
+            piece_b_primary=rook_target_a,
+            piece_b_secondary=rook_source_a,
+            reason="split castling",
+        )
+        self.entanglement.register_paired_branches(
+            piece_a_id=king.piece_id,
+            piece_a_primary=target_b,
+            piece_a_secondary=target_a,
+            piece_b_id=rook_b.piece_id,
+            piece_b_primary=rook_target_b,
+            piece_b_secondary=rook_source_b,
+            reason="split castling",
+        )
+        self.entanglement.register_paired_branches(
+            piece_a_id=rook_a.piece_id,
+            piece_a_primary=rook_target_a,
+            piece_a_secondary=rook_source_a,
+            piece_b_id=rook_b.piece_id,
+            piece_b_primary=rook_source_b,
+            piece_b_secondary=rook_target_b,
+            reason="split castling",
+        )
         events.append(
             f"Split-castled king to {target_a.to_algebraic()} and {target_b.to_algebraic()} with rooks "
             f"{rook_source_a.to_algebraic()}|{rook_target_a.to_algebraic()} and "

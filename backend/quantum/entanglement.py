@@ -52,6 +52,94 @@ class EntanglementManager:
                     reason="pass-through blocker absent",
                 )
             )
+        self._append_unique_rules(rules_to_add)
+
+    def register_paired_branches(
+        self,
+        *,
+        piece_a_id: str,
+        piece_a_primary: Position,
+        piece_a_secondary: Position,
+        piece_b_id: str,
+        piece_b_primary: Position,
+        piece_b_secondary: Position,
+        reason: str = "split castling",
+    ) -> None:
+        """Register two-way links for correlated two-branch states.
+
+        Enforces:
+            piece_a@primary   <=> piece_b@primary
+            piece_a@secondary <=> piece_b@secondary
+        """
+        rules_to_add = [
+            EntanglementRule(
+                trigger_piece_id=piece_a_id,
+                trigger_square=piece_a_primary,
+                trigger_present=True,
+                affected_piece_id=piece_b_id,
+                affected_square=piece_b_secondary,
+                reason=f"{reason} present",
+            ),
+            EntanglementRule(
+                trigger_piece_id=piece_a_id,
+                trigger_square=piece_a_primary,
+                trigger_present=False,
+                affected_piece_id=piece_b_id,
+                affected_square=piece_b_primary,
+                reason=f"{reason} absent",
+            ),
+            EntanglementRule(
+                trigger_piece_id=piece_a_id,
+                trigger_square=piece_a_secondary,
+                trigger_present=True,
+                affected_piece_id=piece_b_id,
+                affected_square=piece_b_primary,
+                reason=f"{reason} present",
+            ),
+            EntanglementRule(
+                trigger_piece_id=piece_a_id,
+                trigger_square=piece_a_secondary,
+                trigger_present=False,
+                affected_piece_id=piece_b_id,
+                affected_square=piece_b_secondary,
+                reason=f"{reason} absent",
+            ),
+            EntanglementRule(
+                trigger_piece_id=piece_b_id,
+                trigger_square=piece_b_primary,
+                trigger_present=True,
+                affected_piece_id=piece_a_id,
+                affected_square=piece_a_secondary,
+                reason=f"{reason} present",
+            ),
+            EntanglementRule(
+                trigger_piece_id=piece_b_id,
+                trigger_square=piece_b_primary,
+                trigger_present=False,
+                affected_piece_id=piece_a_id,
+                affected_square=piece_a_primary,
+                reason=f"{reason} absent",
+            ),
+            EntanglementRule(
+                trigger_piece_id=piece_b_id,
+                trigger_square=piece_b_secondary,
+                trigger_present=True,
+                affected_piece_id=piece_a_id,
+                affected_square=piece_a_primary,
+                reason=f"{reason} present",
+            ),
+            EntanglementRule(
+                trigger_piece_id=piece_b_id,
+                trigger_square=piece_b_secondary,
+                trigger_present=False,
+                affected_piece_id=piece_a_id,
+                affected_square=piece_a_secondary,
+                reason=f"{reason} absent",
+            ),
+        ]
+        self._append_unique_rules(rules_to_add)
+
+    def _append_unique_rules(self, rules_to_add: Sequence[EntanglementRule]) -> None:
         for candidate in rules_to_add:
             exists = any(
                 rule.trigger_piece_id == candidate.trigger_piece_id
