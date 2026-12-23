@@ -26,6 +26,7 @@ def click(target, pos, button: int = 1):
 from backend.ai.actions import enumerate_legal_actions
 from backend.ai.models import ActionKind
 from backend.quantum.engine import QuantumChessEngine
+from backend import replay_state
 from backend.replay_state import serialize_quantum_board
 from backend.state import Color, Position
 from frontend import pygame_app
@@ -100,14 +101,6 @@ class _ReplayDb:
 def _build(name, surface, monkeypatch):
 	"""Return (screen, send(events), observe()) for one screen with buttons."""
 	settings = pygame_app.AppSettings(sound_enabled=False)
-	if name == "victory":
-		target = pygame_app.VictoryScreen(surface, Color.WHITE, "0:00")
-
-		def send(events):
-			answers = [target.handle_event(event) for event in events]
-			return next((answer for answer in answers if answer), None)
-
-		return target, send, dict
 	if name == "menu":
 		target = pygame_app.MainMenu(surface)
 		return target, target.handle_events, dict
@@ -142,11 +135,7 @@ def _build(name, surface, monkeypatch):
 		target._update_button_states()
 		observe = lambda: {"move": target.current_move_index}
 	else:
-		target = pygame_app.GameScreen(surface, settings)
-		undone = []
-		monkeypatch.setattr(target.engine, "can_undo", lambda: True)
-		monkeypatch.setattr(target.engine, "undo_move", lambda: undone.append(1))
-		observe = lambda: {"undone": len(undone)}
+		raise ValueError(name)
 	return target, target.handle_events, observe
 
 
@@ -160,8 +149,6 @@ def _answer(value):
 
 # One row per Button.is_clicked call site (the main menu's single site has four buttons).
 BUTTON_CASES = [
-	("victory", "new_game_button", _answer("new_game")),
-	("victory", "menu_button", _answer("menu")),
 	("menu", "new_game", _answer("new_game")),
 	("menu", "past_records", _answer("past_records")),
 	("menu", "settings", _answer("settings")),
@@ -186,7 +173,6 @@ BUTTON_CASES = [
 	("replay", "prev_button", _step("move", -1)),
 	("replay", "next_button", _step("move", 1)),
 	("replay", "last_button", lambda s, t: (None, {"move": 4})),
-	("game", "undo_button", _step("undone", 1)),
 ]
 
 
@@ -234,6 +220,17 @@ def test_seed_box_accepts_only_ascii_digits(make_display) -> None:
 
 	assert setup.seed_text == "5"
 	assert setup._build_match_config().seed == 5
+
+
+@pytest.mark.parametrize("module, name", [
+	(pygame_app, "GameScreen"),
+	(pygame_app, "PromotionDialog"),
+	(pygame_app, "VictoryScreen"),
+	(replay_state, "serialize_classical_board"),
+	(replay_state, "deserialize_classical_board"),
+])
+def test_classical_play_screens_are_retired(module, name) -> None:
+	assert not hasattr(module, name)
 
 
 def test_fonts_do_not_come_from_a_home_folder() -> None:
