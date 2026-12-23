@@ -237,6 +237,8 @@ python -m backend.db_viewer botleaderboard 5
 
 Each bot is listed with its version and time limit (for example `v3/250ms`). A match between two copies of the same bot counts as self-play, not as a win or a loss.
 
+In the window, the Past Records screen lists the stored quantum matches and replays them move by move.
+
 To recalculate the statistics from the stored games and matches, back up `data/quantum_chess.db`, then run:
 
 ```bash

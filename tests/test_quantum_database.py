@@ -380,6 +380,41 @@ def test_quantum_match_actions_come_back_by_ply_with_unreadable_snapshots_as_non
 		temp_dir.cleanup()
 
 
+def test_recent_quantum_matches_can_be_narrowed_to_one_match() -> None:
+	temp_dir, db = _make_test_db()
+	try:
+		first = db.record_quantum_match(_run_match("random_v1", "random_v1", max_full_moves=1))
+		second = db.record_quantum_match(_run_match("heuristic_v2", "random_v1", max_full_moves=1))
+		before = db.db_path.read_bytes()
+
+		(row,) = db.get_recent_quantum_matches(limit=1, match_id=first)
+		assert (row["id"], row["white_name"], row["total_plies"]) == (first, "Random Bot", 2)
+		assert db.get_recent_quantum_matches(limit=1, match_id=second + 1) == []
+		assert db.db_path.read_bytes() == before
+	finally:
+		temp_dir.cleanup()
+
+
+def test_quantum_match_actions_read_a_damaged_list_as_none() -> None:
+	temp_dir, db = _make_test_db()
+	try:
+		match_id = db.record_quantum_match(_run_match("heuristic_v2", "random_v1", max_full_moves=2))
+		damaged = {1: "source_squares", 2: "target_squares", 3: "events_json"}
+		with db._get_connection() as conn:
+			for ply, column in damaged.items():
+				conn.execute(f"UPDATE quantum_match_actions SET {column} = '[' WHERE ply_number = ?", (ply,))
+		before = db.db_path.read_bytes()
+
+		actions = db.get_quantum_match_actions(match_id)
+		assert len(actions) == 4
+		for action in actions:
+			for column in damaged.values():
+				assert (action[column] is None) == (damaged.get(action["ply_number"]) == column)
+		assert db.db_path.read_bytes() == before
+	finally:
+		temp_dir.cleanup()
+
+
 def run_all_tests():
 	"""Run the quantum database tests."""
 	test_quantum_bot_match_persists_actions_and_stats()
@@ -393,6 +428,8 @@ def run_all_tests():
 	test_recent_quantum_matches_join_both_agents_newest_first()
 	test_recent_quantum_matches_keep_a_match_whose_agent_row_is_gone()
 	test_quantum_match_actions_come_back_by_ply_with_unreadable_snapshots_as_none()
+	test_recent_quantum_matches_can_be_narrowed_to_one_match()
+	test_quantum_match_actions_read_a_damaged_list_as_none()
 	return True
 
 

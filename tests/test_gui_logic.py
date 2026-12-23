@@ -25,6 +25,7 @@ def click(target, pos, button: int = 1):
 # --- input ---
 from backend.ai.actions import enumerate_legal_actions
 from backend.ai.models import ActionKind
+from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
 from backend import replay_state
 from backend.replay_state import serialize_quantum_board
@@ -130,6 +131,11 @@ def _build(name, surface, monkeypatch):
 		target.selected_game_index = 0
 		target.view_button.disabled = False
 		observe = dict
+	elif name == "qreplay":
+		target = pygame_app.QuantumReplayScreen(surface, played_match(max_full_moves=2)[0], settings)
+		for _ in range(2):
+			target._step_analysis_cursor(1)
+		observe = lambda: {"ply": target.analysis_cursor}
 	elif name == "replay":
 		monkeypatch.setattr(pygame_app, "get_database", lambda: _ReplayDb())
 		target = pygame_app.GameReplayScreen(surface, 1, settings)
@@ -176,13 +182,17 @@ BUTTON_CASES = [
 	("replay", "prev_button", _step("move", -1)),
 	("replay", "next_button", _step("move", 1)),
 	("replay", "last_button", lambda s, t: (None, {"move": 4})),
+	("qreplay", "back", _answer("past_records")),
+	("qreplay", "prev", _step("ply", -1)),
+	("qreplay", "next", _step("ply", 1)),
 ]
 
 
 @pytest.mark.parametrize("screen_name, button_name, outcome", BUTTON_CASES)
 def test_button_acts_once_per_left_press(make_display, monkeypatch, screen_name, button_name, outcome) -> None:
 	target, send, observe = _build(screen_name, make_display(), monkeypatch)
-	button = target.buttons[button_name] if screen_name == "menu" else getattr(target, button_name)
+	named = {"menu": "buttons", "qreplay": "mode_buttons"}.get(screen_name)
+	button = getattr(target, named)[button_name] if named else getattr(target, button_name)
 	pos = button.rect.center
 	press = lambda number: pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=number, pos=pos)
 	# The pointer rests on the button with the left button held for the whole test.
@@ -1305,23 +1315,24 @@ def test_records_screen_names_a_missing_agent(make_display, rendered, panels):
 	assert {"Unknown player", "vs Random Bot (v1)", "White wins", "illegal move"} <= set(row)
 
 
-def test_records_screen_keeps_classical_games_one_key_or_click_away(make_display, rendered):
-	stored_match()
-	game_id = stored_game(OPENING, total_moves=4)
+def test_records_screen_keeps_classical_games_one_key_or_click_away(make_display, rendered, panels):
+	match_id = stored_match()
+	game_id = stored_game(OPENING)
+	database.get_database().complete_game(game_id, "white", "checkmate", 4, 125)
 	db_path = database.get_database().db_path
 	before = db_path.read_bytes()
-	screen = app.PastRecordsScreen(make_display())
+	screen = open_at(make_display, (1280, 720), False, app.PastRecordsScreen)
 
-	# A quantum row can be selected, but nothing opens it yet.
 	click(screen, first_row_pos(screen))
-	assert screen.selected_game_index == 0 and screen.view_button.disabled
-	assert press(screen, pygame.K_RETURN) is None
-	assert click(screen, screen.view_button.rect.center) is None
+	assert screen.selected_game_index == 0 and not screen.view_button.disabled
+	assert press(screen, pygame.K_RETURN) == f"qreplay:{match_id}"
+	assert click(screen, screen.view_button.rect.center) == f"qreplay:{match_id}"
 
 	press(screen, pygame.K_TAB)
 	assert screen.selected_game_index is None
-	screen.draw()
-	assert {"Winner", f"#{game_id}", "Player 1 vs Player 2"} <= set(rendered.values())
+	assert record_rows(screen, rendered, panels) == [sorted(
+		[f"#{game_id}", "Player 1 vs Player 2", "White", "4", "2:05", "checkmate"])]
+	assert "Winner" in rendered.values()
 	click(screen, first_row_pos(screen))
 	assert press(screen, pygame.K_RETURN) == f"replay:{game_id}"
 	assert click(screen, screen.view_button.rect.center) == f"replay:{game_id}"
@@ -1404,3 +1415,285 @@ def test_records_screen_scrolls_through_the_newest_fifty_matches(make_display, r
 	screen.resize(Recorder((1920, 1080)))
 	rows = record_rows(screen, rendered, panels)
 	assert len(rows) == screen.visible_rows and f"#{ids[10]}" in rows[-1]
+
+
+def test_records_screen_keyboard_and_labels(make_display, rendered):
+	ids = [stored_match(end_time=f"2026-04-15T10:{minute:02d}:00") for minute in range(12)][::-1]
+	screen = app.PastRecordsScreen(make_display())
+	screen.draw()
+	assert {"Back", "Quantum matches • Enter replays • Tab shows classical games"} <= set(rendered.values())
+
+	for key in (pygame.K_DOWN, pygame.K_UP):
+		press(screen, pygame.K_TAB)
+		press(screen, pygame.K_TAB)
+		for _ in range(2):
+			click(screen, first_row_pos(screen), button=5)
+		press(screen, key)
+		assert screen.selected_game_index == screen.scroll_offset == 2 and not screen.view_button.disabled
+		assert press(screen, pygame.K_RETURN) == f"qreplay:{ids[2]}"
+		press(screen, key)
+		assert screen.selected_game_index == (3 if key == pygame.K_DOWN else 1)
+
+	press(screen, pygame.K_TAB)  # the classical list is empty
+	press(screen, pygame.K_DOWN)
+	assert screen.selected_game_index is None and press(screen, pygame.K_RETURN) is None
+
+
+def test_records_screen_does_not_call_two_time_limits_self_play(make_display, rendered, panels):
+	stored_match(TIMED, ("Heuristic Bot v2", "bot", "v3/500ms"))
+	screen = open_at(make_display, (1280, 720), False, app.PastRecordsScreen)
+
+	(row,) = record_rows(screen, rendered, panels)
+	assert "vs Heuristic Bot v2 (v3/500ms)" in row and "Self-play (both sides)" not in row
+
+
+def test_records_screen_tab_starts_the_other_list_at_the_top(make_display):
+	for minute in range(12):
+		stored_match(end_time=f"2026-04-15T10:{minute:02d}:00")
+	screen = app.PastRecordsScreen(make_display())
+	click(screen, first_row_pos(screen), button=5)
+	assert screen.scroll_offset == 1
+
+	press(screen, pygame.K_TAB)
+	assert screen.scroll_offset == 0
+	press(screen, pygame.K_TAB)
+	assert screen.scroll_offset == 0
+
+
+# --- quantum replay (W5.3) ---
+
+
+def played_match(max_full_moves: int = 4):
+	"""Play and store a bot match; return its id and the position after every ply, ply 0 first."""
+	config = app.MatchConfig("random_v1", "random_v1", seed=3, max_full_moves=max_full_moves)
+	result = app.SimulationRunner(config).run()
+	match_id = database.get_database().record_quantum_match(result)
+	return match_id, [serialize_quantum_board(QuantumBoard())] + [r.board_state for r in result.action_records]
+
+
+def open_replay(make_display, match_id: int):
+	return app.QuantumReplayScreen(make_display(), match_id, app.AppSettings(sound_enabled=False))
+
+
+def shown(screen) -> dict:
+	return serialize_quantum_board(screen.engine.board)
+
+
+def change_database(sql: str, *values) -> None:
+	with database.get_database()._get_connection() as conn:
+		conn.execute(sql, values)
+
+
+def database_bytes() -> bytes:
+	return database.get_database().db_path.read_bytes()
+
+
+def test_replay_frames_are_the_stored_positions(make_display):
+	match_id, frames = played_match()
+	before = database_bytes()
+	screen = open_replay(make_display, match_id)
+
+	assert len(frames) == 9 and shown(screen) == frames[0]
+	for ply in range(1, 9):
+		press(screen, pygame.K_RIGHT)
+		assert shown(screen) == frames[ply], ply
+	press(screen, pygame.K_RIGHT)
+	assert screen.analysis_cursor == 8 and shown(screen) == frames[8]
+	for _ in range(4):
+		press(screen, pygame.K_LEFT)
+	assert shown(screen) == frames[4]
+	for _ in range(9):
+		press(screen, pygame.K_LEFT)
+	assert screen.analysis_cursor == 0 and shown(screen) == frames[0]
+	assert press(screen, pygame.K_ESCAPE) == "past_records"
+	assert database_bytes() == before
+
+
+def test_replay_shows_players_ply_action_and_the_result_at_the_end(make_display, rendered):
+	match_id, _ = played_match()
+	# A stored winner, on the match and in its last position, must not raise the result dialog.
+	change_database("UPDATE quantum_matches SET winner = 'white', result_type = 'king_existence_zero'")
+	change_database("UPDATE quantum_match_actions SET board_state_json ="
+		" json_set(board_state_json, '$.winner', 'white') WHERE ply_number = 8")
+	actions = database.get_database().get_quantum_match_actions(match_id)
+	screen = open_replay(make_display, match_id)
+	screen.draw()
+
+	texts = set(rendered.values())
+	assert "White: Random Bot (v1/250ms)  •  Black: Random Bot (v1/250ms)" in texts
+	assert "Left/Right Step  •  Esc Back" in texts and "0/8" in texts
+	assert screen.status_message == "Ply 0/8 • starting position"
+
+	press(screen, pygame.K_RIGHT)
+	screen.draw()
+	assert screen.status_message == f"Ply 1/8 • White: {actions[0]['notation']}"
+	assert screen.event_lines == actions[0]["events_json"][-5:]
+	assert f"1. {actions[0]['notation']}" in rendered.values()
+
+	for _ in range(7):
+		press(screen, pygame.K_RIGHT)
+	screen.draw()
+	assert screen.status_message == f"Ply 8/8 • White wins: king captured • Black: {actions[7]['notation']}"
+	assert "Game Over" not in rendered.values()
+
+
+def test_replay_cannot_be_played(make_display, monkeypatch):
+	match_id, frames = played_match()
+	before = database_bytes()
+
+	def forbidden(*args, **kwargs):
+		raise AssertionError("a replay only shows stored positions")
+
+	# No runner, bot, rule check or move, now or when the screen is used.
+	for owner, name in ((app.SimulationRunner, "__init__"), (app._BotSearch, "__init__"),
+			(QuantumChessEngine, "legal_regular_targets"), (QuantumChessEngine, "legal_split_targets"),
+			(QuantumChessEngine, "legal_merge_second_sources"), (QuantumChessEngine, "undo_move")):
+		monkeypatch.setattr(owner, name, forbidden)
+	screen = open_replay(make_display, match_id)
+	for _ in range(2):
+		press(screen, pygame.K_RIGHT)
+
+	for key in (pygame.K_p, pygame.K_e, pygame.K_u, pygame.K_z, pygame.K_n, pygame.K_RETURN,
+			pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_TAB, pygame.K_SPACE, pygame.K_HOME, pygame.K_END):
+		assert press(screen, key) is None
+		screen.draw()
+	half = screen.square_size // 2
+	squares = [(screen.board_offset_x + col * screen.square_size + half,
+		screen.board_offset_y + row * screen.square_size + half) for row in range(8) for col in range(8)]
+	for pos in [*squares, screen.undo_button.rect.center, screen.end_match_button.rect.center]:
+		assert click(screen, pos) is None
+		screen.draw()
+
+	assert screen.analysis_paused and screen.analysis_cursor == 2 and shown(screen) == frames[2]
+	assert database_bytes() == before
+
+
+KING = '{"pieces": [{"piece_id": "k", "piece_type": "king", "color": "white", "origin": "e1", "branches": {"e1": %s}}]}'
+UNREADABLE = "stored position is unreadable"
+DETAILS = "some stored details are damaged"
+
+
+@pytest.mark.parametrize("column, value, message", [
+	("board_state_json", '{"turn": ', UNREADABLE),
+	("board_state_json", "null", UNREADABLE),
+	("board_state_json", "{}", UNREADABLE),
+	("board_state_json", "[]", UNREADABLE),
+	("board_state_json", '{"pieces": 7}', UNREADABLE),
+	("board_state_json", '{"pieces": [{"piece_type": "dragon"}]}', UNREADABLE),
+	("board_state_json", '{"move_number": Infinity}', UNREADABLE),
+	("board_state_json", KING % '"half"', UNREADABLE),
+	("board_state_json", KING % "1e999", UNREADABLE),
+	("source_squares", "x", DETAILS),
+	("target_squares", "x", DETAILS),
+	("events_json", "x", DETAILS),
+	("events_json", "{}", DETAILS),
+	("events_json", "[1]", DETAILS),
+])
+def test_replay_names_a_damaged_ply_and_steps_on(make_display, column, value, message):
+	match_id, frames = played_match()
+	change_database(f"UPDATE quantum_match_actions SET {column} = ? WHERE ply_number = 2", value)
+	before = database_bytes()
+	screen = open_replay(make_display, match_id)
+
+	for _ in range(2):
+		press(screen, pygame.K_RIGHT)
+	screen.draw()
+	assert screen.status_message.startswith("Ply 2/8") and screen.status_message.endswith(message)
+	if message == UNREADABLE:
+		assert shown(screen)["pieces"] == []
+	else:
+		assert shown(screen) == frames[2]
+
+	press(screen, pygame.K_RIGHT)
+	assert shown(screen) == frames[3] and message not in screen.status_message
+	assert database_bytes() == before
+
+
+@pytest.mark.parametrize("lost", [3, 8], ids=["gap", "last ply"])
+def test_replay_names_a_ply_that_is_not_stored(make_display, lost):
+	match_id, frames = played_match()
+	change_database("DELETE FROM quantum_match_actions WHERE ply_number = ?", lost)
+	screen = open_replay(make_display, match_id)
+
+	for ply in range(1, 9):
+		press(screen, pygame.K_RIGHT)
+		screen.draw()
+		if ply == lost:
+			assert screen.status_message.startswith(f"Ply {ply}/8")
+			assert screen.status_message.endswith("this ply is not stored")
+			assert shown(screen)["pieces"] == []
+		else:
+			assert shown(screen) == frames[ply], ply
+
+
+@pytest.mark.parametrize("sql, message", [
+	("DELETE FROM quantum_matches WHERE id = ?", "is no longer stored"),
+	("UPDATE quantum_match_actions SET notation = CAST(x'ff' AS TEXT) WHERE match_id = ?", "cannot be read"),
+	("UPDATE quantum_matches SET total_plies = 'x' WHERE id = ?", "cannot be read"),
+	("UPDATE quantum_match_actions SET ply_number = 'x' WHERE match_id = ? AND ply_number = 2", "cannot be read"),
+], ids=["deleted", "undecodable", "text ply total", "text ply number"])
+def test_replay_of_a_match_that_cannot_be_loaded_says_why(make_display, sql, message):
+	match_id, _ = played_match()
+	change_database(sql, match_id)
+	screen = open_replay(make_display, match_id)
+
+	press(screen, pygame.K_RIGHT)
+	screen.draw()
+	assert f"Match #{match_id}" in screen.status_message and message in screen.status_message
+	assert screen.analysis_cursor == 0 and shown(screen)["pieces"] == []
+	assert press(screen, pygame.K_ESCAPE) == "past_records"
+
+
+@at_every_size
+@created_or_resized
+def test_quantum_replay_fits_the_window(make_display, rendered, panels, size, resized):
+	match_id, _ = played_match(max_full_moves=20)
+	change_database("UPDATE agents SET name = ?", "W" * 60)
+	screen = open_at(make_display, size, resized, lambda surface: app.QuantumReplayScreen(
+		surface, match_id, app.AppSettings(sound_enabled=False)))
+
+	assert {"Back", "Prev", "Next"} <= set(assert_layout(screen, rendered, panels))
+	for _ in range(40):
+		press(screen, pygame.K_RIGHT)
+	texts = assert_layout(screen, rendered, panels)
+	assert "40/40" in texts and any("move limit" in text for text in texts)
+
+
+def test_leaving_a_quantum_replay_returns_to_the_quantum_list(make_display, monkeypatch, tmp_path):
+	match_id, _ = played_match()
+	surface = make_display()
+	open_records = app.MainMenu(surface).buttons["past_records"].rect.center
+	row = first_row_pos(app.PastRecordsScreen(surface))
+	back = open_replay(lambda: surface, match_id).mode_buttons["back"].rect.center
+	lists, replays = [], []
+
+	class ListSpy(app.PastRecordsScreen):
+		def __init__(self, *args, **kwargs):
+			super().__init__(*args, **kwargs)
+			lists.append(self)
+
+	class ReplaySpy(app.QuantumReplayScreen):
+		def __init__(self, *args, **kwargs):
+			super().__init__(*args, **kwargs)
+			replays.append(self.match_id)
+
+	def pressed(pos):
+		return pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=pos)
+
+	def keyed(key):
+		return pygame.event.Event(pygame.KEYDOWN, key=key)
+
+	frames = iter([[event] for event in (pressed(open_records), pressed(row), keyed(pygame.K_RETURN),
+		keyed(pygame.K_ESCAPE), pressed(row), keyed(pygame.K_RETURN), pressed(back), pygame.event.Event(pygame.QUIT))])
+	monkeypatch.setattr(app, "PastRecordsScreen", ListSpy)
+	monkeypatch.setattr(app, "QuantumReplayScreen", ReplaySpy)
+	monkeypatch.setattr(app, "SETTINGS_PATH", tmp_path / "settings.json")
+	monkeypatch.setattr(pygame.event, "get", lambda *a, **k: next(frames))
+	monkeypatch.setattr(pygame, "quit", lambda: None)  # cached fonts must outlive this test
+	before = database_bytes()
+
+	app.run_pygame_app()
+
+	assert replays == [match_id, match_id]
+	assert [screen.view for screen in lists] == ["quantum"] * 3
+	assert database_bytes() == before
