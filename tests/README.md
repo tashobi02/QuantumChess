@@ -23,6 +23,7 @@ python -m pytest -q tests -k replay
 | `test_database.py`, `test_quantum_database.py` | Stored games, matches and statistics |
 | `test_cli.py` | `main.py` and database viewer commands |
 | `test_gui_logic.py` | Pygame screens |
+| `test_ui.py` | Contrast, fonts, wording, board marks, keyboard, wheel, help sheet and result dialog |
 | `test_replay_and_limits.py` | Replay screens, move time limits, SplitMind and viewer listings |
 | `test_assets.py` | Images, sounds and fallbacks |
 
