@@ -926,13 +926,13 @@ class GameSetupScreen:
 			("Move Time", self.move_time_limit_button),
 		]):
 			label_surface = self.label_font.render(label, True, (177, 198, 224))
-			label_rect = label_surface.get_rect(x=self.content_rect.x + 50, y=self.content_rect.y + 44 + index * 74)
+			label_rect = label_surface.get_rect(x=self.content_rect.x + 50, y=button.rect.y + 8)
 			self.screen.blit(label_surface, label_rect)
 			button.draw(self.screen)
 
 		if self.seed_mode == "manual":
 			label_surface = self.label_font.render("Manual Seed", True, (177, 198, 224))
-			self.screen.blit(label_surface, (self.content_rect.x + 50, self.content_rect.y + 416))
+			self.screen.blit(label_surface, (self.content_rect.x + 50, self.seed_input_rect.y + 6))
 			draw_panel(
 				self.screen,
 				self.seed_input_rect,
@@ -949,7 +949,7 @@ class GameSetupScreen:
 			button.draw(self.screen)
 
 		status_lines = [self.status_message]
-		line_y = self.content_rect.bottom - 86
+		line_y = self.start_button.rect.bottom + 4
 		for line in status_lines:
 			status_surface = self.meta_font.render(line, True, self.status_color)
 			self.screen.blit(status_surface, status_surface.get_rect(centerx=self.content_rect.centerx, y=line_y))
@@ -962,7 +962,7 @@ class GameSetupScreen:
 
 		content_width = min(760, self.screen_width - 120)
 		content_height = min(610, self.screen_height - 180)
-		content_height = max(520, content_height)
+		content_height = min(max(520, content_height), self.screen_height - 128)
 		self.content_rect = pygame.Rect(
 			(self.screen_width - content_width) // 2,
 			max(120, self.screen_height // 2 - content_height // 2 + 30),
@@ -973,7 +973,9 @@ class GameSetupScreen:
 		self.back_button.rect.x = 34
 		self.back_button.rect.y = 26
 		self.start_button.rect.centerx = self.content_rect.centerx
-		self.start_button.rect.y = self.content_rect.bottom - 130
+		self.start_button.rect.y = self.content_rect.bottom - 74
+		# Rows close up when the window is too short for them, the seed box and Start.
+		row_step = min(74, (content_height - 170) // 5)
 
 		for index, button in enumerate([
 			self.white_button,
@@ -983,11 +985,11 @@ class GameSetupScreen:
 			self.move_time_limit_button,
 		]):
 			button.rect.x = self.content_rect.right - button.rect.width - 48
-			button.rect.y = self.content_rect.y + 36 + index * 74
+			button.rect.y = self.content_rect.y + 36 + index * row_step
 
 		self.seed_input_rect = pygame.Rect(
 			self.content_rect.right - 320 - 48,
-			self.content_rect.y + 410,
+			self.content_rect.y + 40 + 5 * row_step,
 			320,
 			50,
 		)
@@ -1299,34 +1301,17 @@ class GameReplayScreen:
 		self.last_move_from = None
 		self.last_move_to = None
 		
-		# Board configuration - centered with room for move panel
-		self.board_size = 640
-		self.square_size = self.board_size // 8
-		
 		# Move list panel
 		self.move_panel_width = 300
-		self.move_panel_height = self.board_size
 		
-		# Center board and move panel together
-		total_width = self.board_size + 20 + self.move_panel_width
-		self.board_offset_x = (self.screen_width - total_width) // 2
-		self.board_offset_y = 180
-		self.move_panel_x = self.board_offset_x + self.board_size + 20
-		self.move_panel_y = self.board_offset_y
+		# Control buttons (resize places them)
+		self.back_button = Button(50, 50, 150, 50, "Back", self.font)
+		self.first_button = Button(0, 0, 130, 50, "First", self.font)
+		self.prev_button = Button(0, 0, 130, 50, "Previous", self.font)
+		self.next_button = Button(0, 0, 130, 50, "Next", self.font)
+		self.last_button = Button(0, 0, 130, 50, "Last", self.font)
 		
-		# Control buttons
-		button_y = self.board_offset_y + self.board_size + 20
-		button_width = 130
-		button_spacing = 10
-		total_width = button_width * 4 + button_spacing * 3
-		start_x = (self.screen_width - total_width) // 2
-		
-		self.back_button = Button(50, 50, 150, 50, "← Back", self.font)
-		self.first_button = Button(start_x, button_y, button_width, 50, "⏮ First", self.font)
-		self.prev_button = Button(start_x + button_width + button_spacing, button_y, button_width, 50, "◀ Previous", self.font)
-		self.next_button = Button(start_x + (button_width + button_spacing) * 2, button_y, button_width, 50, "Next ▶", self.font)
-		self.last_button = Button(start_x + (button_width + button_spacing) * 3, button_y, button_width, 50, "Last ⏭", self.font)
-		
+		self.resize(screen)
 		self._update_button_states()
 	
 	def _validate_and_filter_moves(self, all_moves: list) -> list:
@@ -1454,6 +1439,8 @@ class GameReplayScreen:
 		winner = self.game_data['winner'].capitalize() if self.game_data['winner'] else 'Draw'
 		
 		info_text = f"{white_player} (White) vs {black_player} (Black) • Winner: {winner}"
+		# Long names must stay clear of the Back button.
+		info_text = QuantumGameScreen._clip_text_to_width(info_text, self.small_font, self.screen_width - 420)
 		info_surface = self.small_font.render(info_text, True, UI_TEXT_MUTED)
 		info_rect = info_surface.get_rect(center=(self.screen_width // 2, info_y))
 		self.screen.blit(info_surface, info_rect)
@@ -1619,9 +1606,9 @@ class GameReplayScreen:
 		# Draw file labels (a-h) at bottom
 		for col, file in enumerate(files):
 			x = self.board_offset_x + col * self.square_size + self.square_size // 2
-			y = self.board_offset_y + self.board_size + 10
+			y = self.board_offset_y + self.board_size + 11
 			label = coord_font.render(file, True, (150, 150, 160))
-			label_rect = label.get_rect(center=(x, y))
+			label_rect = label.get_rect(midtop=(x, y))
 			self.screen.blit(label, label_rect)
 		
 		# Draw rank labels (1-8) on left
@@ -1650,17 +1637,25 @@ class GameReplayScreen:
 		self.screen_width = screen.get_width()
 		self.screen_height = screen.get_height()
 		
+		# 112 px stay free below the board for the buttons and counter, 80 px beside it for ranks and margins.
+		self.board_offset_y = max(140, min(180, self.screen_height - 640 - 112))
+		board_size = min(640, self.screen_height - self.board_offset_y - 112, self.screen_width - self.move_panel_width - 80)
+		self.board_size = board_size // 8 * 8
+		self.square_size = self.board_size // 8
+		self.move_panel_height = self.board_size
+		
 		# Recalculate board and panel positions (centered together)
 		total_width = self.board_size + 20 + self.move_panel_width
 		self.board_offset_x = (self.screen_width - total_width) // 2
 		self.move_panel_x = self.board_offset_x + self.board_size + 20
+		self.move_panel_y = self.board_offset_y
 		
 		# Recalculate button positions
 		button_width = 130
 		button_spacing = 10
 		total_button_width = button_width * 4 + button_spacing * 3
 		start_x = (self.screen_width - total_button_width) // 2
-		button_y = self.board_offset_y + self.board_size + 20
+		button_y = self.board_offset_y + self.board_size + 24
 		
 		self.back_button.rect.x = 50
 		self.back_button.rect.y = 50
@@ -2919,7 +2914,7 @@ class QuantumGameScreen:
 
 	def _draw_header(self) -> None:
 		title_surface = self.title_font.render("QUANTUM CHESS", True, UI_TEXT_PRIMARY)
-		self.screen.blit(title_surface, title_surface.get_rect(centerx=self.screen_width // 2, top=16))
+		self.screen.blit(title_surface, title_surface.get_rect(centerx=self.screen_width // 2, top=self.title_y))
 
 		if self.runner:
 			subtitle = (
@@ -2928,8 +2923,9 @@ class QuantumGameScreen:
 			)
 		else:
 			subtitle = "Quantum Rules • 1:Regular  2:Split  3:Merge"
+		subtitle = self._clip_text_to_width(subtitle, self.small_font, self.screen_width - 16)
 		subtitle_surface = self.small_font.render(subtitle, True, UI_TEXT_MUTED)
-		self.screen.blit(subtitle_surface, subtitle_surface.get_rect(centerx=self.screen_width // 2, top=50))
+		self.screen.blit(subtitle_surface, subtitle_surface.get_rect(centerx=self.screen_width // 2, top=self.subtitle_y))
 
 	def _draw_mode_buttons(self) -> None:
 		for mode_name, button in self.mode_buttons.items():
@@ -2948,7 +2944,8 @@ class QuantumGameScreen:
 		if self.runner is not None:
 			self.end_match_button.draw(self.screen)
 
-	def _clip_text_to_width(self, text: str, font: pygame.font.Font, max_width: int) -> str:
+	@staticmethod
+	def _clip_text_to_width(text: str, font: pygame.font.Font, max_width: int) -> str:
 		"""Clamp text to fit the given width, adding ellipsis when needed."""
 		if font.size(text)[0] <= max_width:
 			return text
@@ -3439,10 +3436,16 @@ class QuantumGameScreen:
 
 	def _draw_status_bar(self) -> None:
 		status_width = min(self.board_size + 220, self.screen_width - 72)
-		status_height = 66
+		# Start below the file letters.
+		letters_bottom = (
+			self.board_offset_y + self.board_size
+			+ max(11, self.square_size // 6) + self.small_font.get_linesize()
+		)
+		status_top = max(self.screen_height - 80, letters_bottom + 2)
+		status_height = self.screen_height - 14 - status_top
 		status_rect = pygame.Rect(
 			(self.screen_width - status_width) // 2,
-			self.screen_height - status_height - 14,
+			status_top,
 			status_width,
 			status_height,
 		)
@@ -3521,11 +3524,11 @@ class QuantumGameScreen:
 			winner_color = (198, 208, 224)
 		else:
 			winner_color = (244, 221, 164) if self.engine.board.winner == Color.WHITE else (198, 208, 224)
-		message_surface = self.font.render(message, True, winner_color)
-		self.screen.blit(
-			message_surface,
-			message_surface.get_rect(centerx=dialog_rect.centerx, top=dialog_rect.y + 78),
-		)
+		message_y = dialog_rect.y + 78
+		for message_line in self._wrap_text(message, self.font, dialog_width - 40, max_lines=2):
+			message_surface = self.font.render(message_line, True, winner_color)
+			self.screen.blit(message_surface, message_surface.get_rect(centerx=dialog_rect.centerx, top=message_y))
+			message_y += self.font.get_linesize()
 
 		if result is not None:
 			lines = [
@@ -3616,6 +3619,11 @@ class QuantumGameScreen:
 		self.square_size = self.board_size // 8
 
 		total_width = self.left_panel_width + self.side_panel_gap + self.board_size + self.side_panel_gap + self.right_panel_width
+		# The smallest board can leave the side panels too wide for the window.
+		overflow = max(0, total_width - (self.screen_width - 8))
+		self.left_panel_width -= overflow // 2
+		self.right_panel_width -= overflow - overflow // 2
+		total_width -= overflow
 		start_x = (self.screen_width - total_width) // 2
 		self.board_offset_x = start_x + self.left_panel_width + self.side_panel_gap
 		target_y = (self.screen_height - self.board_size) // 2 - 8
@@ -3623,16 +3631,18 @@ class QuantumGameScreen:
 		self.board_offset_y = max(88, min(target_y, max_y))
 		self.panel_y = self.board_offset_y
 
+		# Title, players and buttons stack above the board; a short window packs them tighter.
+		line = self.small_font.get_linesize()
+		compact = self.board_offset_y - 58 < 50 + line
+		self.title_y, self.subtitle_y = (6, 27) if compact else (16, 50)
+		mode_y = max(self.board_offset_y - 58, self.subtitle_y + line + 2)
+		button_height = min(44, self.board_offset_y - 14 - mode_y)
+
 		mode_button_width = max(94, min(130, (self.board_size - 32) // 3))
 		for button in self.mode_buttons.values():
 			button.rect.width = mode_button_width
-			button.rect.height = 44
-		self.undo_button.rect.width = 170 if self.right_panel_width >= 220 else 150
-		self.undo_button.rect.height = 44
-		self.end_match_button.rect.width = 170 if self.right_panel_width >= 220 else 150
-		self.end_match_button.rect.height = 44
+			button.rect.height = button_height
 
-		mode_y = self.board_offset_y - 58
 		mode_total_width = sum(button.rect.width for button in self.mode_buttons.values()) + 16 * 2
 		mode_start_x = self.board_offset_x + (self.board_size - mode_total_width) // 2
 		x = mode_start_x
@@ -3642,11 +3652,14 @@ class QuantumGameScreen:
 			button.rect.y = mode_y
 			x += button.rect.width + 16
 
-		right_panel_x = self.board_offset_x + self.board_size + self.side_panel_gap
-		self.undo_button.rect.x = right_panel_x + self.right_panel_width - self.undo_button.rect.width - 12
-		self.undo_button.rect.y = mode_y
-		self.end_match_button.rect.x = right_panel_x + self.right_panel_width - self.end_match_button.rect.width - 12
-		self.end_match_button.rect.y = mode_y + 50
+		# Undo and End Match share one row: stacked, End Match was hidden under the move log.
+		right_edge = self.board_offset_x + self.board_size + self.side_panel_gap + self.right_panel_width - 12
+		action_width = min(170, (right_edge - (mode_start_x + mode_total_width) - 16) // 2)
+		for button in (self.undo_button, self.end_match_button):
+			button.rect.size = (action_width, button_height)
+			button.rect.y = mode_y
+		self.undo_button.rect.x = right_edge - action_width
+		self.end_match_button.rect.x = self.undo_button.rect.x - 8 - action_width
 
 
 def run_pygame_app() -> None:

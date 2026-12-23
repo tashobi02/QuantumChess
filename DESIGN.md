@@ -48,25 +48,6 @@ W3.9b, W5.2 and W5.3. All of them change behaviour, speed or stored data. None i
 - **Feedback:** the window never freezes silently. Invalid input and incomplete or unreadable stored
   games are shown as text.
 
-### Layout gaps, fixed by W3.9b
-
-W3.9b was added to PR 10 with the user's approval on 2026-12-23. It is not in the plan text. It fixes
-these faults of today's screens:
-
-- **Classical replay** has a fixed layout. At 1280x720 and at 800x600 its First, Previous, Next and
-  Last buttons, the move counter, and the bottom of the board and move list are below the window. At
-  800x600 the left side of the board and the right side of the move list are cut off too. The keys work.
-- **Match setup** at every size: the status message is drawn on the Start button. In windows less than
-  770 pixels high the Start button also covers part of the manual seed box. At 800x600 the panel ends
-  40 pixels below the window.
-- **Quantum match** at every size: the right panel is drawn over the lower part of the End Match
-  button. At 1280x720 the mode buttons cover the line with the players, and the status bar covers the
-  file letters. At 800x600 the side panels are cut off by 5 pixels on each side.
-
-W3.9b sizes the three screens from the window and moves only what is cut off or overlaps. Colours,
-fonts and the order of the elements stay. At 1280x720 the board and the panels of the match and setup
-screens keep their place and size.
-
 ### Review evidence
 
 Tests with the dummy SDL driver check logic and timing only. A person signs off these checks on a real

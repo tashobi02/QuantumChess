@@ -515,3 +515,217 @@ def test_replay_never_chooses_a_promotion_piece(make_display):
 	screen = app.GameReplayScreen(make_display(), stored_game(to_last_rank))
 
 	assert screen.max_moves == 8
+
+
+SIZES = [(1280, 720), (1024, 768), (800, 600), (1920, 1080)]
+at_every_size = pytest.mark.parametrize("size", SIZES, ids=lambda size: f"{size[0]}x{size[1]}")
+created_or_resized = pytest.mark.parametrize("resized", [False, True], ids=["created", "resized"])
+
+
+class Recorder(pygame.Surface):
+	"""A window-sized surface that remembers where everything was blitted."""
+
+	def __init__(self, size):
+		super().__init__(size)
+		self.blitted = []
+
+	def blit(self, source, dest, *args, **kwargs):
+		self.blitted.append((source, pygame.Rect((dest[0], dest[1]), source.get_size())))
+		return super().blit(source, dest, *args, **kwargs)
+
+
+@pytest.fixture
+def panels(monkeypatch):
+	drawn: list = []
+	draw_panel = app.draw_panel
+
+	def record(screen, rect, *args, **kwargs):
+		drawn.append(pygame.Rect(rect))
+		draw_panel(screen, rect, *args, **kwargs)
+
+	monkeypatch.setattr(app, "draw_panel", record)
+	return drawn
+
+
+def open_at(make_display, size, resized: bool, factory):
+	"""Create a screen at `size`, or create it at another size and resize it."""
+	first = ((800, 600) if size != (800, 600) else (1280, 720)) if resized else size
+	make_display(first)
+	screen = factory(Recorder(first))
+	if resized:
+		make_display(size)
+		screen.resize(Recorder(size))
+	return screen
+
+
+def draw_frame(screen, rendered, panels):
+	screen.screen.blitted.clear()
+	panels.clear()
+	screen.draw()
+	return [(rendered[source], rect) for source, rect in screen.screen.blitted if source in rendered]
+
+
+def buttons_of(screen):
+	found = [value for value in vars(screen).values() if isinstance(value, app.Button)]
+	return found + list(getattr(screen, "mode_buttons", {}).values())
+
+
+def assert_layout(screen, rendered, panels, *, buttons_in_panels: bool = False):
+	"""Everything lies in the window and nothing covers anything else."""
+	texts = draw_frame(screen, rendered, panels)
+	window = screen.screen.get_rect()
+	buttons = buttons_of(screen)
+
+	def apart_or_inside(inner, outer):
+		return outer.contains(inner) or not outer.colliderect(inner)
+
+	for text, rect in texts:
+		assert window.contains(rect), (text, rect)
+	for button in buttons:
+		assert window.contains(button.rect), (button.text, button.rect)
+	for panel in panels:
+		assert window.contains(panel), panel
+	for index, (text, rect) in enumerate(texts):
+		for other_text, other in texts[index + 1:]:
+			assert not rect.colliderect(other), (text, rect, other_text, other)
+		for button in buttons:
+			own_label = text == button.text and button.rect.contains(rect)
+			assert own_label or not button.rect.colliderect(rect), (text, rect, button.text, button.rect)
+		for panel in panels:
+			assert apart_or_inside(rect, panel), (text, rect, panel)
+	for index, button in enumerate(buttons):
+		for other in buttons[index + 1:]:
+			assert not button.rect.colliderect(other.rect), (button.text, other.text)
+		for panel in panels:
+			allowed = apart_or_inside(button.rect, panel) if buttons_in_panels else not panel.colliderect(button.rect)
+			assert allowed, (button.text, button.rect, panel)
+	for index, panel in enumerate(panels):
+		for other in panels[index + 1:]:
+			assert not panel.colliderect(other) or panel.contains(other) or other.contains(panel), (panel, other)
+	return [text for text, _ in texts]
+
+
+KNIGHT_SHUFFLE = [("g1", "f3"), ("g8", "f6"), ("f3", "g1"), ("f6", "g8")]
+LONG_GAME = [(number, *KNIGHT_SHUFFLE[(number - 1) % 4]) for number in range(1, 41)]
+
+
+@at_every_size
+@created_or_resized
+def test_replay_screen_fits_the_window(make_display, rendered, panels, size, resized):
+	game_id = stored_game(LONG_GAME, total_moves=41)
+	screen = open_at(make_display, size, resized, lambda surface: app.GameReplayScreen(
+		surface, game_id, app.AppSettings(sound_enabled=False)))
+
+	texts = assert_layout(screen, rendered, panels)
+	assert "Starting Position" in texts
+	assert screen.board_size >= 240
+	pieces = [1 for source, _ in screen.screen.blitted
+		if source not in rendered and source.get_size() == (screen.square_size, screen.square_size)]
+	assert len(pieces) == 32
+
+	screen.handle_events([pygame.event.Event(pygame.KEYDOWN, key=pygame.K_END)])
+	texts = assert_layout(screen, rendered, panels)
+	assert NOTICE in texts
+	assert "Move 40 / 40" in texts
+	assert any(text.startswith("40. Black") for text in texts)  # the move list scrolled
+
+
+@at_every_size
+def test_replay_next_button_advances_one_move_at_its_place(make_display, monkeypatch, size):
+	game_id = stored_game(OPENING, total_moves=4)
+	screen = open_at(make_display, size, True, lambda surface: app.GameReplayScreen(
+		surface, game_id, app.AppSettings(sound_enabled=False)))
+	center = screen.next_button.rect.center
+	monkeypatch.setattr(pygame.mouse, "get_pos", lambda: center)
+	monkeypatch.setattr(pygame.mouse, "get_pressed", lambda *args: (True, False, False))
+
+	click(screen, center)
+
+	assert screen.current_move_index == 1
+
+
+def test_replay_clips_long_player_names(make_display, rendered, panels):
+	db = database.get_database()
+	game_id = db.start_game("W" * 60, "B" * 60)
+	screen = open_at(make_display, (800, 600), False, lambda surface: app.GameReplayScreen(
+		surface, game_id, app.AppSettings(sound_enabled=False)))
+
+	assert_layout(screen, rendered, panels)
+
+
+@at_every_size
+@created_or_resized
+def test_setup_screen_fits_the_window(make_display, rendered, panels, size, resized):
+	screen = open_at(make_display, size, resized, lambda surface: app.GameSetupScreen(surface, app.AppSettings()))
+
+	assert_layout(screen, rendered, panels, buttons_in_panels=True)
+	screen.seed_mode = "manual"
+	screen.seed_input_active = True
+	screen.seed_text = "9" * 18
+	screen.status_message = "Enter a numeric seed or switch seed mode back to Auto."
+	screen._refresh_labels()
+	assert_layout(screen, rendered, panels, buttons_in_panels=True)
+
+	assert screen.screen.get_rect().contains(screen.seed_input_rect)
+	for button in buttons_of(screen):
+		assert not button.rect.colliderect(screen.seed_input_rect), button.text
+
+
+def match_screen(surface, white: str = "human", black: str = "random_v1", **config):
+	return app.QuantumGameScreen(surface, app.AppSettings(sound_enabled=False),
+		app.MatchConfig(white, black, seed=1, **config))
+
+
+@at_every_size
+@created_or_resized
+def test_match_screen_fits_the_window(make_display, rendered, panels, size, resized):
+	screen = open_at(make_display, size, resized, match_screen)
+
+	for mode in ("regular", "split", "merge"):
+		screen._set_mode(mode)
+		assert_layout(screen, rendered, panels)
+
+	screen.engine.board.move_log = ["a long move description " * 4] * 40
+	screen.event_lines = ["a long event description " * 6] * 5
+	screen.status_message = "a long status message " * 12
+	screen.analysis_paused = True
+	screen.analysis_snapshots = [screen.initial_board_state] * 2
+	assert_layout(screen, rendered, panels)
+
+
+@at_every_size
+def test_match_screen_without_a_bot_and_with_long_names_fits(make_display, rendered, panels, size):
+	two_humans = open_at(make_display, size, False, lambda surface: match_screen(surface, black="human"))
+	assert_layout(two_humans, rendered, panels)
+
+	long_names = open_at(make_display, size, False, lambda surface: match_screen(surface, white_name="W" * 80))
+	assert_layout(long_names, rendered, panels)
+
+
+@at_every_size
+def test_game_over_dialog_stays_in_the_window(make_display, rendered, size):
+	screen = open_at(make_display, size, False, lambda surface: match_screen(surface, white_name="W" * 80))
+	screen._commit_action(screen.runner.available_actions()[0])
+	screen._end_current_match()
+	screen.runner.result.winner = app.Color.WHITE
+	screen.screen.blitted.clear()
+
+	screen._draw_winner_popup()
+
+	texts = [(rendered[source], rect) for source, rect in screen.screen.blitted if source in rendered]
+	assert any("won by" in text for text, _ in texts)
+	for text, rect in texts:
+		assert screen.screen.get_rect().contains(rect), (text, rect)
+
+
+@created_or_resized
+def test_match_and_setup_boards_and_panels_keep_their_place_at_1280x720(make_display, resized):
+	match = open_at(make_display, (1280, 720), resized, match_screen)
+	setup = open_at(make_display, (1280, 720), resized,
+		lambda surface: app.GameSetupScreen(surface, app.AppSettings()))
+
+	assert (match.board_offset_x, match.board_offset_y, match.board_size) == (347, 88, 536)
+	assert match._left_panel_rect() == pygame.Rect(79, 88, 240, 536)
+	assert match._right_panel_rect() == pygame.Rect(911, 88, 290, 536)
+	assert match.undo_button.rect == pygame.Rect(1019, match.undo_button.rect.y, 170, match.undo_button.rect.height)
+	assert setup.content_rect == pygame.Rect(260, 120, 760, 540)
