@@ -89,9 +89,9 @@ class AssetLoader:
 		try:
 			import cairosvg
 			svg_support = True
-		except ImportError:
-			print("Warning: cairosvg not installed. SVG pieces won't load properly.")
-			print("Install with: pip install cairosvg")
+		except (ImportError, OSError) as error:  # OSError: the Cairo system library is missing
+			print(f"Warning: piece images can't be drawn, using circles with letters: {error}")
+			print("Install cairosvg and the Cairo library, see Troubleshooting in README.md.")
 			svg_support = False
 		
 		# Load each piece for both colors

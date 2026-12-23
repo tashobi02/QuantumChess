@@ -1,6 +1,7 @@
 """The shipped board, piece images and sounds load, and a missing file has a fallback."""
 
 import os
+import sys
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
@@ -79,6 +80,21 @@ def test_missing_piece_files_get_placeholders(loader, tmp_path) -> None:
 
 	assert set(loader.piece_sprites) == EVERY_PIECE
 	assert all(sprite.get_bounding_rect().width > 0 for sprite in loader.piece_sprites.values())
+
+
+@pytest.mark.parametrize("error", [
+	"ModuleNotFoundError(\"No module named 'cairosvg'\")",
+	"OSError('no library called \"cairo-2\" was found')",
+], ids=["no-package", "no-system-library"])
+def test_pieces_get_placeholders_when_cairo_is_missing(loader, tmp_path, monkeypatch, error) -> None:
+	(tmp_path / "cairosvg.py").write_text(f"raise {error}")
+	monkeypatch.syspath_prepend(tmp_path)
+	monkeypatch.delitem(sys.modules, "cairosvg", raising=False)
+
+	loader.load_pieces()
+
+	assert set(loader.piece_sprites) == EVERY_PIECE
+	assert len({pygame.image.tobytes(sprite, "RGBA") for sprite in loader.piece_sprites.values()}) == 12
 
 
 def test_every_game_sound_loads(loader) -> None:

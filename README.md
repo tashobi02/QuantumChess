@@ -352,14 +352,14 @@ Open **Past Records**, select a match with the mouse or `↑` / `↓`, and press
 
 | Problem | What to do |
 | --- | --- |
-| `no library called "cairo-2" was found` when a match starts | Install the Cairo library: `sudo apt install libcairo2` (Debian/Ubuntu) or `brew install cairo` (macOS). For Windows, see [Prerequisites](#prerequisites). |
+| Pieces appear as circles with letters, and the terminal says `no library called "cairo-2" was found` | You can still play. For the real pieces, install the Cairo library: `sudo apt install libcairo2` (Debian/Ubuntu) or `brew install cairo` (macOS). For Windows, see [Prerequisites](#prerequisites). |
 | The same message on macOS, although Cairo is installed | Python from python.org does not look in Homebrew's folder. Run `export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix)/lib"`, then `python main.py` in the same terminal. Repeat it in each new terminal. |
 | `No module named 'pygame'` | Activate the virtual environment (step 2), then run `pip install -r requirements.txt` again. |
 | `pip` fails to build `pygame`, or `font module not available` | Your Python is too new. Install Python 3.13, delete the `venv` folder, and create it again with `python3.13 -m venv venv` (Windows: `py -3.13 -m venv venv`). Then continue with step 2, second command. |
 | `mixer module not available` | Sound needs the GLib library: `sudo apt install libglib2.0-0` (Debian/Ubuntu). |
 | `python3 -m venv` fails on Debian or Ubuntu | Run `sudo apt install python3-venv` and try again. |
 | PowerShell refuses to run `Activate.ps1` | Run `Set-ExecutionPolicy -Scope Process Bypass` in that window, or use the Command Prompt steps. |
-| Pieces appear as plain circles | The piece images could not be loaded. Read the message in the terminal, or choose another piece set in Settings; `cburnett` works. |
+| Pieces appear as circles with letters, with another message or none | These piece images could not be loaded. Follow the message in the terminal, or choose another piece set in Settings; `cburnett` works. |
 | A bot takes very long on the command line | Do not use `--move-time-limit-ms 0`; leave the option out to get 250 ms per move. |
 
 ---
