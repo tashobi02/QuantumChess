@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 import json
+import sqlite3
 import threading
 import traceback
 from backend.ai import (
@@ -12,11 +13,11 @@ from backend.ai import (
 	CONTROLLER_ORDER,
 	MatchConfig,
 	SimulationRunner,
-	apply_action as apply_ai_action,
 	controller_label,
 	is_legal_action,
 )
 from backend.state import Color, Position
+from backend.quantum.board import QuantumBoard
 from backend.quantum.constants import EPSILON as QUANTUM_EPSILON
 from backend.quantum.entanglement import EntanglementManager
 from backend.engine import ChessEngine
@@ -459,10 +460,10 @@ class SettingsScreen:
 
 		self.back_button = Button(0, 0, 160, 50, "Back", self.button_font)
 		self.sound_button = Button(0, 0, 280, 60, "", self.button_font)
-		self.board_prev_button = Button(0, 0, 70, 60, "◀", self.button_font)
-		self.board_next_button = Button(0, 0, 70, 60, "▶", self.button_font)
-		self.piece_prev_button = Button(0, 0, 70, 60, "◀", self.button_font)
-		self.piece_next_button = Button(0, 0, 70, 60, "▶", self.button_font)
+		self.board_prev_button = Button(0, 0, 70, 60, "<", self.button_font)
+		self.board_next_button = Button(0, 0, 70, 60, ">", self.button_font)
+		self.piece_prev_button = Button(0, 0, 70, 60, "<", self.button_font)
+		self.piece_next_button = Button(0, 0, 70, 60, ">", self.button_font)
 
 		self._refresh_labels()
 		self.resize(screen)
@@ -811,15 +812,25 @@ class GameSetupScreen:
 
 
 class PastRecordsScreen:
-	"""Screen to view list of past games from database."""
+	"""Screen listing the stored quantum matches and classical games."""
 	
-	def __init__(self, screen: pygame.Surface):
+	# How a stored result type reads in the list; others show their words.
+	MATCH_ENDINGS = {
+		"king_existence_zero": "king captured",
+		"max_full_moves": "move limit",
+		"threefold_repetition": "repetition",
+		"no_legal_action": "no legal move",
+		"illegal_action": "illegal move",
+	}
+	
+	def __init__(self, screen: pygame.Surface, view: str = "quantum"):
 		self.screen = screen
 		self.screen_width = screen.get_width()
 		self.screen_height = screen.get_height()
 		self.font = load_font(18)
 		self.title_font = load_font(30)
 		self.small_font = load_font(15)
+		self.tiny_font = load_font(12)
 		
 		# Colors
 		self.bg_color = (18, 24, 38)
@@ -827,14 +838,12 @@ class PastRecordsScreen:
 		self.hover_color = (57, 71, 91)
 		self.selected_color = (74, 90, 113)
 		
-		# Load games from database
+		# Load both lists from the database
 		self.db = get_database()
-		self.games = self.db.get_recent_games(limit=50)
-		
-		# UI state
-		self.scroll_offset = 0
-		self.selected_game_index = None
-		self.hovered_index = None
+		self.records = {
+			"quantum": self.db.get_recent_quantum_matches(limit=50),
+			"classical": self.db.get_recent_games(limit=50),
+		}
 		
 		# Game row height
 		self.row_height = 78
@@ -845,10 +854,31 @@ class PastRecordsScreen:
 		self.visible_rows = 1
 		
 		# Buttons
-		self.back_button = Button(50, 50, 150, 50, "← Back", self.font)
+		self.back_button = Button(50, 50, 150, 50, "Back", self.font)
 		self.view_button = Button(self.screen_width - 200, 50, 150, 50, "View Replay", self.font)
-		self.view_button.disabled = True
+		self.toggle_button = Button(0, 0, 230, 44, "", self.font)
+		self._show(view)
 		self._layout_panels()
+	
+	def _show(self, view: str) -> None:
+		"""Switch the list to the "quantum" or "classical" records."""
+		self.view = view
+		self.games = self.records[view]
+		self.scroll_offset = 0
+		self.selected_game_index = None
+		self.hovered_index = None
+		self.view_button.disabled = True
+		self.toggle_button.text = "Classical Games" if view == "quantum" else "Quantum Matches"
+	
+	def _toggle_view(self) -> None:
+		self._show("classical" if self.view == "quantum" else "quantum")
+	
+	def _open_selected(self) -> Optional[str]:
+		"""Return the action that opens the selected row, if it can be opened."""
+		if self.selected_game_index is None:
+			return None
+		prefix = "qreplay" if self.view == "quantum" else "replay"
+		return f'{prefix}:{self.games[self.selected_game_index]["id"]}'
 
 	def _layout_panels(self) -> None:
 		"""Adapt panel dimensions to current window size."""
@@ -865,6 +895,11 @@ class PastRecordsScreen:
 		if hasattr(self, "view_button"):
 			self.view_button.rect.x = self.screen_width - self.view_button.rect.width - 36
 			self.view_button.rect.y = 46
+		if hasattr(self, "toggle_button"):
+			self.toggle_button.rect.x = self.screen_width - self.toggle_button.rect.width - 36
+			self.toggle_button.rect.y = self.screen_height - 66
+			# A taller window must not keep the list scrolled past its last row.
+			self.scroll_offset = min(self.scroll_offset, max(0, len(self.games) - self.visible_rows))
 	
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
 		"""Handle past records screen events."""
@@ -873,27 +908,37 @@ class PastRecordsScreen:
 		# Update buttons
 		self.back_button.update(mouse_pos)
 		self.view_button.update(mouse_pos)
+		self.toggle_button.update(mouse_pos)
 		
 		for event in events:
 			if event.type == pygame.KEYDOWN:
 				if event.key == pygame.K_ESCAPE:
 					return 'menu'
-				elif event.key == pygame.K_UP and self.selected_game_index is not None:
-					self.selected_game_index = max(0, self.selected_game_index - 1)
+				elif event.key in (pygame.K_UP, pygame.K_DOWN) and self.games:
+					if self.selected_game_index is None:
+						self.selected_game_index = self.scroll_offset
+					else:
+						step = -1 if event.key == pygame.K_UP else 1
+						self.selected_game_index = max(0, min(len(self.games) - 1, self.selected_game_index + step))
+					self.view_button.disabled = False
 					self._ensure_visible(self.selected_game_index)
-				elif event.key == pygame.K_DOWN and self.selected_game_index is not None:
-					self.selected_game_index = min(len(self.games) - 1, self.selected_game_index + 1)
-					self._ensure_visible(self.selected_game_index)
-				elif event.key == pygame.K_RETURN and self.selected_game_index is not None:
-					return f'replay:{self.games[self.selected_game_index]["id"]}'
+				elif event.key == pygame.K_TAB:
+					self._toggle_view()
+				elif event.key == pygame.K_RETURN:
+					action = self._open_selected()
+					if action:
+						return action
 			
 			elif event.type == pygame.MOUSEBUTTONDOWN:
 				if event.button == 1:  # Left click
 					if self.back_button.is_clicked(event):
 						return 'menu'
 					
-					if self.view_button.is_clicked(event) and self.selected_game_index is not None:
-						return f'replay:{self.games[self.selected_game_index]["id"]}'
+					if self.view_button.is_clicked(event):
+						return self._open_selected()
+					
+					if self.toggle_button.is_clicked(event):
+						self._toggle_view()
 					
 					# Check if clicked on a game row
 					clicked_index = self._get_clicked_game_index(event.pos)
@@ -937,6 +982,53 @@ class PastRecordsScreen:
 		elif index >= self.scroll_offset + self.visible_rows:
 			self.scroll_offset = index - self.visible_rows + 1
 	
+	@staticmethod
+	def _game_row(game: dict) -> tuple[tuple, dict, tuple]:
+		"""Return a classical row: first-line texts, second lines by column, result colour."""
+		duration = game['duration_seconds']
+		first_line = (
+			f"#{game['id']}",
+			f"{game['white_player']} vs {game['black_player']}",
+			game['winner'].capitalize() if game['winner'] else 'Draw',
+			str(game['total_moves']),
+			f"{duration // 60}:{duration % 60:02d}",
+		)
+		color = (229, 205, 144) if game['result_type'] == 'checkmate' else (188, 195, 206)
+		return first_line, {2: game['result_type']}, color
+	
+	@staticmethod
+	def _agent_label(match: dict, side: str) -> str:
+		name, version = match[f"{side}_name"], match[f"{side}_version"]
+		if not name:
+			return "Unknown player"
+		return f"{name} ({version})" if version else name
+	
+	@classmethod
+	def _match_outcome(cls, match: dict) -> tuple[str, Optional[str]]:
+		"""Return the stored result of a quantum match and how it ended, in words."""
+		ending = match["result_type"]
+		if match["winner"]:
+			result = f"{match['winner'].capitalize()} wins"
+		elif ending in (None, "aborted", "incomplete"):
+			result, ending = "Aborted", "not finished"
+		else:
+			result = "Draw"
+		if ending:
+			ending = cls.MATCH_ENDINGS.get(ending, ending.replace("_", " "))
+		return result, ending
+	
+	def _match_row(self, match: dict) -> tuple[tuple, dict, tuple]:
+		"""Return a quantum match row in the same shape as `_game_row`."""
+		result, ending = self._match_outcome(match)
+		self_play = match["white_agent_id"] == match["black_agent_id"]
+		opponent = "Self-play (both sides)" if self_play else f"vs {self._agent_label(match, 'black')}"
+		# Stored as ISO text; sliced, not parsed, so an odd old value cannot fail.
+		stamp = str(match["end_time"])
+		white = self._agent_label(match, "white")
+		first_line = (f"#{match['id']}", white, result, str(match["total_plies"]), stamp[:10])
+		color = (229, 205, 144) if match["winner"] else (188, 195, 206)
+		return first_line, {1: opponent, 2: ending, 4: stamp[11:16]}, color
+	
 	def draw(self) -> None:
 		"""Draw the past records screen."""
 		draw_app_background(self.screen)
@@ -946,13 +1038,18 @@ class PastRecordsScreen:
 		title_surface = self.title_font.render(title, True, UI_TEXT_PRIMARY)
 		title_rect = title_surface.get_rect(center=(self.screen_width // 2, 84))
 		self.screen.blit(title_surface, title_rect)
-		subtitle = self.small_font.render("Scroll to browse • Enter to replay selected game", True, UI_TEXT_MUTED)
+		hint = (
+			"Quantum matches • Enter replays • Tab shows classical games" if self.view == "quantum"
+			else "Classical games • Enter replays • Tab shows quantum matches"
+		)
+		subtitle = self.small_font.render(hint, True, UI_TEXT_MUTED)
 		subtitle_rect = subtitle.get_rect(center=(self.screen_width // 2, 112))
 		self.screen.blit(subtitle, subtitle_rect)
 		
 		# Draw buttons
 		self.back_button.draw(self.screen)
 		self.view_button.draw(self.screen)
+		self.toggle_button.draw(self.screen)
 		
 		# Draw list panel
 		list_rect = pygame.Rect(self.list_panel_x, self.list_panel_y, self.list_panel_width, self.list_panel_height)
@@ -960,22 +1057,16 @@ class PastRecordsScreen:
 		
 		# Draw column headers
 		header_y = self.list_panel_y + 10
-		header_font = load_font(18)
-		col_game_x = 28
-		col_players_x = int(self.list_panel_width * 0.18)
-		col_winner_x = int(self.list_panel_width * 0.57)
-		col_moves_x = int(self.list_panel_width * 0.76)
-		col_duration_x = int(self.list_panel_width * 0.86)
-		headers = [
-			("Game #", col_game_x),
-			("Players", col_players_x),
-			("Winner", col_winner_x),
-			("Moves", col_moves_x),
-			("Duration", col_duration_x),
-		]
+		if self.view == "quantum":
+			headers = ("Match #", "Players", "Result", "Moves", "Date")
+			fractions = (0.16, 0.59, 0.74, 0.84)
+		else:
+			headers = ("Game #", "Players", "Winner", "Moves", "Duration")
+			fractions = (0.18, 0.57, 0.76, 0.86)
+		columns = [28] + [int(self.list_panel_width * fraction) for fraction in fractions]
 		
-		for header_text, x_offset in headers:
-			header_surface = header_font.render(header_text, True, UI_TEXT_MUTED)
+		for header_text, x_offset in zip(headers, columns):
+			header_surface = self.font.render(header_text, True, UI_TEXT_MUTED)
 			self.screen.blit(header_surface, (self.list_panel_x + x_offset, header_y))
 		
 		# Draw separator line
@@ -985,7 +1076,10 @@ class PastRecordsScreen:
 		
 		# Draw games
 		if not self.games:
-			no_games_text = "No games found. Play some games to see them here!"
+			no_games_text = (
+				"No quantum matches yet. Play one from the main menu." if self.view == "quantum"
+				else "No classical games stored."
+			)
 			text_surface = self.font.render(no_games_text, True, UI_TEXT_MUTED)
 			text_rect = text_surface.get_rect(center=(self.screen_width // 2, self.screen_height // 2))
 			self.screen.blit(text_surface, text_rect)
@@ -1009,37 +1103,24 @@ class PastRecordsScreen:
 			elif actual_index == self.hovered_index:
 				pygame.draw.rect(self.screen, self.hover_color, row_rect, border_radius=5)
 			
-			# Format game data
-			game_id = f"#{game['id']}"
-			players = f"{game['white_player']} vs {game['black_player']}"
-			winner = game['winner'].capitalize() if game['winner'] else 'Draw'
-			moves = str(game['total_moves'])
-			duration_sec = game['duration_seconds']
-			duration = f"{duration_sec // 60}:{duration_sec % 60:02d}"
-			
-			# Truncate long player names
-			player_char_limit = max(18, (self.list_panel_width - 360) // 7)
-			if len(players) > player_char_limit:
-				players = players[:player_char_limit - 3] + "..."
-			
-			# Draw game data
+			first_line, second_line, result_color = (
+				self._match_row(game) if self.view == "quantum" else self._game_row(game)
+			)
+			colors = ((224, 228, 235), (206, 212, 223), result_color, (188, 195, 206), (188, 195, 206))
 			data_y = y + 30
-			data = [
-				(game_id, col_game_x, (224, 228, 235)),
-				(players, col_players_x, (206, 212, 223)),
-				(winner, col_winner_x, (229, 205, 144) if game['result_type'] == 'checkmate' else (188, 195, 206)),
-				(moves, col_moves_x, (188, 195, 206)),
-				(duration, col_duration_x, (188, 195, 206)),
-			]
-			
-			for text, x_offset, color in data:
-				text_surface = self.small_font.render(text, True, color)
-				self.screen.blit(text_surface, (self.list_panel_x + x_offset, data_y))
-			
-			# Draw result type (checkmate, stalemate, etc.)
-			if game['result_type']:
-				result_surface = load_font(12).render(game['result_type'], True, (150, 162, 179))
-				self.screen.blit(result_surface, (self.list_panel_x + col_winner_x, data_y + 20))
+			for column, x_offset in enumerate(columns):
+				# Players is the only column with long text; both of its lines are clipped to it.
+				room = columns[2] - columns[1] - 12 if column == 1 else self.list_panel_width
+				for text, line_y, font, color in (
+					(first_line[column], data_y, self.small_font, colors[column]),
+					(second_line.get(column), data_y + 20,
+					 self.small_font if column == 1 else self.tiny_font,
+					 colors[column] if column == 1 else (150, 162, 179)),
+				):
+					if not text:
+						continue
+					text = QuantumGameScreen._clip_text_to_width(text, font, room)
+					self.screen.blit(font.render(text, True, color), (self.list_panel_x + x_offset, line_y))
 		
 		# Clear clipping
 		self.screen.set_clip(None)
@@ -1054,7 +1135,8 @@ class PastRecordsScreen:
 			pygame.draw.rect(self.screen, (118, 132, 151), scroll_rect, border_radius=5)
 		
 		# Draw game count
-		count_text = f"Showing {min(len(self.games), self.visible_rows)} of {len(self.games)} games"
+		noun = "matches" if self.view == "quantum" else "games"
+		count_text = f"Showing {min(len(self.games), self.visible_rows)} of {len(self.games)} {noun}"
 		count_surface = self.small_font.render(count_text, True, UI_TEXT_MUTED)
 		self.screen.blit(count_surface, (self.list_panel_x + 10, self.screen_height - 60))
 	
@@ -1391,7 +1473,7 @@ class GameReplayScreen:
 			move_num = i + 1
 			color_text = "White" if move['color'] == 'white' else "Black"
 			notation = move['notation']
-			check_mark = " ✓" if move['is_checkmate'] else (" +" if move['is_check'] else "")
+			check_mark = " #" if move['is_checkmate'] else (" +" if move['is_check'] else "")
 			
 			# Draw move
 			move_text = f"{move_num}. {color_text}: {notation}{check_mark}"
@@ -1486,6 +1568,8 @@ class GameReplayScreen:
 
 class QuantumGameScreen:
 	"""Main gameplay screen driven by the quantum rules engine."""
+
+	REPLAY_HINT = "Replay paused  •  Left/Right Step  •  P Resume"
 
 	def __init__(
 		self,
@@ -2535,7 +2619,7 @@ class QuantumGameScreen:
 		)
 		if self.analysis_paused:
 			hint_message = self._clip_text_to_width(
-				"Replay paused  •  Left/Right Step  •  P Resume",
+				self.REPLAY_HINT,
 				self.tiny_font,
 				panel_rect.width - 28,
 			)
@@ -2843,8 +2927,7 @@ class QuantumGameScreen:
 		mode_total_width = sum(button.rect.width for button in self.mode_buttons.values()) + 16 * 2
 		mode_start_x = self.board_offset_x + (self.board_size - mode_total_width) // 2
 		x = mode_start_x
-		for mode in ("regular", "split", "merge"):
-			button = self.mode_buttons[mode]
+		for button in self.mode_buttons.values():
 			button.rect.x = x
 			button.rect.y = mode_y
 			x += button.rect.width + 16
@@ -2857,6 +2940,175 @@ class QuantumGameScreen:
 			button.rect.y = mode_y
 		self.undo_button.rect.x = right_edge - action_width
 		self.end_match_button.rect.x = self.undo_button.rect.x - 8 - action_width
+
+
+class QuantumReplayScreen(QuantumGameScreen):
+	"""Step through a stored quantum match with the drawing and analysis stepping of the match screen.
+
+	It does not call the parent's __init__: a replay has no runner, bot or thread, and writes nothing.
+	Stored positions are shown as they are, without any rule check.
+	"""
+
+	REPLAY_HINT = "Left/Right Step  •  Esc Back"
+
+	def __init__(self, screen: pygame.Surface, match_id: int, settings: Optional[AppSettings] = None):
+		from backend.quantum import QuantumChessEngine
+
+		self.screen = screen
+		self.settings = settings or AppSettings()
+		self.match_id = match_id
+		self.engine = QuantumChessEngine()
+		self.runner = None
+		self.bot_search = None
+		self.bot_failed = False
+		self._last_draw = None
+
+		self.assets = get_asset_loader()
+		self.assets.load_board(self.settings.board_name)
+		self.assets.load_pieces(self.settings.piece_set)
+		self.title_font = load_font(26)
+		self.font = load_font(20)
+		self.small_font = load_font(16)
+		self.tiny_font = load_font(12)
+
+		self.mode = "replay"
+		self._clear_selection()
+		self.mode_buttons = {
+			name: Button(0, 0, 130, 44, name.capitalize(), self.small_font) for name in ("back", "prev", "next")
+		}
+		# resize() also places these two; a replay neither draws nor reads them.
+		self.undo_button = Button(0, 0, 170, 44, "", self.small_font)
+		self.end_match_button = Button(0, 0, 170, 44, "", self.small_font)
+
+		self._load(match_id)
+		self.analysis_paused = True
+		self.analysis_cursor = 0
+		self._set_board_from_snapshot(self.analysis_snapshots[0])
+		self._describe_ply()
+		self.resize(screen)
+
+	def _load(self, match_id: int) -> None:
+		"""Read the match; `analysis_snapshots` gets one stored position per ply, ply 0 first."""
+		self.match: Optional[dict] = None
+		self.rows: dict = {}
+		self.load_error: Optional[str] = None
+		try:
+			db = get_database()
+			found = db.get_recent_quantum_matches(limit=1, match_id=match_id)
+			if found:
+				for row in db.get_quantum_match_actions(match_id):
+					if row["ply_number"] in self.rows:
+						row["board_state_json"] = None  # two rows for one ply: show neither as the right one
+					self.rows[row["ply_number"]] = row
+				plies = range(1, max([found[0]["total_plies"], *self.rows]) + 1)
+				self.match = found[0]
+			else:
+				self.load_error = f"Match #{match_id} is no longer stored."
+		except (sqlite3.Error, TypeError) as error:  # TypeError: a ply count or number that is no integer
+			traceback.print_exception(error)
+			self.load_error = f"Match #{match_id} cannot be read: the stored data is damaged."
+
+		if self.match is None:
+			self.analysis_snapshots = [{}]  # an empty board
+			self.names = {color: color.value.capitalize() for color in Color}
+			self.subtitle = "Stored match replay"
+			return
+		# Only the positions after each ply are stored; a ply without a row reads as None.
+		self.analysis_snapshots = [serialize_quantum_board(QuantumBoard())]
+		self.analysis_snapshots += [self.rows.get(ply, {}).get("board_state_json") for ply in plies]
+		self.names = {color: self.match[f"{color.value}_name"] or "Unknown player" for color in Color}
+		self.subtitle = "  •  ".join(
+			f"{color.value.capitalize()}: {PastRecordsScreen._agent_label(self.match, color.value)}"
+			for color in Color
+		)
+
+	def _set_board_from_snapshot(self, snapshot) -> None:
+		"""Show a stored position; one that cannot be read leaves the board empty."""
+		try:
+			super()._set_board_from_snapshot(snapshot)
+			# Damaged JSON of the right type can still load as nothing on the board or as impossible numbers.
+			chances = [chance for piece in self.engine.board.pieces.values() for chance in piece.branches.values()]
+			self.position_readable = bool(chances) and all(0 <= chance <= 1.001 for chance in chances)
+		except (AttributeError, LookupError, OverflowError, TypeError, ValueError):
+			self.position_readable = False
+		if not self.position_readable:
+			super()._set_board_from_snapshot({})
+
+	def _describe_ply(self) -> None:
+		"""Set the status line, events and buttons for the ply at `analysis_cursor`."""
+		ply, last = self.analysis_cursor, len(self.analysis_snapshots) - 1
+		self.mode_buttons["prev"].disabled = ply == 0
+		self.mode_buttons["next"].disabled = ply == last
+		self.event_lines = []
+		if self.load_error:
+			self.status_message, self.status_color = self.load_error, (255, 135, 135)
+			return
+
+		parts = [f"Ply {ply}/{last}"]
+		if ply == last:
+			parts.append(": ".join(filter(None, PastRecordsScreen._match_outcome(self.match))))
+		row = self.rows.get(ply) if ply else None
+		problem = None
+		if ply == 0:
+			parts.append("starting position")
+		elif row is None:
+			problem = "this ply is not stored"
+		else:
+			parts.append(f"{str(row['color']).capitalize()}: {row['notation']}")
+			events = row["events_json"]
+			events_readable = isinstance(events, list) and all(isinstance(event, str) for event in events)
+			self.event_lines = events[-5:] if events_readable else []
+			if not self.position_readable:
+				problem = "stored position is unreadable"
+			elif not events_readable or row["source_squares"] is None or row["target_squares"] is None:
+				problem = "some stored details are damaged"
+
+		self.status_message = " • ".join(parts + ([problem] if problem else []))
+		self.status_color = (255, 135, 135) if problem else UI_TEXT_PRIMARY
+
+	def _step_analysis_cursor(self, delta: int) -> None:
+		super()._step_analysis_cursor(delta)
+		self._describe_ply()
+
+	def _player_label(self, color: Color) -> str:
+		return f"{self.names[color]} ({color.value.capitalize()})"
+
+	def _hint_source_squares(self) -> set[Position]:
+		return set()  # nothing in a replay can be moved
+
+	def _winner_popup_message(self) -> Optional[str]:
+		return None  # the result is in the status line; a dialog would hide the board
+
+	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
+		mouse_pos = pygame.mouse.get_pos()
+		for button in self.mode_buttons.values():
+			button.update(mouse_pos)
+		for event in events:
+			if event.type == pygame.KEYDOWN:
+				if event.key == pygame.K_ESCAPE:
+					return "past_records"
+				if event.key == pygame.K_LEFT:
+					self._step_analysis_cursor(-1)
+				elif event.key == pygame.K_RIGHT:
+					self._step_analysis_cursor(1)
+			elif self.mode_buttons["back"].is_clicked(event):
+				return "past_records"
+			elif self.mode_buttons["prev"].is_clicked(event):
+				self._step_analysis_cursor(-1)
+			elif self.mode_buttons["next"].is_clicked(event):
+				self._step_analysis_cursor(1)
+		return None
+
+	def _draw_header(self) -> None:
+		title = self.title_font.render("QUANTUM CHESS", True, UI_TEXT_PRIMARY)
+		self.screen.blit(title, title.get_rect(centerx=self.screen_width // 2, top=self.title_y))
+		text = self._clip_text_to_width(self.subtitle, self.small_font, self.screen_width - 16)
+		subtitle = self.small_font.render(text, True, UI_TEXT_MUTED)
+		self.screen.blit(subtitle, subtitle.get_rect(centerx=self.screen_width // 2, top=self.subtitle_y))
+
+	def _draw_mode_buttons(self) -> None:
+		for button in self.mode_buttons.values():
+			button.draw(self.screen)
 
 
 def run_pygame_app() -> None:
@@ -3025,11 +3277,11 @@ def run_pygame_app() -> None:
 				if action == 'menu':
 					current_screen = 'menu'
 					past_records_screen = None
-				elif action and action.startswith('replay:'):
-					# Extract game ID from action
-					game_id = int(action.split(':')[1])
+				elif action and action.startswith(('replay:', 'qreplay:')):
+					kind, record_id = action.split(':')
 					current_screen = 'replay'
-					replay_screen = GameReplayScreen(screen, game_id, app_settings)
+					replay_class = QuantumReplayScreen if kind == 'qreplay' else GameReplayScreen
+					replay_screen = replay_class(screen, int(record_id), app_settings)
 				
 				if past_records_screen:  # Only draw if screen still exists
 					past_records_screen.draw()
@@ -3039,8 +3291,10 @@ def run_pygame_app() -> None:
 				action = replay_screen.handle_events(events)
 				if action == 'past_records':
 					current_screen = 'past_records'
+					# Reload to refresh data, on the list the replay was opened from.
+					view = "quantum" if isinstance(replay_screen, QuantumReplayScreen) else "classical"
+					past_records_screen = PastRecordsScreen(screen, view=view)
 					replay_screen = None
-					past_records_screen = PastRecordsScreen(screen)  # Reload to refresh data
 				
 				if replay_screen:  # Only draw if screen still exists
 					replay_screen.draw()
