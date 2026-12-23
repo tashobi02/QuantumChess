@@ -18,7 +18,7 @@ Unlike traditional chess—which is fully deterministic—this project introduce
 
 ## 🚀 Quick Start
 
-On Linux or macOS, with Python 3.10 or newer and Git installed:
+On Linux or macOS, with Git and Python 3.10, 3.11, 3.12 or 3.13 installed (`python3 --version` shows yours):
 
 ```bash
 git clone https://github.com/tashobi02/QuantumChess.git
@@ -145,7 +145,7 @@ Follow the steps below to set up **Quantum Chess** locally.
 
 ### Prerequisites
 
-* Python **3.10 or newer**
+* Python **3.10, 3.11, 3.12 or 3.13**. Python 3.14 does not work yet, because `pygame` has no package for it.
 * Git
 * Internet connection (for installing dependencies)
 * The **Cairo** library, which `cairosvg` needs. Linux desktops usually have it; on macOS run `brew install cairo`; on Windows `libcairo-2.dll` must be on your `PATH` (the GTK 3 runtime for Windows includes it).
@@ -354,6 +354,8 @@ Open **Past Records**, select a match with the mouse or `↑` / `↓`, and press
 | --- | --- |
 | `no library called "cairo-2" was found` when a match starts | Install the Cairo library: `sudo apt install libcairo2` (Debian/Ubuntu) or `brew install cairo` (macOS). For Windows, see [Prerequisites](#prerequisites). |
 | `No module named 'pygame'` | Activate the virtual environment (step 2), then run `pip install -r requirements.txt` again. |
+| `pip` fails to build `pygame`, or `font module not available` | Your Python is too new. Install Python 3.13, delete the `venv` folder, and create it again with `python3.13 -m venv venv` (Windows: `py -3.13 -m venv venv`). Then continue with step 2, second command. |
+| `mixer module not available` | Sound needs the GLib library: `sudo apt install libglib2.0-0` (Debian/Ubuntu). |
 | `python3 -m venv` fails on Debian or Ubuntu | Run `sudo apt install python3-venv` and try again. |
 | PowerShell refuses to run `Activate.ps1` | Run `Set-ExecutionPolicy -Scope Process Bypass` in that window, or use the Command Prompt steps. |
 | Pieces appear as plain circles | The piece images could not be loaded. Read the message in the terminal, or choose another piece set in Settings; `cburnett` works. |
