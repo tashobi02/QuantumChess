@@ -10,12 +10,15 @@ from typing import Optional
 
 from backend.ai.actions import apply_action, enumerate_legal_actions
 from backend.ai.evaluation import (
+    center_control_score,
     expected_capture_value,
+    expected_material,
     live_branch_count,
     opponent_color,
     score_position,
 )
 from backend.ai.models import ActionKind, AgentIdentity, BotAction, BotDecision, Color, Controller
+from backend.ai.outcomes import exact_action_outcomes
 from backend.ai.simple_minimax import SplitMindBotController
 from backend.quantum import QuantumChessEngine, RandomBernoulliSampler
 from backend.state import PieceType
@@ -154,7 +157,13 @@ class HeuristicBotController:
 
 @dataclass
 class HeuristicV2BotController:
-    """Heuristic bot with strict 2-ply maximin search."""
+    """Two-ply quantum search bot with timed and unlimited modes.
+
+    With a move-time deadline, scores root actions by expected static value over
+    exact Bernoulli outcomes, keeps up to ``max_root_candidates``, and evaluates
+    up to ``max_reply_candidates`` opponent replies per root outcome. Without a
+    deadline, runs the strict full-width 2-ply maximin search over ``score_position``.
+    """
 
     color: Color
     agent_identity: AgentIdentity
@@ -182,33 +191,54 @@ class HeuristicV2BotController:
         if deadline is None and self.max_move_time_ms is not None and self.max_move_time_ms > 0:
             deadline = start + (self.max_move_time_ms / 1000.0)
 
-        ordered_actions = sorted(
-            legal_actions,
-            key=lambda action: (
-                self._root_priority(engine, action),
-                action.short_label(),
-            ),
-            reverse=True,
-        )
+        with engine.board.occupancy_index():
+            ordered_actions = sorted(
+                legal_actions,
+                key=lambda action: (
+                    self._root_priority(engine, action),
+                    action.short_label(),
+                ),
+                reverse=True,
+            )
 
         opponent = opponent_color(self.color)
+        if deadline is None:
+            return self._choose_action_unlimited(
+                engine,
+                legal_actions,
+                ordered_actions,
+                opponent,
+                start,
+            )
+        return self._choose_action_timed(
+            engine,
+            legal_actions,
+            ordered_actions,
+            opponent,
+            start,
+            deadline,
+        )
+
+    def _choose_action_unlimited(
+        self,
+        engine: QuantumChessEngine,
+        legal_actions: list[BotAction],
+        ordered_actions: list[BotAction],
+        opponent: Color,
+        start: float,
+    ) -> BotDecision:
         best_action = ordered_actions[0]
         best_score = float("-inf")
         root_evaluated = 0
         total_replies_evaluated = 0
         incomplete_reply_sets = 0
-        deadline_hit = False
 
         for action in ordered_actions:
-            if deadline is not None and time.perf_counter() >= deadline and root_evaluated > 0:
-                deadline_hit = True
-                break
-
             candidate_score, replies_evaluated, fully_evaluated = self._two_ply_score(
                 engine,
                 action,
                 opponent,
-                deadline,
+                None,
             )
             root_evaluated += 1
             total_replies_evaluated += replies_evaluated
@@ -220,22 +250,6 @@ class HeuristicV2BotController:
                 best_action = action
             elif abs(candidate_score - best_score) <= 1e-9 and action.short_label() < best_action.short_label():
                 best_action = action
-
-        if root_evaluated == 0:
-            chosen_action = ordered_actions[0]
-            self._last_action = chosen_action
-            return BotDecision(
-                action=chosen_action,
-                chosen_score=None,
-                candidate_count=len(legal_actions),
-                decision_time_ms=(time.perf_counter() - start) * 1000.0,
-                diagnostics={
-                    "timeout_fallback": True,
-                    "depth": 2,
-                    "search_mode": "maximin_2ply",
-                    "opponent": opponent.value,
-                },
-            )
 
         self._last_action = best_action
         return BotDecision(
@@ -250,10 +264,220 @@ class HeuristicV2BotController:
                 "root_considered": len(ordered_actions),
                 "replies_evaluated": total_replies_evaluated,
                 "incomplete_reply_sets": incomplete_reply_sets,
+                "deadline_hit": False,
+                "opponent": opponent.value,
+            },
+        )
+
+    def _choose_action_timed(
+        self,
+        engine: QuantumChessEngine,
+        legal_actions: list[BotAction],
+        ordered_actions: list[BotAction],
+        opponent: Color,
+        start: float,
+        deadline: float,
+    ) -> BotDecision:
+        # Leave a small buffer so the last reply or enumeration check finishes near the limit.
+        remaining = deadline - start
+        reserve = min(0.010, remaining * 0.05) if remaining > 0.0 else 0.0
+        search_deadline = deadline - reserve
+
+        static_scored: list[tuple[float, BotAction, list[tuple[float, QuantumChessEngine]]]] = []
+        deadline_hit = False
+
+        for action in ordered_actions:
+            if time.perf_counter() >= search_deadline:
+                deadline_hit = True
+                break
+            outcomes = exact_action_outcomes(
+                engine,
+                action,
+                deadline_at_monotonic=search_deadline,
+            )
+            if outcomes is None:
+                deadline_hit = True
+                break
+            if not outcomes:
+                continue
+            expected_static = sum(
+                probability * self._fast_static_score(outcome_engine, opponent)
+                for probability, outcome_engine in outcomes
+            )
+            static_scored.append((expected_static, action, outcomes))
+
+        if not static_scored:
+            chosen_action = ordered_actions[0]
+            self._last_action = chosen_action
+            return BotDecision(
+                action=chosen_action,
+                chosen_score=None,
+                candidate_count=len(legal_actions),
+                decision_time_ms=(time.perf_counter() - start) * 1000.0,
+                diagnostics={
+                    "timeout_fallback": True,
+                    "depth": 2,
+                    "search_mode": "maximin_2ply",
+                    "root_scored": 0,
+                    "root_considered": 0,
+                    "replies_evaluated": 0,
+                    "incomplete_reply_sets": 0,
+                    "deadline_hit": True,
+                    "opponent": opponent.value,
+                },
+            )
+
+        static_scored.sort(
+            key=lambda item: (
+                -round(item[0], 9),
+                -self._anti_repetition_adjustment(item[1]),
+                item[1].short_label(),
+            )
+        )
+        root_limit = max(1, self.max_root_candidates)
+        reply_limit = max(1, self.max_reply_candidates)
+        candidates = static_scored[:root_limit]
+
+        best_action = candidates[0][1]
+        best_score = float("-inf")
+        root_scored = 0
+        total_replies_evaluated = 0
+        incomplete_reply_sets = 0
+
+        for _, action, root_outcomes in candidates:
+            if time.perf_counter() >= search_deadline:
+                deadline_hit = True
+                break
+
+            candidate_score, replies_evaluated, fully_evaluated = self._two_ply_expected_score(
+                root_outcomes,
+                opponent,
+                reply_limit,
+                search_deadline,
+            )
+            total_replies_evaluated += replies_evaluated
+            if not fully_evaluated:
+                incomplete_reply_sets += 1
+                deadline_hit = True
+                break
+
+            candidate_score += self._anti_repetition_adjustment(action)
+            root_scored += 1
+            if candidate_score > best_score:
+                best_score = candidate_score
+                best_action = action
+            elif (
+                abs(candidate_score - best_score) <= 1e-9
+                and action.short_label() < best_action.short_label()
+            ):
+                best_action = action
+
+        if root_scored == 0:
+            best_action = candidates[0][1]
+            chosen_score: Optional[float] = None
+        else:
+            chosen_score = best_score
+
+        self._last_action = best_action
+        return BotDecision(
+            action=best_action,
+            chosen_score=chosen_score,
+            candidate_count=len(legal_actions),
+            decision_time_ms=(time.perf_counter() - start) * 1000.0,
+            diagnostics={
+                "depth": 2,
+                "search_mode": "maximin_2ply",
+                "root_scored": root_scored,
+                "root_considered": len(candidates),
+                "replies_evaluated": total_replies_evaluated,
+                "incomplete_reply_sets": incomplete_reply_sets,
                 "deadline_hit": deadline_hit,
                 "opponent": opponent.value,
             },
         )
+
+    def _fast_static_score(self, engine: QuantumChessEngine, opponent: Color) -> float:
+        board = engine.board
+        if board.winner == self.color:
+            return 100000.0
+        if board.winner == opponent:
+            return -100000.0
+        material_delta = expected_material(board, self.color) - expected_material(board, opponent)
+        center_delta = center_control_score(board, self.color) - center_control_score(board, opponent)
+        return (10.0 * material_delta) + (1.8 * center_delta)
+
+    def _two_ply_expected_score(
+        self,
+        root_outcomes: list[tuple[float, QuantumChessEngine]],
+        opponent: Color,
+        reply_limit: int,
+        search_deadline: float,
+    ) -> tuple[float, int, bool]:
+        expected_score = 0.0
+        replies_evaluated = 0
+
+        for outcome_prob, root_engine in root_outcomes:
+            if time.perf_counter() >= search_deadline:
+                return (0.0, replies_evaluated, False)
+
+            if root_engine.board.winner is not None:
+                expected_score += outcome_prob * self._fast_static_score(root_engine, opponent)
+                continue
+
+            reply_actions = enumerate_legal_actions(
+                root_engine,
+                color=opponent,
+                deadline_at_monotonic=search_deadline,
+            )
+            if time.perf_counter() >= search_deadline:
+                return (0.0, replies_evaluated, False)
+
+            if not reply_actions:
+                expected_score += outcome_prob * self._fast_static_score(root_engine, opponent)
+                continue
+
+            with root_engine.board.occupancy_index():
+                reply_actions.sort(
+                    key=lambda reply: (
+                        self._reply_priority(root_engine, reply, opponent),
+                        reply.short_label(),
+                    ),
+                    reverse=True,
+                )
+
+            worst_reply_score = float("inf")
+            successful_replies = 0
+
+            for reply in reply_actions[:reply_limit]:
+                if time.perf_counter() >= search_deadline:
+                    return (0.0, replies_evaluated, False)
+
+                reply_outcomes = exact_action_outcomes(
+                    root_engine,
+                    reply,
+                    deadline_at_monotonic=search_deadline,
+                )
+                if reply_outcomes is None:
+                    return (0.0, replies_evaluated, False)
+                if not reply_outcomes:
+                    continue
+
+                reply_score = sum(
+                    reply_prob * self._fast_static_score(reply_engine, opponent)
+                    for reply_prob, reply_engine in reply_outcomes
+                )
+                if reply_score < worst_reply_score:
+                    worst_reply_score = reply_score
+                replies_evaluated += 1
+                successful_replies += 1
+
+            if successful_replies == 0:
+                outcome_score = self._fast_static_score(root_engine, opponent)
+            else:
+                outcome_score = worst_reply_score
+            expected_score += outcome_prob * outcome_score
+
+        return (expected_score, replies_evaluated, True)
 
     def _two_ply_score(
         self,
@@ -1044,7 +1268,7 @@ CONTROLLER_CATALOG: dict[str, ControllerDefinition] = {
         label="Heuristic Bot v2",
         kind="bot",
         strategy_name="heuristic_v2",
-        version="v2",
+        version="v3",
     ),
     "simple_minimax_v1": ControllerDefinition(
         key="simple_minimax_v1",

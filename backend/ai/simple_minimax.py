@@ -10,6 +10,7 @@ from typing import Optional
 from backend.ai.actions import apply_action, enumerate_legal_actions
 from backend.ai.evaluation import PIECE_VALUES, king_threat_from_actions, opponent_color
 from backend.ai.models import ActionKind, AgentIdentity, BotAction, BotDecision, Color
+from backend.ai.outcomes import _BranchNeeded, _PrefixOutcomeSampler, exact_action_outcomes
 from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
 from backend.quantum.geometry import squares_between
@@ -82,29 +83,6 @@ _INNER_RING_CENTER = {
     "c5", "f5",
     "c6", "d6", "e6", "f6",
 }
-
-
-class _BranchNeeded(RuntimeError):
-    """Raised by the sampler to request branching on one Bernoulli outcome."""
-
-    def __init__(self, probability: float) -> None:
-        super().__init__("Bernoulli branch required")
-        self.probability = max(0.0, min(1.0, probability))
-
-
-class _PrefixOutcomeSampler:
-    """Replays one Bernoulli decision prefix, then asks the caller to branch."""
-
-    def __init__(self, prefix: tuple[bool, ...]) -> None:
-        self._prefix = prefix
-        self._index = 0
-
-    def bernoulli(self, probability: float) -> bool:
-        if self._index < len(self._prefix):
-            value = self._prefix[self._index]
-            self._index += 1
-            return value
-        raise _BranchNeeded(probability)
 
 
 class _GreedySampler:
@@ -1419,35 +1397,9 @@ class SplitMindBotController:
 
         else:
             # Quantum path: exhaustively explore all Bernoulli decision branches.
-            pending: list[tuple[tuple[bool, ...], float]] = [((), 1.0)]
-            outcomes = []
-
-            while pending:
-                decision_prefix, prefix_probability = pending.pop()
-                if prefix_probability <= _PROB_EPS:
-                    continue
-
-                probe_engine = engine.clone_for_simulation(
-                    _PrefixOutcomeSampler(decision_prefix)
-                )
-
-                try:
-                    outcome = apply_action(probe_engine, action)
-                except _BranchNeeded as branch:
-                    present_probability = branch.probability
-                    absent_probability = 1.0 - present_probability
-                    if present_probability > _PROB_EPS:
-                        pending.append((decision_prefix + (True,), prefix_probability * present_probability))
-                    if absent_probability > _PROB_EPS:
-                        pending.append((decision_prefix + (False,), prefix_probability * absent_probability))
-                    continue
-
-                if not outcome.success:
-                    continue
-
+            outcomes = exact_action_outcomes(engine, action, prob_eps=_PROB_EPS) or []
+            for _, probe_engine in outcomes:
                 enforce_branch_limits(probe_engine)
-                outcomes.append((prefix_probability, probe_engine))
-
             outcomes = self._prune_and_normalize_outcomes(outcomes)
 
         if _SIMULATION_DEBUG:

@@ -5,12 +5,14 @@ import io
 import os
 import sys
 import time
+import unittest.mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from backend.ai import (
+	CONTROLLER_CATALOG,
 	MatchConfig,
 	SimulationRunner,
 	automated_controller_keys,
@@ -323,6 +325,234 @@ def test_heuristic_v2_matches_strict_maximin() -> None:
 	assert decision.chosen_score is not None
 	assert abs(decision.chosen_score - expected_score) <= 1e-6
 	assert decision.diagnostics.get("search_mode") == "maximin_2ply"
+
+
+def test_heuristic_v2_takes_free_king_at_250ms() -> None:
+	classical_board = _empty_board()
+	_add_piece(classical_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+	_add_piece(classical_board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr")
+	_add_piece(classical_board, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq")
+	_add_piece(classical_board, PieceType.KNIGHT, Color.WHITE, "b1", piece_id="wn")
+	_add_piece(classical_board, PieceType.PAWN, Color.WHITE, "e2", piece_id="wpe")
+	_add_piece(classical_board, PieceType.KING, Color.BLACK, "a8", piece_id="bk")
+	_add_piece(classical_board, PieceType.QUEEN, Color.BLACK, "d4", piece_id="bq")
+
+	classical_engine = QuantumChessEngine(classical_board)
+	classical_actions = enumerate_legal_actions(classical_engine)
+	classical_bot = build_controller("heuristic_v2", Color.WHITE, seed=7, move_time_limit_ms=250)
+	classical_decision = classical_bot.choose_action(classical_engine, classical_actions)
+	assert classical_decision.action.piece_id == "wr"
+	assert classical_decision.action.target == Position.from_algebraic("a8")
+	assert classical_decision.action.is_capture is True
+
+	quantum_board = _empty_board()
+	_add_piece(quantum_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+	_add_piece(quantum_board, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq")
+	_add_piece(
+		quantum_board,
+		PieceType.ROOK,
+		Color.WHITE,
+		"a1",
+		piece_id="wr",
+		branches={
+			Position.from_algebraic("a1"): 0.25,
+			Position.from_algebraic("h1"): 0.75,
+		},
+	)
+	_add_piece(quantum_board, PieceType.KING, Color.BLACK, "a8", piece_id="bk")
+	_add_piece(quantum_board, PieceType.KNIGHT, Color.BLACK, "d4", piece_id="bn")
+
+	quantum_engine = QuantumChessEngine(quantum_board)
+	quantum_actions = enumerate_legal_actions(quantum_engine)
+	for seed in range(10):
+		bot = build_controller("heuristic_v2", Color.WHITE, seed=seed, move_time_limit_ms=250)
+		decision = bot.choose_action(quantum_engine, quantum_actions)
+		assert decision.action.piece_id == "wr"
+		assert decision.action.source == Position.from_algebraic("a1")
+		assert decision.action.target == Position.from_algebraic("a8")
+		assert decision.action.is_capture is True
+
+
+def test_heuristic_v2_never_reports_partly_searched_move_as_scored() -> None:
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "a1", piece_id="wk")
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "c2", piece_id="wp")
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk")
+	_add_piece(board, PieceType.PAWN, Color.BLACK, "f7", piece_id="bp")
+	engine = QuantumChessEngine(board)
+	actions = enumerate_legal_actions(engine)
+	replies_per_root = len(enumerate_legal_actions(engine, color=Color.BLACK))
+	assert replies_per_root == 9
+
+	original_clone = QuantumChessEngine.clone_for_simulation
+	saw_incomplete_zero = False
+	saw_incomplete_partial = False
+
+	for cutoff in range(0, 30):
+		state = {"clones": 0}
+
+		def fake_perf_counter() -> float:
+			return 10.0 if state["clones"] >= cutoff else 0.0
+
+		def counting_clone(self_engine, sampler):
+			cloned = original_clone(self_engine, sampler)
+			state["clones"] += 1
+			return cloned
+
+		bot = build_controller("heuristic_v2", Color.WHITE, seed=5, move_time_limit_ms=250)
+		with (
+			unittest.mock.patch("time.perf_counter", side_effect=fake_perf_counter),
+			unittest.mock.patch.object(QuantumChessEngine, "clone_for_simulation", counting_clone),
+		):
+			decision = bot.choose_action(engine, actions, deadline_at_monotonic=1.0)
+
+		assert decision.action in actions
+		root_scored = decision.diagnostics.get("root_scored", 0)
+		replies_evaluated = decision.diagnostics.get("replies_evaluated", 0)
+		incomplete = decision.diagnostics.get("incomplete_reply_sets", 0)
+
+		assert root_scored <= replies_evaluated // replies_per_root
+		if root_scored == 0:
+			assert decision.chosen_score is None
+		else:
+			assert decision.chosen_score is not None
+
+		if incomplete > 0 and root_scored == 0:
+			saw_incomplete_zero = True
+		if incomplete > 0 and root_scored >= 1:
+			saw_incomplete_partial = True
+
+	assert saw_incomplete_zero
+	assert saw_incomplete_partial
+
+	# Deadline expiring inside reply enumeration truncates replies and must not count as scored.
+	enum_state = {"clones": 0, "post_static_checks": 0}
+
+	def enum_fake_perf_counter() -> float:
+		if enum_state["clones"] >= len(actions):
+			enum_state["post_static_checks"] += 1
+			if enum_state["post_static_checks"] >= 4:
+				return 10.0
+		return 0.0
+
+	def enum_counting_clone(self_engine, sampler):
+		cloned = original_clone(self_engine, sampler)
+		enum_state["clones"] += 1
+		return cloned
+
+	trunc_bot = build_controller("heuristic_v2", Color.WHITE, seed=5, move_time_limit_ms=250)
+	with (
+		unittest.mock.patch("time.perf_counter", side_effect=enum_fake_perf_counter),
+		unittest.mock.patch.object(QuantumChessEngine, "clone_for_simulation", enum_counting_clone),
+	):
+		trunc_decision = trunc_bot.choose_action(engine, actions, deadline_at_monotonic=1.0)
+
+	assert trunc_decision.action in actions
+	assert trunc_decision.diagnostics.get("root_scored") == 0
+	assert trunc_decision.diagnostics.get("incomplete_reply_sets", 0) >= 1
+	assert trunc_decision.chosen_score is None
+	assert trunc_decision.diagnostics.get("deadline_hit") is True
+
+
+def test_heuristic_v2_returns_legal_move_with_1ms_limit() -> None:
+	start_engine = QuantumChessEngine(seed=3)
+	start_actions = enumerate_legal_actions(start_engine)
+
+	bot = build_controller("heuristic_v2", Color.WHITE, seed=3, move_time_limit_ms=1)
+	decision = bot.choose_action(start_engine, start_actions)
+	assert decision.action in start_actions
+	if decision.diagnostics.get("root_scored", 0) == 0:
+		assert decision.chosen_score is None
+	else:
+		assert decision.chosen_score is not None
+		assert decision.diagnostics.get("replies_evaluated", 0) > 0
+
+	expired_bot = build_controller("heuristic_v2", Color.WHITE, seed=3, move_time_limit_ms=250)
+	expired = expired_bot.choose_action(
+		start_engine,
+		start_actions,
+		deadline_at_monotonic=time.perf_counter(),
+	)
+	assert expired.action in start_actions
+	assert expired.diagnostics.get("timeout_fallback") is True
+	assert expired.diagnostics.get("root_scored") == 0
+	assert expired.chosen_score is None
+
+	midgame = QuantumChessEngine(seed=3)
+	for label in (
+		"regular:e2->e4",
+		"regular:e7->e5",
+		"split:g1->f3|h3",
+		"split:g8->f6|h6",
+		"regular:f1->c4",
+		"split:b8->a6|c6",
+	):
+		step_actions = enumerate_legal_actions(midgame)
+		match = next(action for action in step_actions if action.short_label() == label)
+		assert apply_action(midgame, match).success
+
+	midgame_actions = enumerate_legal_actions(midgame)
+	midgame_bot = build_controller("heuristic_v2", midgame.board.turn, seed=5, move_time_limit_ms=1)
+	midgame_decision = midgame_bot.choose_action(midgame, midgame_actions)
+	assert midgame_decision.action in midgame_actions
+
+
+def test_heuristic_v2_version_outcomes_and_anti_repetition() -> None:
+	from backend.ai import outcomes, simple_minimax
+
+	assert CONTROLLER_CATALOG["heuristic_v2"].version == "v3"
+	assert simple_minimax._BranchNeeded is outcomes._BranchNeeded
+	assert simple_minimax._PrefixOutcomeSampler is outcomes._PrefixOutcomeSampler
+
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
+	_add_piece(board, PieceType.KING, Color.BLACK, "a8", piece_id="bk")
+	_add_piece(
+		board,
+		PieceType.ROOK,
+		Color.WHITE,
+		"a1",
+		piece_id="wr",
+		branches={
+			Position.from_algebraic("a1"): 0.4,
+			Position.from_algebraic("h1"): 0.6,
+		},
+	)
+	engine = QuantumChessEngine(board)
+	capture = next(
+		action
+		for action in enumerate_legal_actions(engine)
+		if action.piece_id == "wr" and action.target == Position.from_algebraic("a8")
+	)
+	branches = outcomes.exact_action_outcomes(engine, capture)
+	assert branches is not None
+	assert len(branches) == 2
+	assert abs(sum(prob for prob, _ in branches) - 1.0) <= 1e-9
+	winning_prob = sum(prob for prob, state in branches if state.board.winner == Color.WHITE)
+	assert abs(winning_prob - 0.4) <= 1e-9
+
+	rep_board = _empty_board()
+	_add_piece(rep_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(rep_board, PieceType.ROOK, Color.WHITE, "b1", piece_id="wr", has_moved=True)
+	_add_piece(rep_board, PieceType.KING, Color.BLACK, "e8", piece_id="bk", has_moved=True)
+	rep_engine = QuantumChessEngine(rep_board)
+	rep_actions = enumerate_legal_actions(rep_engine)
+	rep_bot = build_controller("heuristic_v2", Color.WHITE, seed=7, move_time_limit_ms=250)
+	rep_bot._last_action = next(
+		action
+		for action in rep_actions
+		if action.piece_id == "wr" and action.target == Position.from_algebraic("a1")
+	)
+	# Swap source/target to represent the previous move a1->b1 so b1->a1 is its exact reversal.
+	reversal = rep_bot._last_action
+	rep_bot._last_action = BotAction(
+		action_kind=reversal.action_kind,
+		piece_id="wr",
+		source=Position.from_algebraic("a1"),
+		target=Position.from_algebraic("b1"),
+	)
+	rep_decision = rep_bot.choose_action(rep_engine, rep_actions)
+	assert rep_decision.action != reversal
 
 
 def test_simple_minimax_prefers_promotion() -> None:
@@ -646,6 +876,10 @@ def run_all_tests():
 	test_automated_controller_catalog_exposes_public_bots()
 	test_heuristic_v2_prefers_promotion()
 	test_heuristic_v2_matches_strict_maximin()
+	test_heuristic_v2_takes_free_king_at_250ms()
+	test_heuristic_v2_never_reports_partly_searched_move_as_scored()
+	test_heuristic_v2_returns_legal_move_with_1ms_limit()
+	test_heuristic_v2_version_outcomes_and_anti_repetition()
 	test_simple_minimax_prefers_promotion()
 	test_simple_minimax_considers_all_action_types()
 	test_simple_minimax_uses_expected_value_for_low_probability_capture()
