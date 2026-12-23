@@ -16,6 +16,23 @@ Unlike traditional chess—which is fully deterministic—this project introduce
 
 ---
 
+## 🚀 Quick Start
+
+On Linux or macOS, with Python 3.10 or newer and Git installed:
+
+```bash
+git clone https://github.com/tashobi02/QuantumChess.git
+cd QuantumChess
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+python main.py
+```
+
+For Windows, or if a step fails, follow the [Setup Instructions](#setup-instructions). Then read [How to Play](#how-to-play): split and merge moves are not in normal chess.
+
+---
+
 ## 🎯 Motivation
 
 Real-world systems are rarely deterministic. From network traffic to physical systems, uncertainty is the rule—not the exception.
@@ -131,7 +148,7 @@ Follow the steps below to set up **Quantum Chess** locally.
 * Python **3.10 or newer**
 * Git
 * Internet connection (for installing dependencies)
-* The **Cairo** library, which `cairosvg` needs. Linux desktops usually have it; on macOS run `brew install cairo`; on Windows `libcairo-2.dll` must be on your `PATH`.
+* The **Cairo** library, which `cairosvg` needs. Linux desktops usually have it; on macOS run `brew install cairo`; on Windows `libcairo-2.dll` must be on your `PATH` (the GTK 3 runtime for Windows includes it).
 
 ### 1. Clone the Repository
 
@@ -201,9 +218,9 @@ pip install -r requirements.txt
 python main.py
 ```
 
-A Pygame window opens. Choose **New Game** and pick who plays each side: a human or one of the two bots.
+A window opens with the main menu. [How to Play](#how-to-play) explains the rest.
 
-In a game, `1` / `2` / `3` select Regular, Split and Merge, `P` reviews earlier moves (`←` / `→`), `U` undoes a move (human vs human), `E` ends the match, `F11` toggles full screen and `Esc` returns to the menu. The full rules are in [QUANTUM_RULES.md](QUANTUM_RULES.md).
+Next time, only activate the virtual environment (step 2, second command) and run `python main.py` again from the project folder.
 
 ---
 
@@ -224,7 +241,7 @@ python main.py --cli simulate --white heuristic_v2 --black heuristic_v2 --games 
 
 ### 7. Look at Stored Results
 
-Matches between bots, people or both are stored in `data/quantum_chess.db`.
+Matches between bots, people or both are stored in `data/quantum_chess.db`. The program creates this file on its first start. It is not in Git, so your matches stay on your computer: copy the file somewhere else if you want a backup.
 
 ```bash
 python main.py --cli botstats
@@ -237,7 +254,7 @@ python -m backend.db_viewer botleaderboard 5
 
 Each bot is listed with its version and time limit (for example `v3/250ms`). A match between two copies of the same bot counts as self-play, not as a win or a loss.
 
-In the window, the Past Records screen lists the stored quantum matches and replays them move by move.
+To replay a stored match move by move, use [Past Records](#replay-old-matches) in the window.
 
 To recalculate the statistics from the stored games and matches, back up `data/quantum_chess.db`, then run:
 
@@ -262,6 +279,102 @@ This setup section is intentionally explicit because:
 * virtual environments avoid version conflicts,
 * Python behaves slightly differently across OSes,
 * and instructors often copy steps verbatim.
+
+---
+
+## How to Play
+
+You win by capturing the enemy king. There is no check or checkmate, so watch your king yourself. The full rules are in [QUANTUM_RULES.md](QUANTUM_RULES.md).
+
+### Start a Match
+
+1. Choose **New Game**.
+2. Click the **White** and **Black** buttons to pick who plays each side: Human, Heuristic Bot v2 or SplitMind. Two humans share one screen; two bots play on their own.
+3. Change the other options if you like:
+	* **Seed Mode:** Auto picks a random seed. Manual lets you type one, to repeat the same random numbers.
+	* **Bot Delay:** the pause before a bot moves, so you can follow the game.
+	* **Move Limit:** how long a bot may think about one move. More time usually means a stronger move.
+4. Click **Start Match**.
+
+### Make a Move
+
+Choose a move type with its button or key. The board outlines the pieces that can make that move, and the line at the bottom of the window tells you what to click next.
+
+| Move | Key | What to click | Result |
+| --- | --- | --- | --- |
+| **Regular** | `1` | The piece, then a highlighted square | A normal chess move or capture |
+| **Split** | `2` | The piece, then two different empty squares | The piece is on both squares, each with half the probability |
+| **Merge** | `3` | Two squares holding the same piece, then an empty square both can reach | The two parts become one and their probabilities add up |
+
+A percentage on a piece is the chance that it is really on that square. No percentage means 100%.
+
+**Try it:** as White, press `2`, click the knight on g1, then f3 and h3. The knight is now 50% on f3 and 50% on h3. On your next turn, press `3`, click f3, then h3, then g1 (or another highlighted square) to bring it back together.
+
+Good to know:
+
+* A split needs a piece with at least 25% on that square (50% for a king), and it cannot capture.
+* To castle, choose Regular, click the king, then the square two steps towards the rook.
+* A pawn that reaches the last row becomes a queen automatically.
+
+### Captures
+
+Capturing is the only time the game checks where pieces really are:
+
+1. Your piece is checked first. If it is not on its square, the capture fails.
+2. Then any pieces in the way are checked. If one is really there, the capture fails.
+3. Last, the target is checked. If it is there, you capture it. If not, your piece moves to the empty square (a pawn stays where it was).
+
+Your turn ends in every case. A 50% knight that attacks a 50% bishop therefore captures it 25% of the time.
+
+### Keys
+
+| Key | Action |
+| --- | --- |
+| `1` / `2` / `3` | Regular, Split, Merge |
+| `U` or `Z` | Undo the last move (human vs human only) |
+| `P` | Pause to review the match; `←` / `→` step through the moves, `P` continues |
+| `E` | End the match now; it is stored without a winner |
+| `N` or `Enter` | New game, once the match is over |
+| `Esc` | Back to the menu; an unfinished match is stored without a winner |
+| `F11` | Full screen on or off |
+
+### Replay Old Matches
+
+Open **Past Records**, select a match with the mouse or `↑` / `↓`, and press `Enter` or **View Replay**. Step through it with `←` / `→`; `Esc` goes back. `Tab` switches between quantum matches and older classical games.
+
+### Settings
+
+**Settings** changes the board theme, the piece set and the sound. Your choices are saved in `data/settings.json`.
+
+---
+
+## Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| `no library called "cairo-2" was found` when a match starts | Install the Cairo library: `sudo apt install libcairo2` (Debian/Ubuntu) or `brew install cairo` (macOS). For Windows, see [Prerequisites](#prerequisites). |
+| `No module named 'pygame'` | Activate the virtual environment (step 2), then run `pip install -r requirements.txt` again. |
+| `python3 -m venv` fails on Debian or Ubuntu | Run `sudo apt install python3-venv` and try again. |
+| PowerShell refuses to run `Activate.ps1` | Run `Set-ExecutionPolicy -Scope Process Bypass` in that window, or use the Command Prompt steps. |
+| Pieces appear as plain circles | The piece images could not be loaded. Read the message in the terminal, or choose another piece set in Settings; `cburnett` works. |
+| A bot takes very long on the command line | Do not use `--move-time-limit-ms 0`; leave the option out to get 250 ms per move. |
+
+---
+
+## Project Structure
+
+| Path | Contents |
+| --- | --- |
+| `main.py` | Starts the window, or the command line with `--cli` |
+| `backend/quantum/` | Quantum rules engine |
+| `backend/ai/` | Bots and match runner |
+| `backend/database.py`, `backend/db_viewer.py` | Stored matches and the viewer for them |
+| `frontend/` | Pygame screens and command line |
+| `assets/` | Board, piece and sound files |
+| `tests/` | Tests, described in [tests/README.md](tests/README.md) |
+| `QUANTUM_RULES.md` | The full rules |
+
+---
 
 ## 📜 License
 
