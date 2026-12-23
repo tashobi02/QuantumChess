@@ -1476,7 +1476,7 @@ CONTROLLER_CATALOG: dict[str, ControllerDefinition] = {
         label="SplitMind",
         kind="bot",
         strategy_name="simple_minimax_v1",
-        version="v1",
+        version="v2",
     ),
     "mcts_v1": ControllerDefinition(
         key="mcts_v1",
