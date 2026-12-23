@@ -220,11 +220,11 @@ class Button:
 		else:
 			self.hovered = False
 	
-	def is_clicked(self, mouse_pos: tuple[int, int], mouse_pressed: tuple[bool, bool, bool]) -> bool:
-		"""Check if button was clicked."""
-		if self.disabled:
+	def is_clicked(self, event: pygame.event.Event) -> bool:
+		"""Check if this event is a left press on the button."""
+		if self.disabled or event.type != pygame.MOUSEBUTTONDOWN or event.button != 1:
 			return False
-		return self.rect.collidepoint(mouse_pos) and mouse_pressed[0]
+		return self.rect.collidepoint(event.pos)
 
 
 class PromotionDialog:
@@ -374,11 +374,9 @@ class VictoryScreen:
 			self.new_game_button.update(mouse_pos)
 			self.menu_button.update(mouse_pos)
 		elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-			mouse_pos = event.pos
-			mouse_pressed = pygame.mouse.get_pressed()
-			if self.new_game_button.is_clicked(mouse_pos, mouse_pressed):
+			if self.new_game_button.is_clicked(event):
 				return 'new_game'
-			elif self.menu_button.is_clicked(mouse_pos, mouse_pressed):
+			elif self.menu_button.is_clicked(event):
 				return 'menu'
 		
 		return None
@@ -504,12 +502,14 @@ class MainMenu:
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
 		"""Handle menu events and return action if button clicked."""
 		mouse_pos = pygame.mouse.get_pos()
-		mouse_pressed = pygame.mouse.get_pressed()
 		
-		for button_name, button in self.buttons.items():
+		for button in self.buttons.values():
 			button.update(mouse_pos)
-			if button.is_clicked(mouse_pos, mouse_pressed):
-				return button_name
+		
+		for event in events:
+			for button_name, button in self.buttons.items():
+				if button.is_clicked(event):
+					return button_name
 		
 		return None
 
@@ -611,7 +611,6 @@ class SettingsScreen:
 
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
 		mouse_pos = pygame.mouse.get_pos()
-		mouse_pressed = pygame.mouse.get_pressed()
 
 		for button in [
 			self.back_button,
@@ -628,21 +627,21 @@ class SettingsScreen:
 				return "menu"
 
 			if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-				if self.back_button.is_clicked(mouse_pos, mouse_pressed):
+				if self.back_button.is_clicked(event):
 					return "menu"
-				if self.sound_button.is_clicked(mouse_pos, mouse_pressed):
+				if self.sound_button.is_clicked(event):
 					self.settings.sound_enabled = not self.settings.sound_enabled
 					self._refresh_labels()
-				elif self.board_prev_button.is_clicked(mouse_pos, mouse_pressed):
+				elif self.board_prev_button.is_clicked(event):
 					self.board_index = (self.board_index - 1) % len(self.available_boards)
 					self._refresh_labels()
-				elif self.board_next_button.is_clicked(mouse_pos, mouse_pressed):
+				elif self.board_next_button.is_clicked(event):
 					self.board_index = (self.board_index + 1) % len(self.available_boards)
 					self._refresh_labels()
-				elif self.piece_prev_button.is_clicked(mouse_pos, mouse_pressed):
+				elif self.piece_prev_button.is_clicked(event):
 					self.piece_index = (self.piece_index - 1) % len(self.available_piece_sets)
 					self._refresh_labels()
-				elif self.piece_next_button.is_clicked(mouse_pos, mouse_pressed):
+				elif self.piece_next_button.is_clicked(event):
 					self.piece_index = (self.piece_index + 1) % len(self.available_piece_sets)
 					self._refresh_labels()
 
@@ -803,7 +802,6 @@ class GameSetupScreen:
 
 	def handle_events(self, events: list[pygame.event.Event]):
 		mouse_pos = pygame.mouse.get_pos()
-		mouse_pressed = pygame.mouse.get_pressed()
 
 		for button in [
 			self.back_button,
@@ -827,36 +825,36 @@ class GameSetupScreen:
 							return config
 					elif event.key == pygame.K_BACKSPACE:
 						self.seed_text = self.seed_text[:-1]
-					elif event.unicode.isdigit() and len(self.seed_text) < 18:
+					elif event.unicode.isascii() and event.unicode.isdecimal() and len(self.seed_text) < 18:
 						self.seed_text += event.unicode
 
 			elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-				if self.back_button.is_clicked(mouse_pos, mouse_pressed):
+				if self.back_button.is_clicked(event):
 					return "menu"
-				if self.start_button.is_clicked(mouse_pos, mouse_pressed):
+				if self.start_button.is_clicked(event):
 					config = self._build_match_config()
 					if config is not None:
 						return config
-				elif self.white_button.is_clicked(mouse_pos, mouse_pressed):
+				elif self.white_button.is_clicked(event):
 					self.white_index = (self.white_index + 1) % len(self.controller_options)
 					self._refresh_labels()
-				elif self.black_button.is_clicked(mouse_pos, mouse_pressed):
+				elif self.black_button.is_clicked(event):
 					self.black_index = (self.black_index + 1) % len(self.controller_options)
 					self._refresh_labels()
-				elif self.seed_mode_button.is_clicked(mouse_pos, mouse_pressed):
+				elif self.seed_mode_button.is_clicked(event):
 					self.seed_mode = "manual" if self.seed_mode == "auto" else "auto"
 					self.seed_input_active = self.seed_mode == "manual"
 					if self.seed_mode == "auto":
 						self.seed_text = ""
 					self._refresh_labels()
-				elif self.delay_button.is_clicked(mouse_pos, mouse_pressed):
+				elif self.delay_button.is_clicked(event):
 					self.delay_index = (self.delay_index + 1) % len(self.delay_options)
 					self._refresh_labels()
-				elif self.move_time_limit_button.is_clicked(mouse_pos, mouse_pressed):
+				elif self.move_time_limit_button.is_clicked(event):
 					self.move_time_limit_index = (self.move_time_limit_index + 1) % len(self.move_time_limit_options)
 					self._refresh_labels()
 				else:
-					self.seed_input_active = self.seed_mode == "manual" and self.seed_input_rect.collidepoint(mouse_pos)
+					self.seed_input_active = self.seed_mode == "manual" and self.seed_input_rect.collidepoint(event.pos)
 
 		return None
 
@@ -1003,7 +1001,6 @@ class PastRecordsScreen:
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
 		"""Handle past records screen events."""
 		mouse_pos = pygame.mouse.get_pos()
-		mouse_pressed = pygame.mouse.get_pressed()
 		
 		# Update buttons
 		self.back_button.update(mouse_pos)
@@ -1024,14 +1021,14 @@ class PastRecordsScreen:
 			
 			elif event.type == pygame.MOUSEBUTTONDOWN:
 				if event.button == 1:  # Left click
-					if self.back_button.is_clicked(mouse_pos, mouse_pressed):
+					if self.back_button.is_clicked(event):
 						return 'menu'
 					
-					if self.view_button.is_clicked(mouse_pos, mouse_pressed) and self.selected_game_index is not None:
+					if self.view_button.is_clicked(event) and self.selected_game_index is not None:
 						return f'replay:{self.games[self.selected_game_index]["id"]}'
 					
 					# Check if clicked on a game row
-					clicked_index = self._get_clicked_game_index(mouse_pos)
+					clicked_index = self._get_clicked_game_index(event.pos)
 					if clicked_index is not None:
 						self.selected_game_index = clicked_index
 						self.view_button.disabled = False
@@ -1357,7 +1354,6 @@ class GameReplayScreen:
 	def handle_events(self, events: list[pygame.event.Event]) -> Optional[str]:
 		"""Handle replay screen events."""
 		mouse_pos = pygame.mouse.get_pos()
-		mouse_pressed = pygame.mouse.get_pressed()
 		
 		# Update buttons
 		self.back_button.update(mouse_pos)
@@ -1388,21 +1384,21 @@ class GameReplayScreen:
 					self._update_button_states()
 			
 			elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-				if self.back_button.is_clicked(mouse_pos, mouse_pressed):
+				if self.back_button.is_clicked(event):
 					return 'past_records'
-				elif self.first_button.is_clicked(mouse_pos, mouse_pressed) and not self.first_button.disabled:
+				elif self.first_button.is_clicked(event) and not self.first_button.disabled:
 					self.current_move_index = 0
 					self._apply_moves_up_to_index()
 					self._update_button_states()
-				elif self.prev_button.is_clicked(mouse_pos, mouse_pressed) and not self.prev_button.disabled:
+				elif self.prev_button.is_clicked(event) and not self.prev_button.disabled:
 					self.current_move_index -= 1
 					self._apply_moves_up_to_index()
 					self._update_button_states()
-				elif self.next_button.is_clicked(mouse_pos, mouse_pressed) and not self.next_button.disabled:
+				elif self.next_button.is_clicked(event) and not self.next_button.disabled:
 					self.current_move_index += 1
 					self._apply_moves_up_to_index()
 					self._update_button_states()
-				elif self.last_button.is_clicked(mouse_pos, mouse_pressed) and not self.last_button.disabled:
+				elif self.last_button.is_clicked(event) and not self.last_button.disabled:
 					self.current_move_index = self.max_moves
 					self._apply_moves_up_to_index()
 					self._update_button_states()
@@ -1759,7 +1755,6 @@ class GameScreen:
 		
 		# Normal game event handling
 		mouse_pos = pygame.mouse.get_pos()
-		mouse_pressed = pygame.mouse.get_pressed()
 		
 		# Update undo button
 		self.undo_button.update(mouse_pos)
@@ -1777,7 +1772,7 @@ class GameScreen:
 			elif event.type == pygame.MOUSEBUTTONDOWN:
 				if event.button == 1:  # Left click
 					# Check if undo button was clicked
-					if self.undo_button.is_clicked(mouse_pos, mouse_pressed):
+					if self.undo_button.is_clicked(event):
 						if self.engine.can_undo():
 							self.engine.undo_move()
 							self.selected_piece = None
@@ -2775,12 +2770,17 @@ class QuantumGameScreen:
 			self.status_color = (255, 135, 135)
 			return
 
+		# Same canonical (alphabetical) source order as enumerate_legal_actions.
+		first_source, second_source = sorted(
+			[self.selected_source, self.merge_second_source],
+			key=lambda p: p.to_algebraic(),
+		)
 		action = BotAction(
 			action_kind=ActionKind.MERGE,
 			piece_id=self.selected_piece_id,
-			source=self.selected_source,
+			source=first_source,
 			target=square,
-			secondary=self.merge_second_source,
+			secondary=second_source,
 		)
 		self._commit_action(action)
 
