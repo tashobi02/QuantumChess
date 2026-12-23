@@ -1290,7 +1290,6 @@ class SplitMindBotController:
                 best_action = action
 
         if root_evaluated == 0:
-            fallback_action = _select_fallback_action(candidate_actions)
             _fb_opp_legal = enumerate_legal_actions(engine, color=opponent)
             _fb_scores = _build_static_fallback_scores(
                 engine,
@@ -1298,6 +1297,11 @@ class SplitMindBotController:
                 list(legal_actions),
                 self.color,
                 _fb_opp_legal,
+            )
+            fallback_action = (
+                max(_fb_scores, key=lambda a: (_fb_scores[a], a.short_label()))
+                if _fb_scores
+                else candidate_actions[0]
             )
             fallback_action = _tactical_override(
                 engine,
@@ -1371,11 +1375,15 @@ class SplitMindBotController:
             print(f"[KING SAFETY] move {engine.board.move_number}: {best_action.short_label()}")
 
         # 3. Tactical hard filter: opponent king capture, hanging pieces, king splits
+        _pre_tactical_best = best_action
         best_action = _tactical_override(
             engine, action_worst_scores, self.color, best_action, _opp_legal_for_safety,
             legal_actions=list(legal_actions),
         )
         best_score = action_worst_scores.get(best_action, best_score)
+        _tactical_rejected = (
+            _pre_tactical_best if best_action != _pre_tactical_best else None
+        )
 
         # ── FINAL QUANTUM OVERRIDE ────────────────────────────────────────────
         # Only consider splits that were actually scored in action_worst_scores,
@@ -1386,7 +1394,10 @@ class SplitMindBotController:
 
         if not _king_in_danger and not best_action.is_capture:
             _q_count  = count_quantum_pieces(engine, self.color)
-            _q_splits = [a for a in action_worst_scores if a.action_kind == ActionKind.SPLIT]
+            _q_splits = [
+                a for a in action_worst_scores
+                if a.action_kind == ActionKind.SPLIT and a != _tactical_rejected
+            ]
 
             if _q_splits:
                 _q_best = max(
@@ -1502,7 +1513,7 @@ class SplitMindBotController:
             if timeout_triggered and _fallback_center_score(action.target) > 0.0:
                 return ["fallback used due to timeout, prioritized center control"]
             if timeout_triggered:
-                return ["fallback used due to timeout, selected first legal action"]
+                return ["fallback used due to timeout, selected highest-scored static fallback"]
             return ["fallback used because no evaluated minimax move was available"]
 
         reasons: list[str] = []
