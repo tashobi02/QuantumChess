@@ -148,7 +148,7 @@ Follow the steps below to set up **Quantum Chess** locally.
 * Python **3.10, 3.11, 3.12 or 3.13**. Python 3.14 does not work yet, because `pygame` has no package for it.
 * Git
 * Internet connection (for installing dependencies)
-* The **Cairo** library, which `cairosvg` needs. Linux desktops usually have it; on macOS run `brew install cairo`; on Windows `libcairo-2.dll` must be on your `PATH` (the GTK 3 runtime for Windows includes it).
+* The **Cairo** library, which `cairosvg` needs. Linux desktops usually have it; on macOS run `brew install cairo` (if your Python is not from Homebrew, one more command is needed, see [Troubleshooting](#troubleshooting)); on Windows `libcairo-2.dll` must be on your `PATH` (the GTK 3 runtime for Windows includes it).
 
 ### 1. Clone the Repository
 
@@ -353,6 +353,7 @@ Open **Past Records**, select a match with the mouse or `↑` / `↓`, and press
 | Problem | What to do |
 | --- | --- |
 | `no library called "cairo-2" was found` when a match starts | Install the Cairo library: `sudo apt install libcairo2` (Debian/Ubuntu) or `brew install cairo` (macOS). For Windows, see [Prerequisites](#prerequisites). |
+| The same message on macOS, although Cairo is installed | Python from python.org does not look in Homebrew's folder. Run `export DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix)/lib"`, then `python main.py` in the same terminal. Repeat it in each new terminal. |
 | `No module named 'pygame'` | Activate the virtual environment (step 2), then run `pip install -r requirements.txt` again. |
 | `pip` fails to build `pygame`, or `font module not available` | Your Python is too new. Install Python 3.13, delete the `venv` folder, and create it again with `python3.13 -m venv venv` (Windows: `py -3.13 -m venv venv`). Then continue with step 2, second command. |
 | `mixer module not available` | Sound needs the GLib library: `sudo apt install libglib2.0-0` (Debian/Ubuntu). |
