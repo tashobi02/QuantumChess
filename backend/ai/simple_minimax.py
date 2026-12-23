@@ -1078,18 +1078,6 @@ class SplitMindBotController:
             _book_move_str = _opening[_ply_index]
             _book_action = _parse_opening_move_str(_book_move_str, list(legal_actions))
             if _book_action is not None:
-                # Respect the move-time budget so opening moves are
-                # indistinguishable in timing from minimax decisions.
-                _bk_budget_ms = (
-                    self.max_move_time_ms
-                    if self.max_move_time_ms is not None and self.max_move_time_ms > 0
-                    else DEFAULT_MOVE_TIME_LIMIT_MS
-                )
-                _bk_target_s = _bk_budget_ms * 0.4 / 1000.0
-                _bk_elapsed  = time.perf_counter() - start
-                if _bk_elapsed < _bk_target_s:
-                    time.sleep(_bk_target_s - _bk_elapsed)
-
                 print(f"[OPENING] {_book_move_str}  (opening {self._selected_opening_index + 1}, ply {_ply_index})")
                 return BotDecision(
                     action=_book_action,
@@ -1098,6 +1086,7 @@ class SplitMindBotController:
                     decision_time_ms=(time.perf_counter() - start) * 1000.0,
                     diagnostics={
                         "search_mode": "opening_book",
+                        "deterministic": True,
                         "opening_index": self._selected_opening_index,
                         "ply_index": _ply_index,
                         "move_str": _book_move_str,
@@ -1114,18 +1103,29 @@ class SplitMindBotController:
         configured_budget_ms = (
             self.max_move_time_ms
             if self.max_move_time_ms is not None and self.max_move_time_ms > 0
-            else DEFAULT_MOVE_TIME_LIMIT_MS
+            else None
         )
-        hard_deadline = start + (configured_budget_ms / 1000.0)
+        hard_deadline: Optional[float] = (
+            start + (configured_budget_ms / 1000.0)
+            if configured_budget_ms is not None
+            else None
+        )
         if effective_deadline is not None:
-            hard_deadline = min(hard_deadline, effective_deadline)
-        budget_window_s = max(0.0, hard_deadline - start)
-        soft_deadline = start + (budget_window_s * SOFT_TIMEOUT_FRACTION)
+            hard_deadline = (
+                effective_deadline
+                if hard_deadline is None
+                else min(hard_deadline, effective_deadline)
+            )
+        soft_deadline: Optional[float] = (
+            start + (max(0.0, hard_deadline - start) * SOFT_TIMEOUT_FRACTION)
+            if hard_deadline is not None
+            else None
+        )
         timeout_triggered = False
 
         def _should_stop_for_timeout() -> bool:
             nonlocal timeout_triggered
-            if time.perf_counter() < soft_deadline:
+            if soft_deadline is None or time.perf_counter() < soft_deadline:
                 return False
             if not timeout_triggered:
                 timeout_triggered = True
@@ -1159,6 +1159,7 @@ class SplitMindBotController:
                     "classical_mode": CLASSICAL_MODE,
                     "eval_function": "evaluate_classical",
                     "depth": FIXED_SEARCH_DEPTH,
+                    "deterministic": not timeout_triggered,
                     "fallback": "no_regular_actions",
                     "used_fallback": True,
                     "timeout_triggered": timeout_triggered,
@@ -1329,6 +1330,7 @@ class SplitMindBotController:
                     "classical_mode": CLASSICAL_MODE,
                     "eval_function": "evaluate_classical",
                     "depth": FIXED_SEARCH_DEPTH,
+                    "deterministic": not timeout_triggered,
                     "used_fallback": True,
                     "timeout_triggered": timeout_triggered,
                     "budget_ms": configured_budget_ms,
@@ -1438,7 +1440,7 @@ class SplitMindBotController:
                 "classical_mode": CLASSICAL_MODE,
                 "eval_function": "evaluate_classical",
                 "depth": FIXED_SEARCH_DEPTH,
-                "deterministic": True,
+                "deterministic": not timeout_triggered,
                 "expected_value": True,
                 "symmetric_expectiminimax": True,
                 "move_ordering": True,

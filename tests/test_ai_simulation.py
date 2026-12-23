@@ -1701,6 +1701,138 @@ def test_simple_minimax_recapture_geometry_and_bad_trade_filter() -> None:
 	assert chosen == q_cap
 
 
+def test_simple_minimax_opening_book_does_not_sleep_and_reports_honest_determinism() -> None:
+	# 1) Opening book must never sleep on the calling thread.
+	start_engine = QuantumChessEngine(seed=1)
+	start_actions = enumerate_legal_actions(start_engine)
+	book_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=500)
+	with unittest.mock.patch("backend.ai.simple_minimax.time.sleep") as mock_sleep:
+		book_decision = book_bot.choose_action(start_engine, start_actions)
+	mock_sleep.assert_not_called()
+	assert book_decision.diagnostics.get("search_mode") == "opening_book"
+	assert book_decision.diagnostics.get("deterministic") is True
+
+	# Small non-book position for search-limit tests.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "d2", piece_id="wp", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "h8", piece_id="br", has_moved=True)
+	board.move_number = 6
+	engine = QuantumChessEngine(board, seed=3)
+	actions = enumerate_legal_actions(engine)
+
+	# 2) move_time_limit_ms=0 and None both mean unlimited (not 500 ms), even if clock advances > 1s.
+	for limit in (0, None):
+		tick = {"t": 0.0}
+
+		def advancing_clock() -> float:
+			tick["t"] += 2.0
+			return tick["t"]
+
+		unlimited_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=3, move_time_limit_ms=limit)
+		with unittest.mock.patch("backend.ai.simple_minimax.time.perf_counter", side_effect=advancing_clock):
+			decision = unlimited_bot.choose_action(engine, actions)
+		assert decision.diagnostics.get("budget_ms") is None
+		assert decision.diagnostics.get("timeout_triggered") is False
+		assert decision.diagnostics.get("deterministic") is True
+
+	# 3) Explicit deadline_at_monotonic still applies when max_move_time_ms is None,
+	#    and cutting search short reports deterministic=False (both fallback and partial search).
+	deadline_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=3, move_time_limit_ms=None)
+	fb_decision = deadline_bot.choose_action(
+		engine,
+		actions,
+		deadline_at_monotonic=time.perf_counter(),
+	)
+	assert fb_decision.diagnostics.get("timeout_triggered") is True
+	assert fb_decision.diagnostics.get("deterministic") is False
+
+	# Trigger timeout right after the first root finishes so the normal return path fires.
+	partial_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=3, move_time_limit_ms=500)
+	orig_sim = partial_bot._simulate_outcomes
+	sim_calls = {"n": 0}
+	clock_state = {"expired": False}
+
+	def counting_sim(eng, act):
+		res = orig_sim(eng, act)
+		sim_calls["n"] += 1
+		# After root #1 and all its replies finish (<= 25 calls), expire the clock.
+		if sim_calls["n"] >= 30:
+			clock_state["expired"] = True
+		return res
+
+	def partial_clock() -> float:
+		return 10.0 if clock_state["expired"] else 0.0
+
+	with (
+		unittest.mock.patch.object(partial_bot, "_simulate_outcomes", side_effect=counting_sim),
+		unittest.mock.patch("backend.ai.simple_minimax.time.perf_counter", side_effect=partial_clock),
+	):
+		partial_decision = partial_bot.choose_action(engine, actions)
+	assert partial_decision.diagnostics.get("used_fallback") is False
+	assert partial_decision.diagnostics.get("root_evaluated", 0) >= 1
+	assert partial_decision.diagnostics.get("timeout_triggered") is True
+	assert partial_decision.diagnostics.get("deterministic") is False
+
+
+def test_public_bots_same_seed_no_limit_match_move_for_move() -> None:
+	def _compact_position() -> QuantumBoard:
+		board = _empty_board()
+		_add_piece(board, PieceType.KING, Color.WHITE, "a1", piece_id="wk", has_moved=True)
+		_add_piece(board, PieceType.PAWN, Color.WHITE, "c2", piece_id="wp_c2", has_moved=False)
+		_add_piece(board, PieceType.PAWN, Color.WHITE, "e4", piece_id="wp_e4", has_moved=True)
+		_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+		_add_piece(board, PieceType.PAWN, Color.BLACK, "f7", piece_id="bp_f7", has_moved=False)
+		_add_piece(board, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+		board.move_number = 6
+		return board
+
+	for bot_key in automated_controller_keys():
+		config = MatchConfig(
+			white_controller_key=bot_key,
+			black_controller_key=bot_key,
+			seed=42,
+			max_full_moves=7,  # starts at move_number=6 -> runs 4 plies (2 full moves)
+			move_time_limit_ms=0,
+		)
+		first = SimulationRunner(
+			config,
+			engine=QuantumChessEngine(board=_compact_position(), sampler=RandomBernoulliSampler(seed=42)),
+		).run()
+		second = SimulationRunner(
+			config,
+			engine=QuantumChessEngine(board=_compact_position(), sampler=RandomBernoulliSampler(seed=42)),
+		).run()
+
+		assert len(first.action_records) >= 4
+		assert [r.action for r in first.action_records] == [r.action for r in second.action_records]
+		assert [r.notation for r in first.action_records] == [r.notation for r in second.action_records]
+		assert [r.chosen_score for r in first.action_records] == [r.chosen_score for r in second.action_records]
+		assert first.final_board_state == second.final_board_state
+
+
+def test_setup_screen_removes_off_move_time_limit_and_defaults_to_250ms() -> None:
+	os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+	os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+	import pygame
+
+	from frontend.pygame_app import AppSettings, GameSetupScreen
+
+	pygame.init()
+	setup = GameSetupScreen(pygame.display.set_mode((1280, 720)), AppSettings())
+	assert None not in setup.move_time_limit_options
+	assert setup.move_time_limit_options[setup.move_time_limit_index] == 250
+	assert setup._build_match_config().move_time_limit_ms == 250
+	assert setup.move_time_limit_button.text == "Move Limit: 250 ms"
+	for idx in range(len(setup.move_time_limit_options)):
+		setup.move_time_limit_index = idx
+		setup._refresh_labels()
+		assert setup.move_time_limit_options[idx] is not None
+		assert "Off" not in setup.move_time_limit_button.text
+
+
 def test_mcts_v1_prefers_promotion() -> None:
 	board = _empty_board()
 	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
@@ -1923,6 +2055,9 @@ def run_all_tests():
 	test_simple_minimax_zero_score_fallback_uses_tactical_safety()
 	test_simple_minimax_prefers_higher_probability_king_capture()
 	test_simple_minimax_recapture_geometry_and_bad_trade_filter()
+	test_simple_minimax_opening_book_does_not_sleep_and_reports_honest_determinism()
+	test_public_bots_same_seed_no_limit_match_move_for_move()
+	test_setup_screen_removes_off_move_time_limit_and_defaults_to_250ms()
 	test_mcts_v1_prefers_promotion()
 	test_hybrid_v1_prefers_promotion()
 	test_bot_type_error_surfaces_after_one_call()
