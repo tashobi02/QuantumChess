@@ -13,7 +13,7 @@ from backend.ai.models import ActionKind, AgentIdentity, BotAction, BotDecision,
 from backend.ai.outcomes import _BranchNeeded, _PrefixOutcomeSampler, exact_action_outcomes
 from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
-from backend.quantum.geometry import squares_between
+from backend.quantum.geometry import is_sliding_piece, is_valid_geometry, squares_between
 from backend.quantum.models import QuantumPiece
 from backend.state import PieceType, Position
 
@@ -578,6 +578,146 @@ def _parse_opening_move_str(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _path_clear_probability(
+    board: QuantumBoard,
+    source: Position,
+    target: Position,
+    *,
+    ignore_piece_ids: frozenset[str] = frozenset(),
+    ignore_squares: frozenset[Position] = frozenset(),
+) -> float:
+    """Return probability that every intermediate square on a sliding path is clear."""
+    totals_by_piece: dict[str, float] = {}
+    for square in squares_between(source, target):
+        if square in ignore_squares:
+            continue
+        for blocker, prob in board.pieces_at(square):
+            if blocker.piece_id in ignore_piece_ids or prob <= _PROB_EPS:
+                continue
+            total_q = totals_by_piece.get(blocker.piece_id, 0.0) + prob
+            if total_q >= 1.0 - _PROB_EPS:
+                return 0.0
+            totals_by_piece[blocker.piece_id] = total_q
+
+    clear_prob = 1.0
+    for total_q in totals_by_piece.values():
+        clear_prob *= max(0.0, 1.0 - total_q)
+    return clear_prob
+
+
+def _king_capture_success_probability(
+    engine: QuantumChessEngine,
+    action: BotAction,
+    opp: Color,
+) -> float:
+    """Return attacker_prob * clear_path_prob * king_prob for a king capture."""
+    if not action.is_capture:
+        return 0.0
+    attacker = engine.board.get_piece(action.piece_id)
+    if attacker is None:
+        return 0.0
+    attacker_prob = attacker.probability_at(action.source)
+    if attacker_prob <= _PROB_EPS:
+        return 0.0
+    cap_sq = _capture_square(engine, action)
+    king_entries = [
+        (p, prob)
+        for p, prob in engine.board.pieces_at(cap_sq)
+        if p.piece_type == PieceType.KING and p.color == opp and prob > _PROB_EPS
+    ]
+    if not king_entries:
+        return 0.0
+    king_piece, king_prob = max(king_entries, key=lambda item: (item[1], item[0].piece_id))
+    clear_prob = 1.0
+    if is_sliding_piece(attacker.piece_type):
+        clear_prob = _path_clear_probability(
+            engine.board,
+            action.source,
+            cap_sq,
+            ignore_piece_ids=frozenset({attacker.piece_id, king_piece.piece_id}),
+        )
+    return attacker_prob * clear_prob * king_prob
+
+
+def _recapture_probability(
+    engine: QuantumChessEngine,
+    action: BotAction,
+    opp: Color,
+) -> float:
+    """Largest single-piece probability that `opp` can recapture on `action.target`."""
+    board = engine.board
+    attacker = board.get_piece(action.piece_id)
+    if attacker is None:
+        return 0.0
+
+    target = action.target
+    en_passant = board.en_passant
+    if (
+        en_passant.target_square == target
+        and en_passant.capture_square is not None
+        and en_passant.pawn_piece_id is not None
+    ):
+        captured_id: Optional[str] = en_passant.pawn_piece_id
+    else:
+        captured_id = engine.preferred_defender_id(attacker.color, target)
+
+    # A succeeding sliding capture observes every square on its path empty.
+    attacker_path: frozenset[Position] = (
+        frozenset(squares_between(action.source, target))
+        if is_sliding_piece(attacker.piece_type)
+        else frozenset()
+    )
+
+    base_ignore_ids = {action.piece_id}
+    if captured_id is not None:
+        base_ignore_ids.add(captured_id)
+
+    best_prob = 0.0
+    with board.occupancy_index():
+        for piece in board.pieces.values():
+            if piece.color != opp or piece.is_eliminated():
+                continue
+            if piece.piece_id == captured_id:
+                continue
+
+            eliminated_on_path = 0.0
+            if attacker_path:
+                eliminated_on_path = sum(
+                    p for sq, p in piece.branches.items() if sq in attacker_path
+                )
+                if 1.0 - eliminated_on_path <= _PROB_EPS:
+                    continue
+
+            scale = 1.0 / (1.0 - eliminated_on_path) if eliminated_on_path > _PROB_EPS else 1.0
+            sliding = is_sliding_piece(piece.piece_type)
+            ignore_ids = frozenset(base_ignore_ids | {piece.piece_id})
+
+            for sq, raw_prob in piece.branches.items():
+                if raw_prob <= _PROB_EPS or sq in attacker_path:
+                    continue
+                branch_prob = min(1.0, raw_prob * scale)
+                if branch_prob <= best_prob:
+                    continue
+                if not is_valid_geometry(piece, sq, target, capture=True):
+                    continue
+                if sliding:
+                    clear_prob = _path_clear_probability(
+                        board,
+                        sq,
+                        target,
+                        ignore_piece_ids=ignore_ids,
+                        ignore_squares=attacker_path,
+                    )
+                    prob = branch_prob * clear_prob
+                else:
+                    prob = branch_prob
+                if prob > best_prob:
+                    best_prob = prob
+                    if best_prob >= 1.0 - _PROB_EPS:
+                        return 1.0
+    return best_prob
+
+
 def _tactical_override(
     engine: QuantumChessEngine,
     action_worst_scores: dict[BotAction, float],
@@ -595,22 +735,14 @@ def _tactical_override(
     Priority 3 — No hanging pieces.
     Priority 4 — Minimax fallback.
 
-    Anti-blunder: captures where attacker_value > victim_value AND the
-    target square is defended are excluded as a hard filter (no exceptions).
+    Anti-blunder: captures where attacker_value > victim_value AND recapture
+    probability is at least 50% are excluded as a hard filter.
     """
     opp = opponent_color(color)
 
     # Is our king already under threat in the current position?
     king_threatened_now = (
         king_threat_from_actions(engine, opp_legal_now, defender_color=color) > 0.0
-    )
-
-    # ── Fast defense check ────────────────────────────────────────────────
-    # Pre-compute all squares that the opponent currently controls (any
-    # regular action with that target).  Used by the anti-blunder filter
-    # without requiring additional engine queries.
-    _opp_controlled: frozenset[object] = frozenset(
-        a.target for a in opp_legal_now if a.action_kind == ActionKind.REGULAR
     )
 
     def _is_bad_trade(action: BotAction) -> bool:
@@ -630,39 +762,39 @@ def _tactical_override(
         )
         if attacker_val <= victim_val:
             return False  # equal-or-favorable trade — allow
-        return cap_sq in _opp_controlled  # target defended by opponent → bad trade
+        return _recapture_probability(engine, action, opp) >= 0.5
 
     # ── Priority 0: Opponent king capture (ALL legal_actions) ────────────
-    # Scans every legal move, not just the minimax-scored subset, so a
-    # king-capture that was pruned or ranked low is never missed.
+    # Scans every legal move, ordered by capture success probability so a
+    # higher-probability king capture always beats a speculative one.
     _all_candidates: list[BotAction] = (
         legal_actions if legal_actions is not None else list(action_worst_scores.keys())
     )
-    for _kc in _all_candidates:
-        if not _kc.is_capture:
-            continue
-        _kc_sq = _capture_square(engine, _kc)
-        if not any(
-            p.piece_type == PieceType.KING and p.color == opp and prob > _PROB_EPS
-            for p, prob in engine.board.pieces_at(_kc_sq)
-        ):
-            continue
+    with engine.board.occupancy_index():
+        _king_captures = [
+            (prob, _kc)
+            for _kc in _all_candidates
+            if (prob := _king_capture_success_probability(engine, _kc, opp)) > _PROB_EPS
+        ]
+    _king_captures.sort(key=lambda item: (-item[0], item[1].short_label()))
+    for _kc_prob, _kc in _king_captures:
         _kc_probe = engine.clone_for_simulation(_GreedySampler())
         _kc_out = apply_action(_kc_probe, _kc)
         if not _kc_out.success:
             continue
         _kc_opp = enumerate_legal_actions(_kc_probe, color=opp)
         if not king_threat_from_actions(_kc_probe, _kc_opp, defender_color=color) > 0.0:
-            print(f"[TACTICAL] opponent king captured: {_kc.short_label()}")
+            print(f"[TACTICAL] opponent king captured: {_kc.short_label()} (p={_kc_prob:.2f})")
             return _kc
 
     # ── Anti-blunder pre-filter ───────────────────────────────────────────
     # Hard-exclude bad trades from ALL candidates before building the probe
     # list.  If the current minimax best is itself a bad trade, replace it
     # with the best non-bad-trade alternative that was scored.
-    _bad_trades: frozenset[BotAction] = frozenset(
-        a for a in _all_candidates if _is_bad_trade(a)
-    )
+    with engine.board.occupancy_index():
+        _bad_trades: frozenset[BotAction] = frozenset(
+            a for a in _all_candidates if _is_bad_trade(a)
+        )
     if current_best in _bad_trades:
         _safe_scored = [
             (a, s) for a, s in action_worst_scores.items() if a not in _bad_trades

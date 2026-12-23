@@ -1466,6 +1466,241 @@ def test_simple_minimax_zero_score_fallback_uses_tactical_safety() -> None:
 	assert quiet_decision.action.action_kind.value != "split"
 
 
+def test_simple_minimax_prefers_higher_probability_king_capture() -> None:
+	# 1) 25% attacker branch (a8xe8, enumerated first) vs 100% attacker branch (h8xe8).
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(
+		board,
+		PieceType.ROOK,
+		Color.WHITE,
+		"a8",
+		piece_id="a_wr_low",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("a8"): 0.25,
+			Position.from_algebraic("a1"): 0.75,
+		},
+	)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "h8", piece_id="z_wr_sure", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "e8", piece_id="bk", has_moved=True)
+	board.move_number = 6
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	# Confirm the 25% capture appears before the 100% capture in legal_actions.
+	low_idx = next(i for i, a in enumerate(actions) if a.short_label() == "regular:a8xe8")
+	high_idx = next(i for i, a in enumerate(actions) if a.short_label() == "regular:h8xe8")
+	assert low_idx < high_idx
+
+	bot = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=5000)
+	decision = bot.choose_action(engine, actions)
+	assert decision.action.short_label() == "regular:h8xe8"
+
+	# 2) Path-blocked king capture (1.0 * (1 - 0.75) * 1.0 = 0.25) vs clear 100% capture.
+	blocked_board = _empty_board()
+	_add_piece(blocked_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(blocked_board, PieceType.ROOK, Color.WHITE, "a8", piece_id="a_wr_blocked", has_moved=True)
+	_add_piece(
+		blocked_board,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"c8",
+		piece_id="wn_blocker",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("c8"): 0.75,
+			Position.from_algebraic("b3"): 0.25,
+		},
+	)
+	_add_piece(blocked_board, PieceType.ROOK, Color.WHITE, "h8", piece_id="z_wr_clear", has_moved=True)
+	_add_piece(blocked_board, PieceType.KING, Color.BLACK, "e8", piece_id="bk", has_moved=True)
+	blocked_board.move_number = 6
+
+	blocked_engine = QuantumChessEngine(blocked_board, seed=1)
+	blocked_actions = enumerate_legal_actions(blocked_engine)
+	blocked_decision = bot.choose_action(blocked_engine, blocked_actions)
+	assert blocked_decision.action.short_label() == "regular:h8xe8"
+
+
+def test_simple_minimax_recapture_geometry_and_bad_trade_filter() -> None:
+	from backend.ai.simple_minimax import _recapture_probability, _tactical_override
+
+	def _check_trade(board: QuantumBoard, q_src: str = "d1") -> tuple[float, BotAction, BotAction]:
+		engine = QuantumChessEngine(board, seed=1)
+		actions = enumerate_legal_actions(engine)
+		opp_legal = enumerate_legal_actions(engine, color=Color.BLACK)
+		q_cap = next(
+			a for a in actions
+			if a.piece_id == "wq"
+			and a.source == Position.from_algebraic(q_src)
+			and a.target == Position.from_algebraic("d5")
+			and a.is_capture
+		)
+		safe_move = next(
+			a for a in actions
+			if a.piece_id == "wk" and a.action_kind.value == "regular" and not a.is_capture
+		)
+		prob = _recapture_probability(engine, q_cap, Color.BLACK)
+		# Give q_cap the highest score so only the anti-blunder filter rejects it.
+		chosen = _tactical_override(
+			engine,
+			{q_cap: 50.0, safe_move: 0.0},
+			Color.WHITE,
+			q_cap,
+			opp_legal,
+			legal_actions=actions,
+		)
+		return prob, q_cap, chosen
+
+	# 1) Recapture by a pawn (c6 defends d5) -> prob 1.0, bad trade rejected.
+	pawn_board = _empty_board()
+	_add_piece(pawn_board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(pawn_board, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(pawn_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(pawn_board, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(pawn_board, PieceType.PAWN, Color.BLACK, "c6", piece_id="bp_c6", has_moved=True)
+	prob, q_cap, chosen = _check_trade(pawn_board)
+	assert abs(prob - 1.0) <= 1e-9
+	assert chosen != q_cap
+
+	# Pawn on c4 faces the wrong way for Black -> prob 0.0, free capture allowed.
+	wrong_pawn_board = _empty_board()
+	_add_piece(wrong_pawn_board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(wrong_pawn_board, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(wrong_pawn_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(wrong_pawn_board, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(wrong_pawn_board, PieceType.PAWN, Color.BLACK, "c4", piece_id="bp_c4", has_moved=True)
+	prob, q_cap, chosen = _check_trade(wrong_pawn_board)
+	assert prob == 0.0
+	assert chosen == q_cap
+
+	# 2) Recapture by a sliding piece (rook on a5 defends d5) -> prob 1.0, rejected.
+	rook_board = _empty_board()
+	_add_piece(rook_board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(rook_board, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(rook_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(rook_board, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(rook_board, PieceType.ROOK, Color.BLACK, "a5", piece_id="br_a5", has_moved=True)
+	prob, q_cap, chosen = _check_trade(rook_board)
+	assert abs(prob - 1.0) <= 1e-9
+	assert chosen != q_cap
+
+	# Sliding piece recapturing through the square the attacker vacated (br@d1 via vacated d3).
+	vacated_board = _empty_board()
+	_add_piece(vacated_board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(vacated_board, PieceType.QUEEN, Color.WHITE, "d3", piece_id="wq", has_moved=True)
+	_add_piece(vacated_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(vacated_board, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(vacated_board, PieceType.ROOK, Color.BLACK, "d1", piece_id="br_d1", has_moved=True)
+	prob, q_cap, chosen = _check_trade(vacated_board, q_src="d3")
+	assert abs(prob - 1.0) <= 1e-9
+	assert chosen != q_cap
+
+	# 2c) Captured piece's own other branch cannot recapture once captured.
+	self_cap_board = _empty_board()
+	_add_piece(self_cap_board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(self_cap_board, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(self_cap_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(
+		self_cap_board,
+		PieceType.PAWN,
+		Color.BLACK,
+		"d5",
+		piece_id="bp_d5",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("d5"): 0.5,
+			Position.from_algebraic("c6"): 0.5,
+		},
+	)
+	prob, q_cap, chosen = _check_trade(self_cap_board)
+	assert prob == 0.0
+	assert chosen == q_cap
+
+	# 3a) Blocked sliding piece (classical blocker on b5) -> prob 0.0, capture allowed.
+	blocked_full = _empty_board()
+	_add_piece(blocked_full, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(blocked_full, PieceType.QUEEN, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(blocked_full, PieceType.KNIGHT, Color.WHITE, "b5", piece_id="wn_b5", has_moved=True)
+	_add_piece(blocked_full, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(blocked_full, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(blocked_full, PieceType.ROOK, Color.BLACK, "a5", piece_id="br_a5", has_moved=True)
+	prob, q_cap, chosen = _check_trade(blocked_full)
+	assert prob == 0.0
+	assert chosen == q_cap
+
+	# 3b) Partially blocked sliding piece: 75% blocker -> 25% recapture (< 0.5) -> allowed.
+	# Uses rook (val 5) vs defending rook (val 5) so Priority 3 worst_loss=0 isolates _is_bad_trade.
+	blocked_75 = _empty_board()
+	_add_piece(blocked_75, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(blocked_75, PieceType.ROOK, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(
+		blocked_75,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"b5",
+		piece_id="wn_b5",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("b5"): 0.75,
+			Position.from_algebraic("b1"): 0.25,
+		},
+	)
+	_add_piece(blocked_75, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(blocked_75, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(blocked_75, PieceType.ROOK, Color.BLACK, "a5", piece_id="br_a5", has_moved=True)
+	prob, q_cap, chosen = _check_trade(blocked_75)
+	assert abs(prob - 0.25) <= 1e-9
+	assert chosen == q_cap
+
+	# 3c) Partially blocked sliding piece: 50% blocker -> 50% recapture (>= 0.5) -> rejected.
+	blocked_50 = _empty_board()
+	_add_piece(blocked_50, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(blocked_50, PieceType.ROOK, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(
+		blocked_50,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"b5",
+		piece_id="wn_b5",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("b5"): 0.5,
+			Position.from_algebraic("b1"): 0.5,
+		},
+	)
+	_add_piece(blocked_50, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(blocked_50, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(blocked_50, PieceType.ROOK, Color.BLACK, "a5", piece_id="br_a5", has_moved=True)
+	prob, q_cap, chosen = _check_trade(blocked_50)
+	assert abs(prob - 0.5) <= 1e-9
+	assert chosen != q_cap
+
+	# 3d) Single blocker spanning two path squares (0.5 + 0.5 = 1.0) -> fully blocked (0.0).
+	blocked_split_full = _empty_board()
+	_add_piece(blocked_split_full, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(blocked_split_full, PieceType.ROOK, Color.WHITE, "d1", piece_id="wq", has_moved=True)
+	_add_piece(
+		blocked_split_full,
+		PieceType.KNIGHT,
+		Color.WHITE,
+		"b5",
+		piece_id="wn_b5",
+		has_moved=True,
+		branches={
+			Position.from_algebraic("b5"): 0.5,
+			Position.from_algebraic("c5"): 0.5,
+		},
+	)
+	_add_piece(blocked_split_full, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(blocked_split_full, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp_d5", has_moved=True)
+	_add_piece(blocked_split_full, PieceType.ROOK, Color.BLACK, "a5", piece_id="br_a5", has_moved=True)
+	prob, q_cap, chosen = _check_trade(blocked_split_full)
+	assert prob == 0.0
+	assert chosen == q_cap
+
+
 def test_mcts_v1_prefers_promotion() -> None:
 	board = _empty_board()
 	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
@@ -1686,6 +1921,8 @@ def run_all_tests():
 	test_simple_minimax_branch_limits_preserve_splits_and_prune_stale_rules()
 	test_simple_minimax_takes_free_queen_instead_of_unscored_split()
 	test_simple_minimax_zero_score_fallback_uses_tactical_safety()
+	test_simple_minimax_prefers_higher_probability_king_capture()
+	test_simple_minimax_recapture_geometry_and_bad_trade_filter()
 	test_mcts_v1_prefers_promotion()
 	test_hybrid_v1_prefers_promotion()
 	test_bot_type_error_surfaces_after_one_call()
