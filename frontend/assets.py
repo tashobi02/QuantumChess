@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Dict, Optional
 from collections import OrderedDict
 from backend.state import PieceType, Color
+from frontend.ui import theme
 import io
 
 
@@ -124,25 +125,17 @@ class AssetLoader:
 		print(f"Loaded {len(self.piece_sprites)} piece sprites from '{piece_set}' set")
 	
 	def _create_placeholder_piece(self, piece_type: PieceType, color: Color) -> pygame.Surface:
-		"""Create a simple placeholder piece when assets can't be loaded."""
-		size = 128
+		"""Create a disc with the piece's letter when assets can't be loaded."""
+		size, center = 512, (256, 256)
+		fill, ink = (theme.CHALK, theme.INK) if color == Color.WHITE else (theme.INK, theme.CHALK)
 		surface = pygame.Surface((size, size), pygame.SRCALPHA)
-		
-		# Draw a circle with piece abbreviation
-		piece_color = (255, 255, 255) if color == Color.WHITE else (50, 50, 50)
-		border_color = (0, 0, 0) if color == Color.WHITE else (200, 200, 200)
-		
-		pygame.draw.circle(surface, piece_color, (size // 2, size // 2), size // 3)
-		pygame.draw.circle(surface, border_color, (size // 2, size // 2), size // 3, 3)
-		
-		# Add text label
-		font = pygame.font.Font(None, 48)
-		text = self.piece_file_mapping[piece_type]
-		text_surface = font.render(text, True, border_color)
-		text_rect = text_surface.get_rect(center=(size // 2, size // 2))
-		surface.blit(text_surface, text_rect)
-		
-		return surface
+		# The outer ring has the fill colour, so that the disc stands out on light and dark squares.
+		for radius, ring in ((204, fill), (196, ink), (180, fill)):
+			pygame.draw.circle(surface, ring, center, radius)
+		letter = theme.load_font(theme.TextStyle("semi", 260)).render(self.piece_file_mapping[piece_type], True, ink)
+		box = letter.get_bounding_rect()
+		surface.blit(letter, (center[0] - box.centerx, center[1] - box.centery))
+		return pygame.transform.smoothscale(surface, (128, 128))
 	
 	def load_sounds(self) -> None:
 		"""Load sound effects from Lichess assets."""
@@ -284,14 +277,15 @@ class AssetLoader:
 		"""List all available piece sets."""
 		piece_dir = self.assets_dir / "piece"
 		if piece_dir.exists():
-			return [d.name for d in piece_dir.iterdir() if d.is_dir()]
+			return sorted(d.name for d in piece_dir.iterdir() if d.is_dir())
 		return []
 	
 	def list_available_boards(self) -> list[str]:
-		"""List all available board images."""
+		"""List all available board images, without thumbnails, originals and square markers (`blue.orig.jpg`)."""
 		board_dir = self.assets_dir / "images" / "board"
 		if board_dir.exists():
-			return [f.name for f in board_dir.iterdir() if f.is_file() and f.suffix in ['.png', '.jpg', '.jpeg']]
+			return sorted(f.name for f in board_dir.iterdir()
+				if f.is_file() and f.suffix in ['.png', '.jpg', '.jpeg'] and "." not in f.stem)
 		return []
 
 
