@@ -384,7 +384,82 @@ def _select_candidate_actions(
             f" total={len(selected_regular) + len(selected_split) + len(selected_merge)}"
         )
 
+    # Interleave the top split early (after up to 3 captures) so at least one
+    # split gets scored even when the time budget cuts the root loop short.
+    if selected_split and selected_regular:
+        capture_count = sum(1 for a in selected_regular if a.is_capture)
+        insert_at = min(len(selected_regular), max(1, min(capture_count, 3)))
+        return (
+            selected_regular[:insert_at]
+            + selected_split[:1]
+            + selected_regular[insert_at:]
+            + selected_split[1:]
+            + selected_merge
+        )
+
     return selected_regular + selected_split + selected_merge
+
+
+def _build_static_fallback_scores(
+    engine: QuantumChessEngine,
+    candidate_actions: list[BotAction],
+    legal_actions: list[BotAction],
+    color: Color,
+    opp_legal_now: list[BotAction],
+) -> dict[BotAction, float]:
+    """Fast static scores for zero-root timeout fallback into _tactical_override."""
+    opp = opponent_color(color)
+    mobility_by_piece: dict[str, int] = {}
+    for opp_action in opp_legal_now:
+        mobility_by_piece[opp_action.piece_id] = (
+            mobility_by_piece.get(opp_action.piece_id, 0) + 1
+        )
+    own_king_square = _likely_king_square(engine.board, color)
+    promo_row = 0 if color == Color.WHITE else 7
+
+    actions_to_score = list(candidate_actions)
+    seen = set(actions_to_score)
+    for action in legal_actions:
+        if action in seen:
+            continue
+        piece = engine.board.get_piece(action.piece_id)
+        if piece is not None and piece.piece_type == PieceType.KING:
+            actions_to_score.append(action)
+            seen.add(action)
+
+    scores: dict[BotAction, float] = {}
+    for action in actions_to_score:
+        if action.action_kind == ActionKind.REGULAR:
+            score = _action_ordering_score(
+                engine,
+                action,
+                mobility_by_piece=mobility_by_piece,
+                own_king_square=own_king_square,
+            )
+            if action.is_capture:
+                cap_sq = _capture_square(engine, action)
+                victim_val = max(
+                    (
+                        PIECE_VALUES.get(p.piece_type, 0.0) * prob
+                        for p, prob in engine.board.pieces_at(cap_sq)
+                        if p.color == opp and prob > _PROB_EPS
+                    ),
+                    default=0.0,
+                )
+                score += 10.0 * victim_val
+            piece = engine.board.get_piece(action.piece_id)
+            if (
+                piece is not None
+                and piece.piece_type == PieceType.PAWN
+                and action.target.row == promo_row
+            ):
+                score += 10.0 * (
+                    PIECE_VALUES[PieceType.QUEEN] - PIECE_VALUES[PieceType.PAWN]
+                )
+        else:
+            score = _fallback_center_score(action.target)
+        scores[action] = score
+    return scores
 
 
 def _is_bad_trade_capture(
@@ -1083,21 +1158,22 @@ class SplitMindBotController:
 
         if root_evaluated == 0:
             fallback_action = _select_fallback_action(candidate_actions)
-
-            # Apply quantum override even in fallback (no score data available,
-            # so no gap guard — just pick the best split by short_label for determinism).
-            # Exception: never replace a capture fallback with a split; captures in
-            # timeout situations are tactical priorities (_select_fallback_action prefers them).
-            _fb_splits = [a for a in legal_actions if a.action_kind == ActionKind.SPLIT]
-            if _fb_splits and not fallback_action.is_capture:
-                _fb_q_count    = count_quantum_pieces(engine, self.color)
-                _fb_q_force    = (_fb_q_count == 0)
-                _fb_q_periodic = (engine.board.move_number % 3 == 0)
-                if _fb_q_force or _fb_q_periodic:
-                    _fb_best = max(_fb_splits, key=lambda a: a.short_label())
-                    _fb_tag  = "FORCE" if _fb_q_force else "PERIODIC"
-                    print(f"[QUANTUM {_fb_tag}] fallback, move {engine.board.move_number}: {_fb_best.short_label()}")
-                    fallback_action = _fb_best
+            _fb_opp_legal = enumerate_legal_actions(engine, color=opponent)
+            _fb_scores = _build_static_fallback_scores(
+                engine,
+                candidate_actions,
+                list(legal_actions),
+                self.color,
+                _fb_opp_legal,
+            )
+            fallback_action = _tactical_override(
+                engine,
+                _fb_scores,
+                self.color,
+                fallback_action,
+                _fb_opp_legal,
+                legal_actions=list(legal_actions),
+            )
 
             print("Fallback move used")
             if _RUNTIME_DEBUG:
@@ -1168,39 +1244,28 @@ class SplitMindBotController:
         best_score = action_worst_scores.get(best_action, best_score)
 
         # ── FINAL QUANTUM OVERRIDE ────────────────────────────────────────────
-        # Placed LAST so it cannot be overridden by anything except king safety.
-        # Uses ALL legal split moves (no safety filter).
-        #
-        # FORCE:    0 own pieces in superposition → must split immediately.
-        # PERIODIC: move_number % 3 == 0          → must split.
-        # PREFER:   best split within 5.0 of best → prefer split (soft rule).
-        #
-        # Guard: FORCE and PERIODIC are suppressed when the best split is more
-        # than _SPLIT_FORCE_MARGIN below the minimax best.  This prevents
-        # overriding clearly winning moves (promotion, king capture) for a split
-        # that gains almost nothing.  Typical gap in normal positions is ≤ 10;
-        # a promotion or winning capture scores ≥ 50, so it is never overridden.
-        _SPLIT_FORCE_MARGIN = 50.0   # raised from 30 so knight advantage (=30) doesn't suppress periodic
+        # Only consider splits that were actually scored in action_worst_scores,
+        # and never override when the king is in danger or when the chosen move
+        # is a capture (including captures selected by _tactical_override).
+        # Margin stays just below one pawn (10.0) minus quantum bonus (0.3).
+        _SPLIT_FORCE_MARGIN = 9.0
 
-        if not _king_in_danger:
+        if not _king_in_danger and not best_action.is_capture:
             _q_count  = count_quantum_pieces(engine, self.color)
-            _q_splits = [a for a in legal_actions if a.action_kind == ActionKind.SPLIT]
+            _q_splits = [a for a in action_worst_scores if a.action_kind == ActionKind.SPLIT]
 
             if _q_splits:
                 _q_best = max(
                     _q_splits,
-                    key=lambda a: (action_worst_scores.get(a, 0.0), a.short_label()),
+                    key=lambda a: (action_worst_scores[a], a.short_label()),
                 )
-                # Use 0.0 for unevaluated splits (minimax didn't reach them due to
-                # timeout or candidate cap).  This means the gap equals minimax_best
-                # when the split was never scored — small in normal positions (≤ 20)
-                # so FORCE/PERIODIC fire, large for winning moves (≥ 50) so they don't.
-                _q_best_score = action_worst_scores.get(_q_best, 0.0)
-                _q_gap        = _minimax_best_score - _q_best_score  # 0 = split is as good as best
+                _q_best_score = action_worst_scores[_q_best]
+                _ref_best     = max(_minimax_best_score, best_score)
+                _q_gap        = _ref_best - _q_best_score
 
                 _q_force    = (_q_count == 0) and (_q_gap <= _SPLIT_FORCE_MARGIN)
                 _q_periodic = (engine.board.move_number % 3 == 0) and (_q_gap <= _SPLIT_FORCE_MARGIN)
-                _q_prefer   = (_q_best_score >= _minimax_best_score - 5.0)
+                _q_prefer   = (_q_best_score >= _ref_best - 5.0)
 
                 if _q_force:
                     print(f"[QUANTUM FORCE] 0 pieces in superposition, move {engine.board.move_number}: {_q_best.short_label()}")

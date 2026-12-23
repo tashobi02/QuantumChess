@@ -1388,6 +1388,84 @@ def test_simple_minimax_branch_limits_preserve_splits_and_prune_stale_rules() ->
 	assert engine.board.entanglement_rules == [valid_rule]
 
 
+def test_simple_minimax_takes_free_queen_instead_of_unscored_split() -> None:
+	from backend.ai.simple_minimax import _select_candidate_actions
+
+	# White is behind in material even after Rxd8, and has 0 pieces in superposition.
+	# The old final quantum override treated unscored split:d1->e1|f1 as score 0.0,
+	# overriding Rxd8 (-60.0) and throwing away a free queen.
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.BISHOP, Color.WHITE, "g1", piece_id="wb", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "f2", piece_id="wp_f2", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "g2", piece_id="wp_g2", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "h2", piece_id="wp_h2", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "d1", piece_id="wr", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.QUEEN, Color.BLACK, "d8", piece_id="bq", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "a7", piece_id="br_a7", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "b7", piece_id="br_b7", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.BLACK, "c7", piece_id="br_c7", has_moved=True)
+	board.move_number = 6  # past opening book and divisible by 3 (triggers FORCE & PERIODIC)
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	assert any(a.short_label() == "split:d1->e1|f1" for a in actions)
+
+	controller = build_controller("simple_minimax_v1", Color.WHITE, seed=1, move_time_limit_ms=30000)
+	decision = controller.choose_action(engine, actions)
+	assert decision.action.short_label() == "regular:d1xd8"
+	assert decision.action.is_capture is True
+
+	# One split is placed early in candidate selection so at least one split gets scored.
+	candidates = _select_candidate_actions(engine, actions)
+	first_split_index = next(
+		idx for idx, a in enumerate(candidates) if a.action_kind.value == "split"
+	)
+	assert first_split_index <= 3
+
+
+def test_simple_minimax_zero_score_fallback_uses_tactical_safety() -> None:
+	# Timeout before any root is scored while White's king is attacked on e1:
+	# fallback must run through _tactical_override to save the king rather than forcing a split.
+	king_board = _empty_board()
+	_add_piece(king_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(king_board, PieceType.ROOK, Color.WHITE, "h2", piece_id="wr", has_moved=True)
+	_add_piece(king_board, PieceType.KING, Color.BLACK, "a8", piece_id="bk", has_moved=True)
+	_add_piece(king_board, PieceType.ROOK, Color.BLACK, "e8", piece_id="br", has_moved=True)
+	king_board.move_number = 6
+
+	king_engine = QuantumChessEngine(king_board, seed=2)
+	king_actions = enumerate_legal_actions(king_engine)
+	king_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=2, move_time_limit_ms=500)
+	king_decision = king_bot.choose_action(
+		king_engine,
+		king_actions,
+		deadline_at_monotonic=time.perf_counter(),
+	)
+	assert king_decision.diagnostics.get("used_fallback") is True
+	assert king_decision.diagnostics.get("timeout_triggered") is True
+	assert _exact_king_loss_risk(king_engine, king_decision.action) == 0.0
+
+	# Timeout with a quiet position (move_number % 3 == 0, 0 quantum pieces) must not force a split.
+	quiet_board = _empty_board()
+	_add_piece(quiet_board, PieceType.KING, Color.WHITE, "e1", piece_id="wk", has_moved=True)
+	_add_piece(quiet_board, PieceType.KNIGHT, Color.WHITE, "b1", piece_id="wn", has_moved=True)
+	_add_piece(quiet_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	quiet_board.move_number = 6
+	quiet_engine = QuantumChessEngine(quiet_board, seed=2)
+	quiet_actions = enumerate_legal_actions(quiet_engine)
+	quiet_bot = build_controller("simple_minimax_v1", Color.WHITE, seed=2, move_time_limit_ms=500)
+	quiet_decision = quiet_bot.choose_action(
+		quiet_engine,
+		quiet_actions,
+		deadline_at_monotonic=time.perf_counter(),
+	)
+	assert quiet_decision.diagnostics.get("used_fallback") is True
+	assert quiet_decision.diagnostics.get("timeout_triggered") is True
+	assert quiet_decision.action.action_kind.value != "split"
+
+
 def test_mcts_v1_prefers_promotion() -> None:
 	board = _empty_board()
 	_add_piece(board, PieceType.KING, Color.WHITE, "e1", piece_id="wk")
@@ -1606,6 +1684,8 @@ def run_all_tests():
 	test_simple_minimax_decision_debug_has_required_fields()
 	test_simple_minimax_timeout_fallback_prioritizes_capture()
 	test_simple_minimax_branch_limits_preserve_splits_and_prune_stale_rules()
+	test_simple_minimax_takes_free_queen_instead_of_unscored_split()
+	test_simple_minimax_zero_score_fallback_uses_tactical_safety()
 	test_mcts_v1_prefers_promotion()
 	test_hybrid_v1_prefers_promotion()
 	test_bot_type_error_surfaces_after_one_call()
