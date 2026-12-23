@@ -164,9 +164,9 @@ def enumerate_legal_actions(
                             BotAction(
                                 action_kind=ActionKind.MERGE,
                                 piece_id=piece.piece_id,
-                                source=source,
+                                source=Position.from_algebraic(ordered_sources[0]),
                                 target=target,
-                                secondary=second_source,
+                                secondary=Position.from_algebraic(ordered_sources[1]),
                             )
                         )
 
