@@ -288,27 +288,29 @@ You win by capturing the enemy king. There is no check or checkmate, so watch yo
 
 ### Start a Match
 
-1. Choose **New Game**.
-2. Click the **White** and **Black** buttons to pick who plays each side: Human, Heuristic Bot v2 or SplitMind. Two humans share one screen; two bots play on their own.
+1. Choose **New Match**.
+2. Pick who plays **White** and **Black**: Human, Heuristic Bot v2 or SplitMind. Two humans share one screen; two bots play on their own.
 3. Change the other options if you like:
-	* **Seed Mode:** Auto picks a random seed. Manual lets you type one, to repeat the same random numbers.
-	* **Bot Delay:** the pause before a bot moves, so you can follow the game.
-	* **Move Limit:** how long a bot may think about one move. More time usually means a stronger move.
+	* **Thinking time per move:** how long a bot may think about one move. More time usually means a stronger move.
+	* **Pause before a bot moves:** gives you time to follow the game.
+	* **Random seed:** Auto picks a new one for every match. Manual lets you type one, to repeat the same random numbers.
 4. Click **Start Match**.
 
 ### Make a Move
 
-Choose a move type with its button or key. The board outlines the pieces that can make that move, and the line at the bottom of the window tells you what to click next.
+Choose a move type with its button or key. Yellow corners mark the pieces that can make that move, and the line at the bottom of the window tells you what to click next. **Help** (`H` or `?`) shows the rules and explains every mark on the board.
 
 | Move | Key | What to click | Result |
 | --- | --- | --- | --- |
-| **Regular** | `1` | The piece, then a highlighted square | A normal chess move or capture |
+| **Regular** | `1` | The piece, then a marked square | A normal chess move or capture |
 | **Split** | `2` | The piece, then two different empty squares | The piece is on both squares, each with half the probability |
 | **Merge** | `3` | Two squares holding the same piece, then an empty square both can reach | The two parts become one and their probabilities add up |
 
 A percentage on a piece is the chance that it is really on that square. No percentage means 100%.
 
-**Try it:** as White, press `2`, click the knight on g1, then f3 and h3. The knight is now 50% on f3 and 50% on h3. On your next turn, press `3`, click f3, then h3, then g1 (or another highlighted square) to bring it back together.
+Point at a piece to see more: a blue ring and a dashed line lead to the other squares it could be on, and a white arc leads to a piece it is entangled with.
+
+**Try it:** as White, press `2`, click the knight on g1, then f3 and h3. The knight is now 50% on f3 and 50% on h3. On your next turn, press `3`, click f3, then h3, then g1 (or another marked square) to bring it back together.
 
 Good to know:
 
@@ -324,7 +326,7 @@ Capturing is the only time the game checks where pieces really are:
 2. Then any pieces in the way are checked. If one is really there, the capture fails.
 3. Last, the target is checked. If it is there, you capture it. If not, your piece moves to the empty square (a pawn stays where it was).
 
-Your turn ends in every case. A 50% knight that attacks a 50% bishop therefore captures it 25% of the time.
+The board then shows a tick on each square where the piece was found and a cross where it was not. Your turn ends in every case. A 50% knight that attacks a 50% bishop therefore captures it 25% of the time.
 
 ### Keys
 
@@ -332,19 +334,21 @@ Your turn ends in every case. A 50% knight that attacks a 50% bishop therefore c
 | --- | --- |
 | `1` / `2` / `3` | Regular, Split, Merge |
 | `U` or `Z` | Undo the last move (human vs human only) |
-| `P` | Pause to review the match; `←` / `→` step through the moves, `P` continues |
+| `H` or `?` | Show or hide the rules, marks and keys |
+| `P` | Pause to review the match; `←` / `→` or **Prev** / **Next** step through the moves, `P` continues |
 | `E` | End the match now; it is stored without a winner |
-| `N` or `Enter` | New game, once the match is over |
+| `N` or `Enter` | New match, once the match is over |
 | `Esc` | Back to the menu; an unfinished match is stored without a winner |
+| `↑` / `↓` | Move through the menu, Settings, match setup and Past Records; in Settings and match setup, `←` / `→` change the row |
 | `F11` | Full screen on or off |
 
 ### Replay Old Matches
 
-Open **Past Records**, select a match with the mouse or `↑` / `↓`, and press `Enter` or **View Replay**. Step through it with `←` / `→`; `Esc` goes back. `Tab` switches between quantum matches and older classical games.
+Open **Past Records**, select a match with the mouse or `↑` / `↓`, and press `Enter` or **View Replay**, or double-click it. The mouse wheel scrolls the list. Step through the match with `←` / `→` or the buttons; `Esc` goes back. `Tab` switches between quantum matches and older classical games.
 
 ### Settings
 
-**Settings** changes the board theme, the piece set and the sound. Your choices are saved in `data/settings.json`.
+**Settings** changes the board theme, the piece set and the sound, and shows how the board will look. Your choices are saved in `data/settings.json`.
 
 ---
 
@@ -373,7 +377,8 @@ Open **Past Records**, select a match with the mouse or `↑` / `↓`, and press
 | `backend/ai/` | Bots and match runner |
 | `backend/database.py`, `backend/db_viewer.py` | Stored matches and the viewer for them |
 | `frontend/` | Pygame screens and command line |
-| `assets/` | Board, piece and sound files |
+| `frontend/ui/` | Colours, fonts, buttons, board marks and wording of the window, explained in [DESIGN.md](DESIGN.md) |
+| `assets/` | Board, piece, sound and font files |
 | `tests/` | Tests, described in [tests/README.md](tests/README.md) |
 | `QUANTUM_RULES.md` | The full rules |
 
