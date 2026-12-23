@@ -587,6 +587,52 @@ def _exact_king_loss_risk(engine: QuantumChessEngine, action: BotAction) -> floa
 	return risk
 
 
+def _max_opponent_promotion_probability(engine: QuantumChessEngine, action: BotAction) -> float:
+	from backend.ai.outcomes import exact_action_outcomes
+
+	mover = engine.board.turn
+	opponent = opponent_color(mover)
+	promo_row = 0 if opponent == Color.WHITE else 7
+	total = 0.0
+	outcomes = exact_action_outcomes(engine, action)
+	assert outcomes is not None
+	for prob, state in outcomes:
+		if state.board.winner is not None:
+			continue
+		pawn_ids = {
+			piece.piece_id
+			for piece in state.board.pieces.values()
+			if piece.color == opponent and piece.piece_type == PieceType.PAWN
+		}
+		if not pawn_ids:
+			continue
+		queens_before = sum(
+			1
+			for piece in state.board.pieces.values()
+			if piece.color == opponent and piece.piece_type == PieceType.QUEEN
+		)
+		worst = 0.0
+		for reply in enumerate_legal_actions(state, color=opponent):
+			if reply.piece_id not in pawn_ids or reply.target.row != promo_row:
+				continue
+			reply_outcomes = exact_action_outcomes(state, reply)
+			assert reply_outcomes is not None
+			promo_prob = sum(
+				rp
+				for rp, end_state in reply_outcomes
+				if sum(
+					1
+					for piece in end_state.board.pieces.values()
+					if piece.color == opponent and piece.piece_type == PieceType.QUEEN
+				)
+				> queens_before
+			)
+			if promo_prob > worst:
+				worst = promo_prob
+		total += prob * worst
+	return total
+
+
 def test_heuristic_v2_step1_king_risk_saves_attacked_king() -> None:
 	board = _empty_board()
 	_add_piece(board, PieceType.KING, Color.WHITE, "g1", piece_id="wk", has_moved=True)
@@ -608,8 +654,8 @@ def test_heuristic_v2_step1_king_risk_saves_attacked_king() -> None:
 	assert _exact_king_loss_risk(engine, decision.action) == 0.0
 	assert decision.chosen_score is None or decision.chosen_score > -1000.0
 
-	# Verify quantum blocker geometry risk directly: attacker's own branches do not block,
-	# one piece spanning multiple path squares uses (1 - sum(q)), and distinct pieces multiply.
+	# Verify quantum blocker geometry risk directly: one piece spanning multiple path
+	# squares uses (1 - sum(q)), and distinct blocking pieces multiply.
 	qboard = _empty_board(turn=Color.BLACK)
 	_add_piece(
 		qboard,
@@ -673,6 +719,69 @@ def test_heuristic_v2_step1_king_risk_saves_attacked_king() -> None:
 	_add_piece(blocked_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
 	assert bot._king_capture_risk(blocked_board, Color.BLACK) == 0.0
 
+	# Attacker's own branch on the path does not block: br@{a1: 0.75, b1: 0.25} attacks wk@g1 (1.0).
+	# Hand check: from a1 (0.75), br's own b1 (0.25) collapses away upon observing br@a1, so
+	# clear_prob = 1.0 and risk = 0.75 * 1.0 = 0.75 (from b1: 0.25 * 1.0 = 0.25; max = 0.75).
+	# If br@b1 erroneously blocked a1->g1, risk would drop to 0.75 * (1 - 0.25) = 0.5625.
+	attacker_self_board = _empty_board(turn=Color.BLACK)
+	_add_piece(attacker_self_board, PieceType.KING, Color.WHITE, "g1", piece_id="wk", has_moved=True)
+	_add_piece(
+		attacker_self_board,
+		PieceType.ROOK,
+		Color.BLACK,
+		"a1",
+		piece_id="br",
+		has_moved=True,
+		branches={Position.from_algebraic("a1"): 0.75, Position.from_algebraic("b1"): 0.25},
+	)
+	_add_piece(attacker_self_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	assert abs(bot._king_capture_risk(attacker_self_board, Color.BLACK) - 0.75) <= 1e-9
+
+	# King's own branch on the path does not block: br@a1 (1.0) attacks wk@{d1: 0.25, g1: 0.75}.
+	# Hand check: towards g1 (0.75) through wk's own d1 (0.25), absent-observation normalization
+	# cancels (1 - 0.25), giving 1.0 * 0.75 = 0.75 (towards d1: 0.25; max = 0.75).
+	# If wk@d1 erroneously blocked a1->g1, risk would drop to 0.75 * (1 - 0.25) = 0.5625.
+	king_self_board = _empty_board(turn=Color.BLACK)
+	_add_piece(
+		king_self_board,
+		PieceType.KING,
+		Color.WHITE,
+		"d1",
+		piece_id="wk",
+		has_moved=True,
+		branches={Position.from_algebraic("d1"): 0.25, Position.from_algebraic("g1"): 0.75},
+	)
+	_add_piece(king_self_board, PieceType.ROOK, Color.BLACK, "a1", piece_id="br", has_moved=True)
+	_add_piece(king_self_board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	assert abs(bot._king_capture_risk(king_self_board, Color.BLACK) - 0.75) <= 1e-9
+
+	# Pawn capture direction for both colours: one attacking and one non-attacking pawn each.
+	black_bot = build_controller("heuristic_v2", Color.BLACK, seed=1, move_time_limit_ms=250)
+
+	bp_attacks_wk = _empty_board(turn=Color.BLACK)
+	_add_piece(bp_attacks_wk, PieceType.KING, Color.WHITE, "e4", piece_id="wk", has_moved=True)
+	_add_piece(bp_attacks_wk, PieceType.PAWN, Color.BLACK, "d5", piece_id="bp", has_moved=True)
+	_add_piece(bp_attacks_wk, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	assert abs(bot._king_capture_risk(bp_attacks_wk, Color.BLACK) - 1.0) <= 1e-9
+
+	bp_misses_wk = _empty_board(turn=Color.BLACK)
+	_add_piece(bp_misses_wk, PieceType.KING, Color.WHITE, "e4", piece_id="wk", has_moved=True)
+	_add_piece(bp_misses_wk, PieceType.PAWN, Color.BLACK, "d3", piece_id="bp", has_moved=True)
+	_add_piece(bp_misses_wk, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	assert bot._king_capture_risk(bp_misses_wk, Color.BLACK) == 0.0
+
+	wp_attacks_bk = _empty_board(turn=Color.WHITE)
+	_add_piece(wp_attacks_bk, PieceType.KING, Color.BLACK, "e5", piece_id="bk", has_moved=True)
+	_add_piece(wp_attacks_bk, PieceType.PAWN, Color.WHITE, "d4", piece_id="wp", has_moved=True)
+	_add_piece(wp_attacks_bk, PieceType.KING, Color.WHITE, "a1", piece_id="wk", has_moved=True)
+	assert abs(black_bot._king_capture_risk(wp_attacks_bk, Color.WHITE) - 1.0) <= 1e-9
+
+	wp_misses_bk = _empty_board(turn=Color.WHITE)
+	_add_piece(wp_misses_bk, PieceType.KING, Color.BLACK, "e5", piece_id="bk", has_moved=True)
+	_add_piece(wp_misses_bk, PieceType.PAWN, Color.WHITE, "d6", piece_id="wp", has_moved=True)
+	_add_piece(wp_misses_bk, PieceType.KING, Color.WHITE, "a1", piece_id="wk", has_moved=True)
+	assert black_bot._king_capture_risk(wp_misses_bk, Color.WHITE) == 0.0
+
 
 def test_heuristic_v2_timed_replies_prioritize_opponent_promotion() -> None:
 	# Position 2 from review: quiet promotion b2->b1 must not be hidden by the 10-reply cap.
@@ -701,8 +810,8 @@ def test_heuristic_v2_timed_replies_prioritize_opponent_promotion() -> None:
 
 	decision = bot.choose_action(engine, actions)
 	assert decision.chosen_score is not None
-	if decision.action.short_label() == "regular:f1->f3":
-		assert decision.chosen_score < -90.0
+	assert decision.chosen_score > -40.0
+	assert _max_opponent_promotion_probability(engine, decision.action) < 1.0 - 1e-9
 
 	# Position where blocking the opponent's promotion is in the top 12 roots:
 	# Na3->b1 stops b2->b1=Q, whereas Na3->c4 only looks better if b2->b1 is cut at 10 replies.
@@ -720,6 +829,207 @@ def test_heuristic_v2_timed_replies_prioritize_opponent_promotion() -> None:
 	block_decision = block_bot.choose_action(block_engine, block_actions)
 	assert block_decision.action.piece_id == "wn"
 	assert block_decision.action.target == Position.from_algebraic("b1")
+
+
+def test_heuristic_v2_step1_promotion_by_capture_avoids_ranked_outside_top_12() -> None:
+	from backend.ai.outcomes import exact_action_outcomes
+
+	# White Bb1 blocks straight push b2->b1, so Black's only promotion is by capture (b2xc1=Q).
+	# White Pc2 traps Rc1 on rank 1 (zero center gain), while Ra4 has >12 center moves/splits,
+	# pushing every Rc1 escape move well outside the old top 12 (rank 63 under _fast_static_score).
+	board = _empty_board()
+	_add_piece(board, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(board, PieceType.BISHOP, Color.WHITE, "b1", piece_id="wb_b1", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "c1", piece_id="wr_c1", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.WHITE, "c2", piece_id="wp_c2", has_moved=True)
+	_add_piece(board, PieceType.ROOK, Color.WHITE, "a4", piece_id="wr_a4", has_moved=True)
+	_add_piece(board, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(board, PieceType.PAWN, Color.BLACK, "b2", piece_id="bp", has_moved=True)
+
+	engine = QuantumChessEngine(board, seed=1)
+	actions = enumerate_legal_actions(engine)
+	bot = build_controller("heuristic_v2", Color.WHITE, seed=1, move_time_limit_ms=500)
+
+	# Confirm that under the old score (without promotion threat), every escape falls outside top 12.
+	old_ranked = []
+	for action in actions:
+		outcomes = exact_action_outcomes(engine, action)
+		assert outcomes is not None
+		old_s1 = sum(p * bot._fast_static_score(oe, Color.BLACK) for p, oe in outcomes)
+		old_ranked.append((old_s1, action))
+	old_ranked.sort(key=lambda item: (-round(item[0], 9), item[1].short_label()))
+	first_escape_rank = next(
+		idx for idx, (_, action) in enumerate(old_ranked, 1) if action.piece_id == "wr_c1"
+	)
+	assert first_escape_rank > bot.max_root_candidates
+
+	decision = bot.choose_action(engine, actions)
+	assert decision.action.piece_id == "wr_c1"
+	assert decision.chosen_score is not None
+	assert decision.chosen_score > 100.0
+	assert _max_opponent_promotion_probability(engine, decision.action) == 0.0
+
+
+def test_heuristic_v2_step1_promotion_threat_geometry() -> None:
+	from backend.ai.evaluation import expected_material
+	from backend.ai.outcomes import exact_action_outcomes
+
+	white_bot = build_controller("heuristic_v2", Color.WHITE, seed=1, move_time_limit_ms=250)
+	black_bot = build_controller("heuristic_v2", Color.BLACK, seed=1, move_time_limit_ms=250)
+
+	# 1) Split pawn pushing straight to empty b1: engine promotes the whole piece without
+	#    observing the branch, yielding a deterministic 1.0 * 10 * (9 - 1) = 80.0 loss.
+	split_straight = _empty_board(turn=Color.BLACK)
+	_add_piece(split_straight, PieceType.KING, Color.WHITE, "h3", piece_id="wk", has_moved=True)
+	_add_piece(split_straight, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(
+		split_straight,
+		PieceType.PAWN,
+		Color.BLACK,
+		"b2",
+		piece_id="bp",
+		has_moved=True,
+		branches={Position.from_algebraic("b2"): 0.4, Position.from_algebraic("c4"): 0.6},
+	)
+	split_straight_engine = QuantumChessEngine(split_straight, seed=1)
+	push_action = next(
+		a
+		for a in enumerate_legal_actions(split_straight_engine, color=Color.BLACK)
+		if a.piece_id == "bp" and a.target == Position.from_algebraic("b1")
+	)
+	push_outcomes = exact_action_outcomes(split_straight_engine, push_action)
+	assert push_outcomes is not None
+	engine_push_loss = 10.0 * sum(
+		prob
+		* (
+			(expected_material(st.board, Color.BLACK) - expected_material(split_straight, Color.BLACK))
+			- (expected_material(st.board, Color.WHITE) - expected_material(split_straight, Color.WHITE))
+		)
+		for prob, st in push_outcomes
+	)
+	assert abs(engine_push_loss - 80.0) <= 1e-9
+	assert abs(white_bot._promotion_threat(split_straight, Color.BLACK) - 80.0) <= 1e-9
+	assert (
+		abs(
+			white_bot._step1_static_score(split_straight_engine, Color.BLACK)
+			- (white_bot._fast_static_score(split_straight_engine, Color.BLACK) - 80.0)
+		)
+		<= 1e-9
+	)
+
+	# 2) Split pawn capturing a split White rook diagonally while b1 is blocked:
+	#    0.4 * 0.5 * 10 * (9 - 1 + 5) = 26.0, matching exact engine outcomes.
+	split_capture = _empty_board(turn=Color.BLACK)
+	_add_piece(split_capture, PieceType.KING, Color.WHITE, "h3", piece_id="wk", has_moved=True)
+	_add_piece(
+		split_capture,
+		PieceType.ROOK,
+		Color.WHITE,
+		"a1",
+		piece_id="wr",
+		has_moved=True,
+		branches={Position.from_algebraic("a1"): 0.5, Position.from_algebraic("h1"): 0.5},
+	)
+	_add_piece(split_capture, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(split_capture, PieceType.KNIGHT, Color.BLACK, "b1", piece_id="bn", has_moved=True)
+	_add_piece(
+		split_capture,
+		PieceType.PAWN,
+		Color.BLACK,
+		"b2",
+		piece_id="bp",
+		has_moved=True,
+		branches={Position.from_algebraic("b2"): 0.4, Position.from_algebraic("c4"): 0.6},
+	)
+	split_capture_engine = QuantumChessEngine(split_capture, seed=1)
+	cap_action = next(
+		a
+		for a in enumerate_legal_actions(split_capture_engine, color=Color.BLACK)
+		if a.piece_id == "bp" and a.target == Position.from_algebraic("a1")
+	)
+	cap_outcomes = exact_action_outcomes(split_capture_engine, cap_action)
+	assert cap_outcomes is not None
+	engine_cap_loss = 10.0 * sum(
+		prob
+		* (
+			(expected_material(st.board, Color.BLACK) - expected_material(split_capture, Color.BLACK))
+			- (expected_material(st.board, Color.WHITE) - expected_material(split_capture, Color.WHITE))
+		)
+		for prob, st in cap_outcomes
+	)
+	assert abs(engine_cap_loss - 26.0) <= 1e-9
+	assert abs(white_bot._promotion_threat(split_capture, Color.BLACK) - 26.0) <= 1e-9
+	assert (
+		abs(
+			white_bot._step1_static_score(split_capture_engine, Color.BLACK)
+			- (white_bot._fast_static_score(split_capture_engine, Color.BLACK) - 26.0)
+		)
+		<= 1e-9
+	)
+
+	# 3) Partly occupied target square blocks straight pawn forward push completely in this engine.
+	partly_occ = _empty_board(turn=Color.BLACK)
+	_add_piece(partly_occ, PieceType.KING, Color.WHITE, "h3", piece_id="wk", has_moved=True)
+	_add_piece(
+		partly_occ,
+		PieceType.ROOK,
+		Color.WHITE,
+		"b1",
+		piece_id="wr",
+		has_moved=True,
+		branches={Position.from_algebraic("b1"): 0.5, Position.from_algebraic("f3"): 0.5},
+	)
+	_add_piece(partly_occ, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(partly_occ, PieceType.PAWN, Color.BLACK, "b2", piece_id="bp", has_moved=True)
+	partly_occ_engine = QuantumChessEngine(partly_occ, seed=1)
+	assert not any(
+		a.piece_id == "bp" and a.target == Position.from_algebraic("b1")
+		for a in enumerate_legal_actions(partly_occ_engine, color=Color.BLACK)
+	)
+	assert white_bot._promotion_threat(partly_occ, Color.BLACK) == 0.0
+	assert (
+		abs(
+			white_bot._step1_static_score(partly_occ_engine, Color.BLACK)
+			- white_bot._fast_static_score(partly_occ_engine, Color.BLACK)
+		)
+		<= 1e-9
+	)
+
+	# 4) Our king on the diagonal is excluded here (already priced by _king_capture_risk).
+	king_diag = _empty_board(turn=Color.BLACK)
+	_add_piece(king_diag, PieceType.KING, Color.WHITE, "a1", piece_id="wk", has_moved=True)
+	_add_piece(king_diag, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	_add_piece(king_diag, PieceType.KNIGHT, Color.BLACK, "b1", piece_id="bn", has_moved=True)
+	_add_piece(king_diag, PieceType.PAWN, Color.BLACK, "b2", piece_id="bp", has_moved=True)
+	assert white_bot._promotion_threat(king_diag, Color.BLACK) == 0.0
+	assert abs(white_bot._king_capture_risk(king_diag, Color.BLACK) - 1.0) <= 1e-9
+
+	# 5) Both colours: White pawn on rank 7 (row 1) threatening Black, plus wrong-rank pawns give 0.
+	white_promo = _empty_board(turn=Color.WHITE)
+	_add_piece(white_promo, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(white_promo, PieceType.PAWN, Color.WHITE, "b7", piece_id="wp", has_moved=True)
+	_add_piece(white_promo, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	assert abs(black_bot._promotion_threat(white_promo, Color.WHITE) - 80.0) <= 1e-9
+	_add_piece(white_promo, PieceType.ROOK, Color.BLACK, "c8", piece_id="br", has_moved=True)
+	assert abs(black_bot._promotion_threat(white_promo, Color.WHITE) - 130.0) <= 1e-9
+
+	wrong_rank_white = _empty_board(turn=Color.WHITE)
+	_add_piece(wrong_rank_white, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(wrong_rank_white, PieceType.PAWN, Color.WHITE, "b2", piece_id="wp", has_moved=True)
+	_add_piece(wrong_rank_white, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	assert black_bot._promotion_threat(wrong_rank_white, Color.WHITE) == 0.0
+
+	wrong_rank_black = _empty_board(turn=Color.BLACK)
+	_add_piece(wrong_rank_black, PieceType.KING, Color.WHITE, "h1", piece_id="wk", has_moved=True)
+	_add_piece(wrong_rank_black, PieceType.PAWN, Color.BLACK, "b7", piece_id="bp", has_moved=True)
+	_add_piece(wrong_rank_black, PieceType.KING, Color.BLACK, "h8", piece_id="bk", has_moved=True)
+	assert white_bot._promotion_threat(wrong_rank_black, Color.BLACK) == 0.0
+
+	# 6) Decided boards skip promotion threat in _step1_static_score.
+	decided = split_straight.copy()
+	decided.winner = Color.WHITE
+	decided_engine = QuantumChessEngine(decided, seed=1)
+	assert white_bot._step1_static_score(decided_engine, Color.BLACK) == 100000.0
 
 
 def test_heuristic_v2_timed_min_over_replies_decides_move() -> None:
@@ -1214,6 +1524,8 @@ def run_all_tests():
 	test_heuristic_v2_version_outcomes_and_anti_repetition()
 	test_heuristic_v2_step1_king_risk_saves_attacked_king()
 	test_heuristic_v2_timed_replies_prioritize_opponent_promotion()
+	test_heuristic_v2_step1_promotion_by_capture_avoids_ranked_outside_top_12()
+	test_heuristic_v2_step1_promotion_threat_geometry()
 	test_heuristic_v2_timed_min_over_replies_decides_move()
 	test_heuristic_v2_timed_outcome_probabilities_decide_move_and_score()
 	test_heuristic_v2_timed_falls_back_from_losing_root_on_timeout()

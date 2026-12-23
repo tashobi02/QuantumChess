@@ -10,6 +10,7 @@ from typing import Optional
 
 from backend.ai.actions import apply_action, enumerate_legal_actions
 from backend.ai.evaluation import (
+    PIECE_VALUES,
     center_control_score,
     expected_capture_value,
     expected_material,
@@ -24,6 +25,8 @@ from backend.quantum import QuantumBoard, QuantumChessEngine, RandomBernoulliSam
 from backend.quantum.constants import EPSILON
 from backend.quantum.geometry import is_sliding_piece, is_valid_geometry, squares_between
 from backend.state import PieceType, Position
+
+_MATERIAL_WEIGHT = 10.0
 
 
 @dataclass(frozen=True)
@@ -416,7 +419,7 @@ class HeuristicV2BotController:
             return -100000.0
         material_delta = expected_material(board, self.color) - expected_material(board, opponent)
         center_delta = center_control_score(board, self.color) - center_control_score(board, opponent)
-        return (10.0 * material_delta) + (1.8 * center_delta)
+        return (_MATERIAL_WEIGHT * material_delta) + (1.8 * center_delta)
 
     def _step1_static_score(self, engine: QuantumChessEngine, opponent: Color) -> float:
         score = self._fast_static_score(engine, opponent)
@@ -425,7 +428,65 @@ class HeuristicV2BotController:
         risk = self._king_capture_risk(engine.board, opponent)
         if risk > 0.0:
             score -= 100000.0 * risk
+        promo_loss = self._promotion_threat(engine.board, opponent)
+        if promo_loss > 0.0:
+            score -= promo_loss
         return score
+
+    def _promotion_threat(self, board: QuantumBoard, opponent: Color) -> float:
+        """Largest expected static-score loss from one immediate opponent pawn promotion."""
+        pre_promo_row = 1 if opponent == Color.WHITE else 6
+        promo_row = 0 if opponent == Color.WHITE else 7
+
+        candidates: list[tuple[Position, float, float]] = []
+        for piece in board.pieces.values():
+            if piece.color != opponent or piece.piece_type != PieceType.PAWN or piece.is_eliminated():
+                continue
+            for square, prob in piece.branches.items():
+                if square.row == pre_promo_row and prob > EPSILON:
+                    candidates.append((square, prob, piece.existence_probability()))
+
+        if not candidates:
+            return 0.0
+
+        promo_gain = PIECE_VALUES[PieceType.QUEEN] - PIECE_VALUES[PieceType.PAWN]
+        max_loss = 0.0
+
+        with board.occupancy_index():
+            for src, src_prob, total_prob in candidates:
+                # Straight push requires a completely empty target square in the engine
+                # (`board.occupied`), and `_auto_promote_if_needed` promotes the entire
+                # pawn to a queen without observing the moving branch.
+                ahead = Position(promo_row, src.col)
+                if not board.occupied(ahead):
+                    straight_loss = total_prob * _MATERIAL_WEIGHT * promo_gain
+                    if straight_loss > max_loss:
+                        max_loss = straight_loss
+
+                # Diagonal promotion capture observes attacker (src_prob) and defender
+                # (def_prob), promoting to a queen only when both succeed.
+                for dc in (-1, 1):
+                    diag_col = src.col + dc
+                    if diag_col < 0 or diag_col > 7:
+                        continue
+                    diag = Position(promo_row, diag_col)
+                    for defender, def_prob in board.pieces_at(diag):
+                        if (
+                            defender.color != self.color
+                            or defender.piece_type == PieceType.KING
+                            or def_prob <= EPSILON
+                        ):
+                            continue
+                        capture_loss = (
+                            src_prob
+                            * def_prob
+                            * _MATERIAL_WEIGHT
+                            * (promo_gain + PIECE_VALUES[defender.piece_type])
+                        )
+                        if capture_loss > max_loss:
+                            max_loss = capture_loss
+
+        return max_loss
 
     def _king_capture_risk(self, board: QuantumBoard, opponent: Color) -> float:
         """Largest single-capture probability that `opponent` can take our king."""
