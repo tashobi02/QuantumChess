@@ -460,10 +460,10 @@ class SettingsScreen:
 
 		self.back_button = Button(0, 0, 160, 50, "Back", self.button_font)
 		self.sound_button = Button(0, 0, 280, 60, "", self.button_font)
-		self.board_prev_button = Button(0, 0, 70, 60, "◀", self.button_font)
-		self.board_next_button = Button(0, 0, 70, 60, "▶", self.button_font)
-		self.piece_prev_button = Button(0, 0, 70, 60, "◀", self.button_font)
-		self.piece_next_button = Button(0, 0, 70, 60, "▶", self.button_font)
+		self.board_prev_button = Button(0, 0, 70, 60, "<", self.button_font)
+		self.board_next_button = Button(0, 0, 70, 60, ">", self.button_font)
+		self.piece_prev_button = Button(0, 0, 70, 60, "<", self.button_font)
+		self.piece_next_button = Button(0, 0, 70, 60, ">", self.button_font)
 
 		self._refresh_labels()
 		self.resize(screen)
@@ -1473,7 +1473,7 @@ class GameReplayScreen:
 			move_num = i + 1
 			color_text = "White" if move['color'] == 'white' else "Black"
 			notation = move['notation']
-			check_mark = " ✓" if move['is_checkmate'] else (" +" if move['is_check'] else "")
+			check_mark = " #" if move['is_checkmate'] else (" +" if move['is_check'] else "")
 			
 			# Draw move
 			move_text = f"{move_num}. {color_text}: {notation}{check_mark}"

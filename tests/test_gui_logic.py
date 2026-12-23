@@ -1,6 +1,7 @@
 """Headless tests for the Pygame screens."""
 
 import os
+from pathlib import Path
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
@@ -1697,3 +1698,12 @@ def test_leaving_a_quantum_replay_returns_to_the_quantum_list(make_display, monk
 	assert replays == [match_id, match_id]
 	assert [screen.view for screen in lists] == ["quantum"] * 3
 	assert database_bytes() == before
+
+
+def test_the_default_font_has_every_character_the_window_draws():
+	pygame.font.init()
+	font = pygame.font.Font(None, 20)  # used when JetBrains Mono is not installed
+	picture = lambda char: pygame.image.tobytes(font.render(char, True, "white"), "RGBA")
+	characters = {char for char in Path(app.__file__).read_text(encoding="utf-8") if ord(char) > 127}
+	# A character the font lacks is drawn as the same empty box as U+FFFF.
+	assert [char for char in sorted(characters) if picture(char) == picture("\uffff")] == []
