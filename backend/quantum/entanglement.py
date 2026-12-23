@@ -144,6 +144,45 @@ class EntanglementManager:
 
         self.prune_stale_rules()
 
+    def retarget_branch(
+        self,
+        piece_id: str,
+        old_square: Position,
+        new_square: Position,
+    ) -> None:
+        """Retarget links when a linked branch relocates intact to an empty square."""
+        if old_square == new_square:
+            return
+        deduped: List[EntanglementRule] = []
+        seen: Set[Tuple[str, Position, bool, str, Position]] = set()
+        for rule in self.board.entanglement_rules:
+            if rule.trigger_piece_id == piece_id and rule.trigger_square == old_square:
+                rule.trigger_square = new_square
+            if rule.affected_piece_id == piece_id and rule.affected_square == old_square:
+                rule.affected_square = new_square
+            key = (
+                rule.trigger_piece_id,
+                rule.trigger_square,
+                rule.trigger_present,
+                rule.affected_piece_id,
+                rule.affected_square,
+            )
+            if key not in seen:
+                seen.add(key)
+                deduped.append(rule)
+        self.board.entanglement_rules = deduped
+
+    def drop_branch_links(self, piece_id: str, square: Position) -> None:
+        """Drop links referencing one branch when it splits, divides, or merges."""
+        self.board.entanglement_rules = [
+            rule
+            for rule in self.board.entanglement_rules
+            if not (
+                (rule.trigger_piece_id == piece_id and rule.trigger_square == square)
+                or (rule.affected_piece_id == piece_id and rule.affected_square == square)
+            )
+        ]
+
     def transfer_piece_links(self, old_piece_id: str, new_piece_id: str) -> None:
         """Retarget links when promotion replaces a piece identity."""
         for rule in self.board.entanglement_rules:

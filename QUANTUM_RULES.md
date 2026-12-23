@@ -330,13 +330,20 @@ $$O_\beta = 1\ (\beta \text{ is at } m) \implies \text{remove pass branch at des
 
 $$O_\beta = 0\ (\beta \text{ is not at } m) \implies \text{remove blocked branch at source}$$
 
-For **multi-blocker** pass-through, the engine registers only present-state dependencies for each blocker:
+For **multi-blocker** pass-through — and for a **split move** whose two paths are blocked by different pieces or by the same piece on different squares — the engine registers only present-state dependencies for each blocker:
 
 $$O_{\beta_k}=1 \implies \text{remove pass branch at destination}$$
 
-while $O_{\beta_k}=0$ does not by itself prove the path was clear (other blockers may still block).
+while $O_{\beta_k}=0$ does not remove the source branch because another blocker (or another branch of the same blocker on the other split path) may still have contributed blocked mass there. When only one split path is blocked by a single blocker, or both split paths cross the same blocker on the same square, both present- and absent-state dependencies are registered.
 
 Whenever one of these removals occurs, global normalisation of the affected piece follows.
+
+**Tracking moved branches.** Links store piece IDs and squares. When a linked branch (trigger or affected) relocates intact to an empty square (classical move, castling, capture relocation, or pawn promotion), its links follow it to the new square (and new promoted ID). When a linked branch splits, divides via pass-through, or merges onto a square where the same piece already has a branch, links referencing that branch are dropped so stale rules cannot remove unrelated mass.
+
+**Model limits (one-way conditional links).** Pass-through links are one-way conditional branch-removal rules with per-piece renormalisation rather than a full joint whole-board state table. This has two consequences:
+
+- Observing the **moving piece** does not update the blocker's probability distribution.
+- Observing a **blocker** reproduces exact joint conditional probabilities for a whole piece over one path with a single blocker (and when both split paths share one blocker on one square). When multiple blockers share a source branch or the moving piece holds other unrelated branches, branch removal and renormalisation preserve the exact set of possible squares under blocker observation, but the renormalised weights can differ from exact joint odds (for example, after a split over two independent 50% blockers, observing one blocker absent keeps the source branch at $\frac{1}{2}$ and the two destinations at $\frac{1}{4}$ each, whereas the exact joint odds are $\frac{1}{2}, \frac{1}{4}, \frac{1}{4}$ on the clear destination, the other destination, and the source respectively).
 
 **Entanglement chains.** Pieces can be entangled with multiple other pieces simultaneously. Observing one piece anywhere in the chain can cascade through all entangled pieces, causing large-scale board-state changes in a single step.
 

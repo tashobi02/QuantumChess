@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from backend.quantum.board import QuantumBoard
 from backend.quantum.engine import QuantumChessEngine
+from backend.quantum.geometry import squares_between
 from backend.quantum.models import EntanglementRule
 from backend.state import Color, PieceType, Position
 
@@ -292,7 +293,7 @@ def test_split_pass_through_combines_source_blocked_mass_from_both_paths() -> No
     assert abs(rook.probability_at(Position.from_algebraic("d1")) - 0.175) < 1e-9
     assert abs(rook.probability_at(Position.from_algebraic("a1")) - 0.15) < 1e-9
     assert abs(rook.probability_at(Position.from_algebraic("h1")) - 0.5) < 1e-9
-    assert len(board.entanglement_rules) == 4
+    assert len(board.entanglement_rules) == 2
 
 
 def test_multi_blocker_pass_through_keeps_blocked_mass_at_source() -> None:
@@ -1247,3 +1248,704 @@ def test_failed_split_over_classical_blocker_without_history_leaves_board_unchan
     assert rook.has_moved is False
     assert board.entanglement_rules == []
     engine.validate_state()
+
+
+# ---------------------------------------------------------------------------
+# Brute-force joint-state helpers for small-board entanglement parity checks
+# ---------------------------------------------------------------------------
+def _joint_from_independent(
+    distributions: dict[str, dict[str, float]],
+) -> dict[tuple[tuple[str, str], ...], float]:
+    piece_ids = sorted(distributions.keys())
+    worlds: dict[tuple[tuple[str, str], ...], float] = {(): 1.0}
+    for piece_id in piece_ids:
+        next_worlds: dict[tuple[tuple[str, str], ...], float] = {}
+        for state, weight in worlds.items():
+            for sq, prob in distributions[piece_id].items():
+                key = state + ((piece_id, sq),)
+                next_worlds[key] = next_worlds.get(key, 0.0) + weight * prob
+        worlds = next_worlds
+    return worlds
+
+
+def _joint_step_move(
+    state: tuple[tuple[str, str], ...],
+    piece_id: str,
+    source: str,
+    target: str,
+) -> tuple[tuple[str, str], ...]:
+    mapping = dict(state)
+    if mapping.get(piece_id) != source:
+        return state
+    intermediate = {
+        sq.to_algebraic()
+        for sq in squares_between(Position.from_algebraic(source), Position.from_algebraic(target))
+    }
+    occupied_by_other = {sq for pid, sq in mapping.items() if pid != piece_id}
+    if intermediate & occupied_by_other:
+        return state
+    mapping[piece_id] = target
+    return tuple(sorted(mapping.items()))
+
+
+def _joint_classical_move(
+    worlds: dict[tuple[tuple[str, str], ...], float],
+    piece_id: str,
+    source: str,
+    target: str,
+) -> dict[tuple[tuple[str, str], ...], float]:
+    result: dict[tuple[tuple[str, str], ...], float] = {}
+    for state, weight in worlds.items():
+        next_state = _joint_step_move(state, piece_id, source, target)
+        result[next_state] = result.get(next_state, 0.0) + weight
+    return result
+
+
+def _joint_split_move(
+    worlds: dict[tuple[tuple[str, str], ...], float],
+    piece_id: str,
+    source: str,
+    target_a: str,
+    target_b: str,
+) -> dict[tuple[tuple[str, str], ...], float]:
+    result: dict[tuple[tuple[str, str], ...], float] = {}
+    for state, weight in worlds.items():
+        if dict(state).get(piece_id) != source:
+            result[state] = result.get(state, 0.0) + weight
+            continue
+        for target in (target_a, target_b):
+            next_state = _joint_step_move(state, piece_id, source, target)
+            result[next_state] = result.get(next_state, 0.0) + weight / 2.0
+    return result
+
+
+def _joint_condition(
+    worlds: dict[tuple[tuple[str, str], ...], float],
+    piece_id: str,
+    square: str,
+    present: bool,
+) -> dict[tuple[tuple[str, str], ...], float]:
+    filtered = {
+        state: weight
+        for state, weight in worlds.items()
+        if (dict(state).get(piece_id) == square) == present and weight > 0.0
+    }
+    total = sum(filtered.values())
+    assert total > 0.0, f"Condition {piece_id}@{square}={present} has zero probability"
+    return {state: weight / total for state, weight in filtered.items()}
+
+
+def _joint_marginal(
+    worlds: dict[tuple[tuple[str, str], ...], float],
+    piece_id: str,
+) -> dict[str, float]:
+    marginal: dict[str, float] = {}
+    for state, weight in worlds.items():
+        if weight <= 1e-12:
+            continue
+        sq = dict(state)[piece_id]
+        marginal[sq] = marginal.get(sq, 0.0) + weight
+    return marginal
+
+
+def _piece_marginal(piece) -> dict[str, float]:
+    return {sq.to_algebraic(): prob for sq, prob in piece.branches.items() if prob > 1e-12}
+
+
+def _assert_marginals_close(actual: dict[str, float], expected: dict[str, float], tol: float = 1e-9) -> None:
+    assert set(actual.keys()) == set(expected.keys()), f"Support mismatch: {actual} vs {expected}"
+    for sq, exp_prob in expected.items():
+        assert abs(actual[sq] - exp_prob) <= tol, f"Prob mismatch at {sq}: {actual[sq]} vs {exp_prob}"
+
+
+def test_single_blocker_pass_through_matches_brute_force_exact() -> None:
+    for q in (0.5, 0.25):
+        worlds = _joint_from_independent(
+            {
+                "wr1": {"a1": 1.0},
+                "bn1": {"a2": q, "h8": 1.0 - q},
+            }
+        )
+        worlds = _joint_classical_move(worlds, "wr1", "a1", "a4")
+
+        for present in (True, False):
+            board = _empty_board()
+            rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+            blocker = _add_piece(
+                board,
+                PieceType.KNIGHT,
+                Color.BLACK,
+                "a2",
+                piece_id="bn1",
+                branches={
+                    Position.from_algebraic("a2"): q,
+                    Position.from_algebraic("h8"): 1.0 - q,
+                },
+            )
+            engine = QuantumChessEngine(board)
+            assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+            _assert_marginals_close(_piece_marginal(rook), _joint_marginal(worlds, "wr1"))
+
+            events: List[str] = []
+            engine._apply_observation(blocker, Position.from_algebraic("a2"), present, events)
+            expected = _joint_marginal(_joint_condition(worlds, "bn1", "a2", present), "wr1")
+            _assert_marginals_close(_piece_marginal(rook), expected)
+            engine.validate_state()
+
+
+def test_split_with_different_blockers_matches_brute_force_support() -> None:
+    worlds = _joint_from_independent(
+        {
+            "wr1": {"a1": 1.0},
+            "bb1": {"a2": 0.5, "h8": 0.5},
+            "bn1": {"b1": 0.5, "g8": 0.5},
+        }
+    )
+    worlds = _joint_split_move(worlds, "wr1", "a1", "a4", "d1")
+
+    for obs_piece_id, obs_sq in (("bb1", "a2"), ("bn1", "b1")):
+        for present in (True, False):
+            board = _empty_board()
+            rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+            _add_piece(
+                board,
+                PieceType.BISHOP,
+                Color.BLACK,
+                "a2",
+                piece_id="bb1",
+                branches={
+                    Position.from_algebraic("a2"): 0.5,
+                    Position.from_algebraic("h8"): 0.5,
+                },
+            )
+            _add_piece(
+                board,
+                PieceType.KNIGHT,
+                Color.BLACK,
+                "b1",
+                piece_id="bn1",
+                branches={
+                    Position.from_algebraic("b1"): 0.5,
+                    Position.from_algebraic("g8"): 0.5,
+                },
+            )
+            engine = QuantumChessEngine(board)
+            outcome = engine.split_move(
+                "wr1",
+                Position.from_algebraic("a1"),
+                Position.from_algebraic("a4"),
+                Position.from_algebraic("d1"),
+            )
+            assert outcome.success
+            assert len(board.entanglement_rules) == 2
+            _assert_marginals_close(_piece_marginal(rook), _joint_marginal(worlds, "wr1"))
+
+            obs_piece = board.get_piece(obs_piece_id)
+            assert obs_piece is not None
+            events: List[str] = []
+            engine._apply_observation(obs_piece, Position.from_algebraic(obs_sq), present, events)
+
+            expected = _joint_marginal(_joint_condition(worlds, obs_piece_id, obs_sq, present), "wr1")
+            assert set(_piece_marginal(rook).keys()) == set(expected.keys())
+            engine.validate_state()
+
+
+def test_split_with_same_blocker_on_different_squares_preserves_source_branch() -> None:
+    worlds = _joint_from_independent(
+        {
+            "wr1": {"a1": 1.0},
+            "bn1": {"a2": 0.5, "b1": 0.5},
+        }
+    )
+    worlds = _joint_split_move(worlds, "wr1", "a1", "a4", "d1")
+
+    for present in (True, False):
+        board = _empty_board()
+        rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+        knight = _add_piece(
+            board,
+            PieceType.KNIGHT,
+            Color.BLACK,
+            "a2",
+            piece_id="bn1",
+            branches={
+                Position.from_algebraic("a2"): 0.5,
+                Position.from_algebraic("b1"): 0.5,
+            },
+        )
+        engine = QuantumChessEngine(board)
+        outcome = engine.split_move(
+            "wr1",
+            Position.from_algebraic("a1"),
+            Position.from_algebraic("a4"),
+            Position.from_algebraic("d1"),
+        )
+        assert outcome.success
+        assert len(board.entanglement_rules) == 2
+        _assert_marginals_close(_piece_marginal(rook), _joint_marginal(worlds, "wr1"))
+
+        events: List[str] = []
+        engine._apply_observation(knight, Position.from_algebraic("a2"), present, events)
+
+        expected = _joint_marginal(_joint_condition(worlds, "bn1", "a2", present), "wr1")
+        assert set(_piece_marginal(rook).keys()) == set(expected.keys())
+        assert rook.probability_at(Position.from_algebraic("a1")) > 0.0
+        engine.validate_state()
+
+
+def test_split_with_same_blocker_on_same_square_matches_brute_force_exact() -> None:
+    worlds = _joint_from_independent(
+        {
+            "wr1": {"a1": 1.0},
+            "bn1": {"a2": 0.5, "h8": 0.5},
+        }
+    )
+    worlds = _joint_split_move(worlds, "wr1", "a1", "a4", "a5")
+
+    for present in (True, False):
+        board = _empty_board()
+        rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+        knight = _add_piece(
+            board,
+            PieceType.KNIGHT,
+            Color.BLACK,
+            "a2",
+            piece_id="bn1",
+            branches={
+                Position.from_algebraic("a2"): 0.5,
+                Position.from_algebraic("h8"): 0.5,
+            },
+        )
+        engine = QuantumChessEngine(board)
+        outcome = engine.split_move(
+            "wr1",
+            Position.from_algebraic("a1"),
+            Position.from_algebraic("a4"),
+            Position.from_algebraic("a5"),
+        )
+        assert outcome.success
+        assert len(board.entanglement_rules) == 3
+
+        events: List[str] = []
+        engine._apply_observation(knight, Position.from_algebraic("a2"), present, events)
+        expected = _joint_marginal(_joint_condition(worlds, "bn1", "a2", present), "wr1")
+        _assert_marginals_close(_piece_marginal(rook), expected)
+        engine.validate_state()
+
+
+def test_moved_blocker_retargets_on_relocation_and_matches_brute_force() -> None:
+    worlds = _joint_from_independent(
+        {
+            "wr1": {"a1": 1.0},
+            "bn1": {"a2": 0.5, "h8": 0.5},
+        }
+    )
+    worlds = _joint_classical_move(worlds, "wr1", "a1", "a4")
+    worlds = _joint_classical_move(worlds, "bn1", "a2", "c3")
+
+    for obs_sq in ("c3", "h8"):
+        for present in (True, False):
+            board = _empty_board()
+            rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+            knight = _add_piece(
+                board,
+                PieceType.KNIGHT,
+                Color.BLACK,
+                "a2",
+                piece_id="bn1",
+                branches={
+                    Position.from_algebraic("a2"): 0.5,
+                    Position.from_algebraic("h8"): 0.5,
+                },
+            )
+            engine = QuantumChessEngine(board)
+            assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+            assert engine.classical_move("bn1", Position.from_algebraic("a2"), Position.from_algebraic("c3")).success
+            assert len(board.entanglement_rules) == 2
+
+            events: List[str] = []
+            engine._apply_observation(knight, Position.from_algebraic(obs_sq), present, events)
+            expected = _joint_marginal(_joint_condition(worlds, "bn1", obs_sq, present), "wr1")
+            _assert_marginals_close(_piece_marginal(rook), expected)
+            engine.validate_state()
+
+
+def test_moved_blocker_drops_links_on_split_merge_and_pass_through() -> None:
+    # Blocker splits linked branch -> links dropped.
+    board_split = _empty_board()
+    _add_piece(board_split, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    _add_piece(
+        board_split,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("h8"): 0.5,
+        },
+    )
+    eng_split = QuantumChessEngine(board_split)
+    assert eng_split.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+    assert eng_split.split_move(
+        "bn1",
+        Position.from_algebraic("a2"),
+        Position.from_algebraic("b4"),
+        Position.from_algebraic("c3"),
+    ).success
+    assert board_split.entanglement_rules == []
+
+    # Blocker explicit merge onto linked square -> links dropped.
+    board_merge = _empty_board()
+    rook_m = _add_piece(board_merge, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    knight_m = _add_piece(
+        board_merge,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.25,
+            Position.from_algebraic("c3"): 0.25,
+            Position.from_algebraic("h8"): 0.5,
+        },
+    )
+    eng_merge = QuantumChessEngine(board_merge)
+    assert eng_merge.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+    assert eng_merge.merge_move(
+        "bn1",
+        Position.from_algebraic("a2"),
+        Position.from_algebraic("c3"),
+        Position.from_algebraic("a2"),
+    ).success
+    assert board_merge.entanglement_rules == []
+    events_m: List[str] = []
+    eng_merge._apply_observation(knight_m, Position.from_algebraic("a2"), True, events_m)
+    assert rook_m.probability_at(Position.from_algebraic("a4")) == 0.75
+
+    # Blocker implicit merge onto linked square -> links dropped.
+    board_imp = _empty_board()
+    rook_i = _add_piece(board_imp, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    knight_i = _add_piece(
+        board_imp,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.25,
+            Position.from_algebraic("c3"): 0.25,
+            Position.from_algebraic("h8"): 0.5,
+        },
+    )
+    eng_imp = QuantumChessEngine(board_imp)
+    assert eng_imp.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+    assert eng_imp.classical_move("bn1", Position.from_algebraic("c3"), Position.from_algebraic("a2")).success
+    assert board_imp.entanglement_rules == []
+    events_i: List[str] = []
+    eng_imp._apply_observation(knight_i, Position.from_algebraic("a2"), True, events_i)
+    assert rook_i.probability_at(Position.from_algebraic("a4")) == 0.75
+
+    # Blocker divides via pass-through -> old links on blocker@a2 dropped.
+    board_pt = _empty_board()
+    rook_pt = _add_piece(board_pt, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    blocker_rook = _add_piece(
+        board_pt,
+        PieceType.ROOK,
+        Color.BLACK,
+        "a2",
+        piece_id="br1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("h8"): 0.5,
+        },
+    )
+    _add_piece(
+        board_pt,
+        PieceType.KNIGHT,
+        Color.WHITE,
+        "c2",
+        piece_id="wn1",
+        branches={
+            Position.from_algebraic("c2"): 0.5,
+            Position.from_algebraic("g6"): 0.5,
+        },
+    )
+    eng_pt = QuantumChessEngine(board_pt)
+    assert eng_pt.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+    assert eng_pt.classical_move("br1", Position.from_algebraic("a2"), Position.from_algebraic("e2")).success
+    assert not any(
+        rule.trigger_piece_id == "br1" and rule.affected_piece_id == "wr1"
+        for rule in board_pt.entanglement_rules
+    )
+    events_pt: List[str] = []
+    eng_pt._apply_observation(blocker_rook, Position.from_algebraic("a2"), False, events_pt)
+    assert rook_pt.probability_at(Position.from_algebraic("a1")) == 0.5
+    assert rook_pt.probability_at(Position.from_algebraic("a4")) == 0.5
+
+
+def test_moved_mover_retargets_and_drops_links_across_move_types() -> None:
+    # Mover relocates pass branch a4 -> d4 and blocked branch a1 -> d1.
+    worlds = _joint_from_independent(
+        {
+            "wr1": {"a1": 1.0},
+            "bn1": {"a2": 0.5, "h8": 0.5},
+        }
+    )
+    worlds = _joint_classical_move(worlds, "wr1", "a1", "a4")
+    worlds = _joint_classical_move(worlds, "wr1", "a4", "d4")
+    worlds = _joint_classical_move(worlds, "wr1", "a1", "d1")
+
+    for present in (True, False):
+        board = _empty_board()
+        rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+        knight = _add_piece(
+            board,
+            PieceType.KNIGHT,
+            Color.BLACK,
+            "a2",
+            piece_id="bn1",
+            branches={
+                Position.from_algebraic("a2"): 0.5,
+                Position.from_algebraic("h8"): 0.5,
+            },
+        )
+        engine = QuantumChessEngine(board)
+        assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+        board.turn = Color.WHITE
+        assert engine.classical_move("wr1", Position.from_algebraic("a4"), Position.from_algebraic("d4")).success
+        board.turn = Color.WHITE
+        assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("d1")).success
+        assert len(board.entanglement_rules) == 2
+
+        events: List[str] = []
+        engine._apply_observation(knight, Position.from_algebraic("a2"), present, events)
+        expected = _joint_marginal(_joint_condition(worlds, "bn1", "a2", present), "wr1")
+        _assert_marginals_close(_piece_marginal(rook), expected)
+        engine.validate_state()
+
+    # Mover implicit merge onto linked source branch drops source link while keeping pass link.
+    board_m = _empty_board()
+    rook_m = _add_piece(
+        board_m,
+        PieceType.ROOK,
+        Color.WHITE,
+        "a1",
+        piece_id="wr1",
+        branches={
+            Position.from_algebraic("a1"): 0.5,
+            Position.from_algebraic("h1"): 0.5,
+        },
+    )
+    knight_m = _add_piece(
+        board_m,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("h8"): 0.5,
+        },
+    )
+    eng_m = QuantumChessEngine(board_m)
+    assert eng_m.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+    board_m.turn = Color.WHITE
+    assert eng_m.classical_move("wr1", Position.from_algebraic("h1"), Position.from_algebraic("a1")).success
+    assert len(board_m.entanglement_rules) == 1
+    assert board_m.entanglement_rules[0].affected_square == Position.from_algebraic("a4")
+    events_m: List[str] = []
+    eng_m._apply_observation(knight_m, Position.from_algebraic("a2"), False, events_m)
+    assert rook_m.probability_at(Position.from_algebraic("a1")) == 0.75
+    assert rook_m.probability_at(Position.from_algebraic("a4")) == 0.25
+
+
+def test_moved_blocker_pawn_tracks_links_through_promotion_and_en_passant() -> None:
+    # Blocker pawn relocates to back rank and auto-promotes: link follows both square and id.
+    for present in (True, False):
+        board = _empty_board()
+        rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a2", piece_id="wr1")
+        _add_piece(
+            board,
+            PieceType.PAWN,
+            Color.BLACK,
+            "b2",
+            piece_id="bp1",
+            branches={
+                Position.from_algebraic("b2"): 0.5,
+                Position.from_algebraic("g7"): 0.5,
+            },
+        )
+        engine = QuantumChessEngine(board)
+        assert engine.classical_move("wr1", Position.from_algebraic("a2"), Position.from_algebraic("d2")).success
+        promo = engine.classical_move("bp1", Position.from_algebraic("b2"), Position.from_algebraic("b1"))
+        assert promo.success and promo.promoted_piece_id is not None
+        promoted_queen = board.get_piece(promo.promoted_piece_id)
+        assert promoted_queen is not None
+        assert len(board.entanglement_rules) == 2
+
+        events: List[str] = []
+        engine._apply_observation(promoted_queen, Position.from_algebraic("b1"), present, events)
+        if present:
+            assert rook.probability_at(Position.from_algebraic("a2")) == 1.0
+        else:
+            assert rook.probability_at(Position.from_algebraic("d2")) == 1.0
+        engine.validate_state()
+
+    # Blocker pawn double-pushes (retargets link) and is observed via en passant capture.
+    for defender_present in (True, False):
+        board_ep = _empty_board()
+        rook_ep = _add_piece(board_ep, PieceType.ROOK, Color.WHITE, "c7", piece_id="wr1")
+        _add_piece(board_ep, PieceType.PAWN, Color.WHITE, "e5", piece_id="wp1")
+        _add_piece(
+            board_ep,
+            PieceType.PAWN,
+            Color.BLACK,
+            "d7",
+            piece_id="bp1",
+            branches={
+                Position.from_algebraic("d7"): 0.5,
+                Position.from_algebraic("a7"): 0.5,
+            },
+        )
+        engine_ep = QuantumChessEngine(board_ep, sampler=ScriptedSampler([True, defender_present]))
+        assert engine_ep.classical_move("wr1", Position.from_algebraic("c7"), Position.from_algebraic("f7")).success
+        assert engine_ep.classical_move("bp1", Position.from_algebraic("d7"), Position.from_algebraic("d5")).success
+        assert len(board_ep.entanglement_rules) == 2
+
+        ep_capture = engine_ep.capture("wp1", Position.from_algebraic("e5"), Position.from_algebraic("d6"))
+        assert ep_capture.success
+        assert ep_capture.capture_succeeded is defender_present
+        if defender_present:
+            assert rook_ep.probability_at(Position.from_algebraic("c7")) == 1.0
+        else:
+            assert rook_ep.probability_at(Position.from_algebraic("f7")) == 1.0
+        engine_ep.validate_state()
+
+
+def test_sequential_pass_through_and_mover_split_merge_link_lifecycle() -> None:
+    # Sequential pass-through from the blocked source branch:
+    # wr1 a1->a4 over bn1@a2, then wr1 a1->d1 over bb1@b1.
+    worlds = _joint_from_independent(
+        {
+            "wr1": {"a1": 1.0},
+            "bn1": {"a2": 0.5, "h8": 0.5},
+            "bb1": {"b1": 0.5, "g8": 0.5},
+        }
+    )
+    worlds = _joint_classical_move(worlds, "wr1", "a1", "a4")
+    worlds = _joint_classical_move(worlds, "wr1", "a1", "d1")
+
+    for obs_piece_id, obs_sq, present in (
+        ("bb1", "b1", True),
+        ("bb1", "b1", False),
+        ("bn1", "a2", True),
+    ):
+        board = _empty_board()
+        rook = _add_piece(board, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+        _add_piece(
+            board,
+            PieceType.KNIGHT,
+            Color.BLACK,
+            "a2",
+            piece_id="bn1",
+            branches={
+                Position.from_algebraic("a2"): 0.5,
+                Position.from_algebraic("h8"): 0.5,
+            },
+        )
+        _add_piece(
+            board,
+            PieceType.BISHOP,
+            Color.BLACK,
+            "b1",
+            piece_id="bb1",
+            branches={
+                Position.from_algebraic("b1"): 0.5,
+                Position.from_algebraic("g8"): 0.5,
+            },
+        )
+        engine = QuantumChessEngine(board)
+        assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+        board.turn = Color.WHITE
+        assert engine.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("d1")).success
+        # Old link on wr1@a1 from bn1@a2 was dropped when wr1@a1 divided via pass-through.
+        assert not any(
+            r.trigger_piece_id == "bn1" and r.affected_square == Position.from_algebraic("a1")
+            for r in board.entanglement_rules
+        )
+
+        obs_piece = board.get_piece(obs_piece_id)
+        assert obs_piece is not None
+        events: List[str] = []
+        engine._apply_observation(obs_piece, Position.from_algebraic(obs_sq), present, events)
+        expected = _joint_marginal(_joint_condition(worlds, obs_piece_id, obs_sq, present), "wr1")
+        assert set(_piece_marginal(rook).keys()) == set(expected.keys())
+        engine.validate_state()
+
+    # Mover splits its linked a4 branch: link on a4 drops, link on a1 stays.
+    board_sp = _empty_board()
+    rook_sp = _add_piece(board_sp, PieceType.ROOK, Color.WHITE, "a1", piece_id="wr1")
+    knight_sp = _add_piece(
+        board_sp,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("h8"): 0.5,
+        },
+    )
+    eng_sp = QuantumChessEngine(board_sp)
+    assert eng_sp.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+    board_sp.turn = Color.WHITE
+    assert eng_sp.split_move(
+        "wr1",
+        Position.from_algebraic("a4"),
+        Position.from_algebraic("d4"),
+        Position.from_algebraic("a6"),
+    ).success
+    assert len(board_sp.entanglement_rules) == 1
+    assert board_sp.entanglement_rules[0].affected_square == Position.from_algebraic("a1")
+    events_sp: List[str] = []
+    eng_sp._apply_observation(knight_sp, Position.from_algebraic("a2"), False, events_sp)
+    assert rook_sp.probability_at(Position.from_algebraic("a1")) == 0.0
+    assert rook_sp.probability_at(Position.from_algebraic("d4")) == 0.5
+    assert rook_sp.probability_at(Position.from_algebraic("a6")) == 0.5
+
+    # Mover explicit merge drops links on merged branches while keeping unrelated branch links.
+    board_mg = _empty_board()
+    _add_piece(
+        board_mg,
+        PieceType.ROOK,
+        Color.WHITE,
+        "a1",
+        piece_id="wr1",
+        branches={
+            Position.from_algebraic("a1"): 0.5,
+            Position.from_algebraic("h1"): 0.5,
+        },
+    )
+    _add_piece(
+        board_mg,
+        PieceType.KNIGHT,
+        Color.BLACK,
+        "a2",
+        piece_id="bn1",
+        branches={
+            Position.from_algebraic("a2"): 0.5,
+            Position.from_algebraic("h8"): 0.5,
+        },
+    )
+    eng_mg = QuantumChessEngine(board_mg)
+    assert eng_mg.classical_move("wr1", Position.from_algebraic("a1"), Position.from_algebraic("a4")).success
+    board_mg.turn = Color.WHITE
+    assert eng_mg.merge_move(
+        "wr1",
+        Position.from_algebraic("a1"),
+        Position.from_algebraic("h1"),
+        Position.from_algebraic("d1"),
+    ).success
+    assert len(board_mg.entanglement_rules) == 1
+    assert board_mg.entanglement_rules[0].affected_square == Position.from_algebraic("a4")

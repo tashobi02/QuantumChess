@@ -506,6 +506,7 @@ class QuantumChessEngine:
             piece.remove_square(source)
             for destination, probability in split_additions:
                 piece.add_probability(destination, probability)
+            self.entanglement.drop_branch_links(piece.piece_id, source)
             for blocker_piece_id, blocker_square, pass_square, blocked_square, include_absent in split_dependencies:
                 self.entanglement.register_pass_through_dependency(
                     blocker_piece_id=blocker_piece_id,
@@ -596,6 +597,8 @@ class QuantumChessEngine:
             piece.add_probability(target, p_a + p_b)
             piece.has_moved = True
             validate_piece(piece)
+            self.entanglement.drop_branch_links(piece.piece_id, source_a)
+            self.entanglement.drop_branch_links(piece.piece_id, source_b)
         except QuantumRuleError as exc:
             self.undo_move()
             return MoveOutcome(False, str(exc))
@@ -853,6 +856,8 @@ class QuantumChessEngine:
         rook.has_moved = True
         validate_piece(king)
         validate_piece(rook)
+        self.entanglement.retarget_branch(king.piece_id, source, target)
+        self.entanglement.retarget_branch(rook.piece_id, rook_source, rook_target)
         events.append(
             f"Castled king {source.to_algebraic()}->{target.to_algebraic()} and rook "
             f"{rook_source.to_algebraic()}->{rook_target.to_algebraic()}."
@@ -952,6 +957,8 @@ class QuantumChessEngine:
         rook.has_moved = True
         validate_piece(king)
         validate_piece(rook)
+        self.entanglement.drop_branch_links(king.piece_id, source)
+        self.entanglement.drop_branch_links(rook.piece_id, rook_source)
         events.append(
             f"Split-castled king into {castling_target.to_algebraic()} and {other_target.to_algebraic()} "
             f"with rook split between {rook_source.to_algebraic()} and {rook_target.to_algebraic()}."
@@ -1047,6 +1054,9 @@ class QuantumChessEngine:
         validate_piece(king)
         validate_piece(rook_a)
         validate_piece(rook_b)
+        self.entanglement.drop_branch_links(king.piece_id, source)
+        self.entanglement.drop_branch_links(rook_a.piece_id, rook_source_a)
+        self.entanglement.drop_branch_links(rook_b.piece_id, rook_source_b)
         events.append(
             f"Split-castled king to {target_a.to_algebraic()} and {target_b.to_algebraic()} with rooks "
             f"{rook_source_a.to_algebraic()}|{rook_target_a.to_algebraic()} and "
@@ -1112,9 +1122,21 @@ class QuantumChessEngine:
             split_probability,
         )
 
+        dependencies = dependencies_a + dependencies_b
+        # When more than one (blocker, square) can leave blocked mass at source,
+        # observing a single blocker absent does not rule out the source branch.
+        unique_blockers = {
+            (blocker_id, blocker_sq) for blocker_id, blocker_sq, _, _, _ in dependencies
+        }
+        if len(unique_blockers) > 1:
+            dependencies = [
+                (blocker_id, blocker_sq, pass_sq, blocked_sq, False)
+                for blocker_id, blocker_sq, pass_sq, blocked_sq, _ in dependencies
+            ]
+
         additions = additions_a + additions_b
         self._validate_split_distribution(piece, source, additions)
-        return additions, dependencies_a + dependencies_b, events_a + events_b
+        return additions, dependencies, events_a + events_b
 
     def _split_path_distribution(
         self,
@@ -1231,11 +1253,14 @@ class QuantumChessEngine:
         validate_piece(piece)
         piece.has_moved = True
         if preexisting_target > EPSILON:
+            self.entanglement.drop_branch_links(piece.piece_id, source)
+            self.entanglement.drop_branch_links(piece.piece_id, target)
             events.append(
                 f"Implicit merge at {target.to_algebraic()} for {piece.piece_id}; "
                 f"combined probability is now {piece.probability_at(target):.3f}."
             )
         else:
+            self.entanglement.retarget_branch(piece.piece_id, source, target)
             events.append(
                 f"Moved branch of {piece.piece_id} from {source.to_algebraic()} to {target.to_algebraic()}."
             )
@@ -1267,6 +1292,7 @@ class QuantumChessEngine:
             piece.remove_square(source)
             piece.add_probability(target, pass_probability)
             piece.add_probability(source, blocked_probability)
+            self.entanglement.drop_branch_links(piece.piece_id, source)
             self.entanglement.register_pass_through_dependency(
                 blocker_piece_id=blocker_piece.piece_id,
                 blocker_square=blocker_square,
@@ -1292,6 +1318,7 @@ class QuantumChessEngine:
             piece.remove_square(source)
             piece.add_probability(target, pass_probability)
             piece.add_probability(source, blocked_probability)
+            self.entanglement.drop_branch_links(piece.piece_id, source)
             for blocker_square, blocker_piece, _ in blockers:
                 self.entanglement.register_pass_through_dependency(
                     blocker_piece_id=blocker_piece.piece_id,
