@@ -10,7 +10,7 @@ No external design reference or copied design content is used for this trial.
 ## UI brief for implementation plan v2 (W3.0)
 
 Status: APPLICABLE to the GUI tasks of implementation plan v2: W3.4, W3.5, W3.6, W3.7, W3.8, W3.9,
-W5.2 and W5.3. All of them change behaviour, speed or stored data. None is a redesign.
+W3.9b, W5.2 and W5.3. All of them change behaviour, speed or stored data. None is a redesign.
 
 ### Screens and states
 
@@ -18,10 +18,10 @@ W5.2 and W5.3. All of them change behaviour, speed or stored data. None is a red
 |---|---|---|
 | Main menu | idle, hover, one click, held button | W3.4 |
 | Settings | saved values loaded; missing or corrupt settings file falls back to the defaults | W3.4, W3.8 |
-| Match setup | random seed, manual seed, invalid seed with a visible message, time limits without "Off" | W3.4 |
-| Quantum match | human turn, bot thinking, bot delay, paused analysis, move messages, game over dialog | W3.4 to W3.7 |
+| Match setup | random seed, manual seed, invalid seed with a visible message, time limits without "Off" | W3.4, W3.9b |
+| Quantum match | human turn, bot thinking, bot delay, paused analysis, move messages, game over dialog | W3.4 to W3.7, W3.9b |
 | Past records | empty list; quantum matches and stored classical games both listed | W3.4, W5.3 |
-| Classical replay | first, middle and last position; incomplete stored game with a visible notice | W3.4, W3.9 |
+| Classical replay | first, middle and last position; incomplete stored game with a visible notice | W3.4, W3.9, W3.9b |
 | Quantum replay (new, read-only) | starting board before the first move, middle and last position; unreadable position with a visible error | W5.3 |
 
 - Quantum replay shows a finished match in the look of the quantum match screen. It cannot move, undo,
@@ -38,8 +38,8 @@ W5.2 and W5.3. All of them change behaviour, speed or stored data. None is a red
 - **Keyboard**, all of it exists today and must keep working:
   - Every screen: Esc goes back.
   - Quantum match: 1, 2, 3 choose regular, split and merge; U or Z undo (human vs human only); E ends
-    the match (before W3.7 only against a bot); P pauses and resumes; Left and Right step while paused; N or Enter starts a new match
-    from the game over dialog, which has no buttons.
+    the match (before W3.7 only against a bot); P pauses and resumes; Left and Right step while
+    paused; N or Enter starts a new match from the game over dialog, which has no buttons.
   - Match setup with a manual seed: digits and Backspace edit it, Enter starts the match.
   - Past records: Up and Down select, Enter opens.
   - Replay: Left and Right step. Classical replay also has Home and End for the first and last position.
@@ -48,12 +48,19 @@ W5.2 and W5.3. All of them change behaviour, speed or stored data. None is a red
 - **Feedback:** the window never freezes silently. Invalid input and incomplete or unreadable stored
   games are shown as text.
 
-### Known gaps, not covered by any task of this plan
+### Layout gaps, fixed by W3.9b
 
-- Classical replay has a fixed layout: its First, Previous, Next and Last buttons are below the window
-  at 1280x720 and at 800x600, and the board is cut off at 800x600. The keys work.
+W3.9b was added to PR 10 with the user's approval on 2026-12-23. It is not in the plan text. Until it
+lands, these controls are outside the window:
+
+- Classical replay has a fixed layout. At 1280x720 and at 800x600 its First, Previous, Next and Last
+  buttons and the bottom of the board and move list are below the window. At 800x600 the left side of
+  the board and the right side of the move list are cut off too. The keys work.
 - At 800x600 the side panels of the quantum match screen are cut off by 5 pixels on each side, and the
   match setup panel by 40 pixels at the bottom.
+
+W3.9b sizes these screens from the window. Colours, fonts, texts and the order of the elements stay,
+and the match and setup screens stay as they are at 1280x720.
 
 ### Review evidence
 
@@ -62,9 +69,9 @@ display with sound before release:
 
 | Check | What to do | Tasks |
 |---|---|---|
-| M1 | Launch at 1280x720, resize down to 800x600, toggle F11 | W3.5, W3.8, W5.4 |
+| M1 | Launch at 1280x720, resize down to 800x600, toggle F11 | W3.5, W3.8, W3.9b, W5.4 |
 | M2 | Play regular, split and merge moves with the mouse and with keys 1, 2 and 3 | W3.4, W3.5 |
 | M3 | Undo, end match, pause analysis, step with the arrow keys, leave with Esc | W3.6, W3.7 |
 | M4 | Sounds play, and nothing stutters while a bot thinks | W3.6, W5.4 |
 | M5 | Menus react to one fast click and ignore a held button | W3.4 |
-| M6 | Records and replay open, step and close | W3.9, W5.2, W5.3 |
+| M6 | Records and replay open, step and close | W3.9, W3.9b, W5.2, W5.3 |
