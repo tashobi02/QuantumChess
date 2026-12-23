@@ -2641,6 +2641,27 @@ def test_bot_turn_worker_thread_never_touches_live_board_or_sampler() -> None:
 		assert len(runner.action_records) == 1
 
 
+def test_a_prepared_turn_belongs_to_one_match_and_one_ply() -> None:
+	config = MatchConfig(white_controller_key="random_v1", black_controller_key="random_v1", seed=21)
+	runner = SimulationRunner(config)
+
+	def shuffle_knights() -> None:
+		for label in ("regular:g1->f3", "regular:g8->f6", "regular:f3->g1", "regular:f6->g8"):
+			action = next(action for action in runner.available_actions() if action.short_label() == label)
+			assert runner.apply_action(action).success
+
+	foreign = SimulationRunner(config).prepare_bot_turn()  # same ply and position, another match
+	assert runner.prepare_bot_turn().position_key == foreign.position_key
+	assert not runner.is_prepared_current(foreign)
+
+	shuffle_knights()
+	earlier = runner.prepare_bot_turn()
+	assert runner.is_prepared_current(earlier)
+	shuffle_knights()
+	assert runner.prepare_bot_turn().position_key == earlier.position_key  # the same position, four plies later
+	assert not runner.is_prepared_current(earlier)
+
+
 def test_bot_turn_refuses_stale_prepared_and_illegal_actions_without_mutating_match() -> None:
 	def _snapshot_match(runner: SimulationRunner):
 		return (
@@ -3009,6 +3030,7 @@ def run_all_tests():
 	test_setup_screen_seed_box_stops_at_18_digits()
 	test_bot_turn_three_phases_match_base_seeded_matches()
 	test_bot_turn_worker_thread_never_touches_live_board_or_sampler()
+	test_a_prepared_turn_belongs_to_one_match_and_one_ply()
 	test_bot_turn_refuses_stale_prepared_and_illegal_actions_without_mutating_match()
 	test_bot_turn_exception_in_think_propagates_and_leaves_runner_usable()
 	test_bot_turn_deadline_starts_at_think_not_prepare()

@@ -959,8 +959,13 @@ def test_an_illegal_bot_action_loses_the_match_as_in_the_cli(make_display, gated
 	assert bot.calls == 1
 
 
-def test_a_result_for_another_position_is_dropped_and_searched_again(make_display, gated_bot):
-	bot = gated_bot()
+@pytest.mark.parametrize("kind", ["move", "error", "illegal move"])
+def test_a_result_for_another_position_is_dropped_and_searched_again(make_display, gated_bot, kind):
+	bot = gated_bot(**{
+		"move": {},
+		"error": {"error": RuntimeError("broken bot")},
+		"illegal move": {"choose": lambda actions: replace(actions[0], piece_id="missing")},
+	}[kind])
 	screen = bot_match(make_display, bot)
 	white_opens(screen, bot)
 	pawn = screen.engine.board.pieces_at(Position.from_algebraic("h7"))[0][0]
