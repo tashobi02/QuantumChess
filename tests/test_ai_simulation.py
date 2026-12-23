@@ -2974,6 +2974,44 @@ def test_bot_turn_deadline_starts_at_think_not_prepare() -> None:
 		assert received_deadlines[-1] is None
 
 
+def _undo_state(runner: SimulationRunner) -> tuple:
+	return (
+		serialize_quantum_board(runner.engine.board),
+		replace(runner.white_summary),
+		replace(runner.black_summary),
+		[record.notation for record in runner.action_records],
+		dict(runner._repetition_counts),
+	)
+
+
+def test_undo_restores_the_records_summaries_and_repetition_counts() -> None:
+	runner = SimulationRunner(MatchConfig(seed=3))
+	earlier = []
+	for _ in range(6):
+		earlier.append(_undo_state(runner))
+		assert runner.apply_action(runner.available_actions()[-1]).success
+
+	while earlier:
+		assert runner.undo_last_action()
+		assert _undo_state(runner) == earlier.pop()
+	assert not runner.undo_last_action()
+
+
+def test_only_an_unfinished_two_human_match_can_be_undone() -> None:
+	bots = SimulationRunner(MatchConfig("random_v1", "random_v1", seed=3))
+	bots.step()
+	mixed = SimulationRunner(MatchConfig("human", "random_v1", seed=3))
+	mixed.apply_action(mixed.available_actions()[0])
+	finished = SimulationRunner(MatchConfig(seed=3))
+	finished.apply_action(finished.available_actions()[0])
+	finished.finalize_aborted()
+
+	for runner in (bots, mixed, finished):
+		assert not runner.undo_last_action()
+		assert len(runner.action_records) == len(runner.engine.board.move_log) == 1
+	assert not bots._undo_stack and not mixed._undo_stack  # bot matches keep no copies
+
+
 def run_all_tests():
 	"""Run the AI simulation tests."""
 	test_enumerator_includes_castling_split_castling_and_merge()
@@ -3034,6 +3072,8 @@ def run_all_tests():
 	test_bot_turn_refuses_stale_prepared_and_illegal_actions_without_mutating_match()
 	test_bot_turn_exception_in_think_propagates_and_leaves_runner_usable()
 	test_bot_turn_deadline_starts_at_think_not_prepare()
+	test_undo_restores_the_records_summaries_and_repetition_counts()
+	test_only_an_unfinished_two_human_match_can_be_undone()
 	return True
 
 
