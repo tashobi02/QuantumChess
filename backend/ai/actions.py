@@ -63,113 +63,115 @@ def enumerate_legal_actions(
             return True
         return False
 
-    for piece in probe_engine.board.pieces.values():
-        if _stop_requested():
-            break
-        if piece.color != target_color or piece.is_eliminated():
-            continue
-
-        for source, probability in piece.branches.items():
+    with probe_engine.board.occupancy_index():
+        for piece in probe_engine.board.pieces.values():
             if _stop_requested():
                 break
-            if probability <= EPSILON:
+            if piece.color != target_color or piece.is_eliminated():
                 continue
 
-            regular_targets = probe_engine.legal_regular_targets(piece.piece_id, source)
-            for target in regular_targets["moves"]:
+            for source, probability in piece.branches.items():
                 if _stop_requested():
                     break
-                actions.append(
-                    BotAction(
-                        action_kind=ActionKind.REGULAR,
-                        piece_id=piece.piece_id,
-                        source=source,
-                        target=target,
-                        is_capture=False,
-                    )
-                )
-            for target in regular_targets["captures"]:
-                if _stop_requested():
-                    break
-                actions.append(
-                    BotAction(
-                        action_kind=ActionKind.REGULAR,
-                        piece_id=piece.piece_id,
-                        source=source,
-                        target=target,
-                        is_capture=True,
-                    )
-                )
+                if probability <= EPSILON:
+                    continue
 
-            first_targets = probe_engine.legal_split_targets(piece.piece_id, source)
-            for first_target in first_targets:
-                if _stop_requested():
-                    break
-                second_targets = probe_engine.legal_split_second_targets(
-                    piece.piece_id,
-                    source,
-                    first_target,
-                )
-                for second_target in second_targets:
+                regular_targets = probe_engine.legal_regular_targets(piece.piece_id, source)
+                for target in regular_targets["moves"]:
                     if _stop_requested():
                         break
-                    pair = sorted(
-                        [first_target.to_algebraic(), second_target.to_algebraic()]
-                    )
-                    dedupe_key = (piece.piece_id, source.to_algebraic(), "|".join(pair))
-                    if dedupe_key in split_keys:
-                        continue
-                    split_keys.add(dedupe_key)
-                    # Store targets in canonical (alphabetical) order so that
-                    # BotAction equality never depends on which target the engine
-                    # happened to enumerate first.  The UI must use the same
-                    # order when constructing split actions — see _handle_split_click.
                     actions.append(
                         BotAction(
-                            action_kind=ActionKind.SPLIT,
-                            piece_id=piece.piece_id,
-                            source=source,
-                            target=Position.from_algebraic(pair[0]),
-                            secondary=Position.from_algebraic(pair[1]),
-                        )
-                    )
-
-            second_sources = probe_engine.legal_merge_second_sources(piece.piece_id, source)
-            for second_source in second_sources:
-                if _stop_requested():
-                    break
-                ordered_sources = sorted(
-                    [source.to_algebraic(), second_source.to_algebraic()]
-                )
-                merge_targets = probe_engine.legal_merge_targets(
-                    piece.piece_id,
-                    source,
-                    second_source,
-                )
-                for target in merge_targets:
-                    if _stop_requested():
-                        break
-                    dedupe_key = (
-                        piece.piece_id,
-                        ordered_sources[0],
-                        ordered_sources[1],
-                        target.to_algebraic(),
-                    )
-                    if dedupe_key in merge_keys:
-                        continue
-                    merge_keys.add(dedupe_key)
-                    actions.append(
-                        BotAction(
-                            action_kind=ActionKind.MERGE,
+                            action_kind=ActionKind.REGULAR,
                             piece_id=piece.piece_id,
                             source=source,
                             target=target,
-                            secondary=second_source,
+                            is_capture=False,
+                        )
+                    )
+                for target in regular_targets["captures"]:
+                    if _stop_requested():
+                        break
+                    actions.append(
+                        BotAction(
+                            action_kind=ActionKind.REGULAR,
+                            piece_id=piece.piece_id,
+                            source=source,
+                            target=target,
+                            is_capture=True,
                         )
                     )
 
-            if _stop_requested():
-                break
+                first_targets = probe_engine.legal_split_targets(piece.piece_id, source)
+                for first_target in first_targets:
+                    if _stop_requested():
+                        break
+                    second_targets = probe_engine.legal_split_second_targets(
+                        piece.piece_id,
+                        source,
+                        first_target,
+                        first_targets=first_targets,
+                    )
+                    for second_target in second_targets:
+                        if _stop_requested():
+                            break
+                        pair = sorted(
+                            [first_target.to_algebraic(), second_target.to_algebraic()]
+                        )
+                        dedupe_key = (piece.piece_id, source.to_algebraic(), "|".join(pair))
+                        if dedupe_key in split_keys:
+                            continue
+                        split_keys.add(dedupe_key)
+                        # Store targets in canonical (alphabetical) order so that
+                        # BotAction equality never depends on which target the engine
+                        # happened to enumerate first.  The UI must use the same
+                        # order when constructing split actions — see _handle_split_click.
+                        actions.append(
+                            BotAction(
+                                action_kind=ActionKind.SPLIT,
+                                piece_id=piece.piece_id,
+                                source=source,
+                                target=Position.from_algebraic(pair[0]),
+                                secondary=Position.from_algebraic(pair[1]),
+                            )
+                        )
+
+                second_sources = probe_engine.legal_merge_second_sources(piece.piece_id, source)
+                for second_source in second_sources:
+                    if _stop_requested():
+                        break
+                    ordered_sources = sorted(
+                        [source.to_algebraic(), second_source.to_algebraic()]
+                    )
+                    merge_targets = probe_engine.legal_merge_targets(
+                        piece.piece_id,
+                        source,
+                        second_source,
+                    )
+                    for target in merge_targets:
+                        if _stop_requested():
+                            break
+                        dedupe_key = (
+                            piece.piece_id,
+                            ordered_sources[0],
+                            ordered_sources[1],
+                            target.to_algebraic(),
+                        )
+                        if dedupe_key in merge_keys:
+                            continue
+                        merge_keys.add(dedupe_key)
+                        actions.append(
+                            BotAction(
+                                action_kind=ActionKind.MERGE,
+                                piece_id=piece.piece_id,
+                                source=source,
+                                target=target,
+                                secondary=second_source,
+                            )
+                        )
+
+                if _stop_requested():
+                    break
 
     actions.sort(key=action_sort_key)
     if max_actions is not None and len(actions) > max_actions:

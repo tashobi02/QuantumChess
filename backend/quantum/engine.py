@@ -229,6 +229,8 @@ class QuantumChessEngine:
         piece_id: str,
         source: Position,
         first_target: Position,
+        *,
+        first_targets: Optional[Sequence[Position]] = None,
     ) -> List[Position]:
         """Return legal second split destinations for a chosen first destination."""
         piece = self.board.get_piece(piece_id)
@@ -240,7 +242,11 @@ class QuantumChessEngine:
         ):
             return []
 
-        candidates = self.legal_split_targets(piece_id, source)
+        candidates = (
+            first_targets
+            if first_targets is not None
+            else self.legal_split_targets(piece_id, source)
+        )
         if first_target not in candidates:
             return []
 
